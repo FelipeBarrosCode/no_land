@@ -9,6 +9,7 @@ use crate::models::application_bundle::{
     SharedStorageTestResult, StorageProvider,
 };
 use crate::services::app_context::AppContext;
+use crate::services::quicksave_account::{self, AccountView};
 use crate::services::remote_exec::RemoteExec;
 use crate::services::shared_storage::object_storage::StorageCredential;
 use crate::services::shared_storage::provider_profiles::{
@@ -22,6 +23,23 @@ fn get_profile_manager() -> std::sync::Arc<SharedStorageProfileManager> {
 }
 
 // ─── Commands ──────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn quicksave_staging_connect(
+    app: tauri::AppHandle,
+) -> Result<AccountView, FrontendError> {
+    Ok(quicksave_account::connect(&app).await?)
+}
+
+#[tauri::command]
+pub async fn quicksave_staging_status() -> Result<Option<AccountView>, FrontendError> {
+    Ok(quicksave_account::status().await?)
+}
+
+#[tauri::command]
+pub async fn quicksave_staging_disconnect() -> Result<(), FrontendError> {
+    Ok(quicksave_account::disconnect().await?)
+}
 
 #[tauri::command]
 pub async fn list_storage_providers() -> Result<Vec<ProviderDefinition>, FrontendError> {

@@ -10,6 +10,7 @@ import type {
   SharedStorageTestResult,
   ProfileReference,
 } from "../../lib/types";
+import { QuickSaveAccountCard } from "./QuickSaveAccountCard";
 
 interface Props {
   busy: boolean;
@@ -643,6 +644,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
           )}
         </Card>
       )}
+      <QuickSaveAccountCard />
     </div>
   );
 }
