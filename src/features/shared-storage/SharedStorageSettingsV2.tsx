@@ -13,6 +13,7 @@ import type {
   ProfileReference,
 } from "../../lib/types";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
+import { QuickSaveAccountCard } from "./QuickSaveAccountCard";
 
 interface Props {
   busy: boolean;
@@ -720,6 +721,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
           )}
         </Card>
       )}
+      <QuickSaveAccountCard />
     </div>
   );
 }

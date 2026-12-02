@@ -56,13 +56,23 @@ impl RcloneProviderAdapter for Dispatcher {
                 AdapterCredential::S3 {
                     access_key_id,
                     secret_access_key,
-                    ..
+                    session_token,
                 },
             ) => {
                 let account_id = fields.get("account_id").cloned().ok_or_else(|| {
                     AdapterError::Invalid("Cloudflare R2 account_id is missing.".into())
                 })?;
-                Ok(RcloneRemoteConfig::new(name, "s3")
+                // Skipping bucket setup requires an explicit target, not the generic root fallback.
+                let bucket = input
+                    .bucket
+                    .as_deref()
+                    .or_else(|| fields.get("bucket").map(String::as_str));
+                if bucket.is_none_or(|value| value.trim().is_empty() || value.contains('/')) {
+                    return Err(AdapterError::Invalid(
+                        "Cloudflare R2 requires the name of an existing bucket.".into(),
+                    ));
+                }
+                let mut cfg = RcloneRemoteConfig::new(name, "s3")
                     .entry("provider", "Cloudflare")
                     .entry("access_key_id", access_key_id)
                     .entry("secret_access_key", secret_access_key)
@@ -70,7 +80,12 @@ impl RcloneProviderAdapter for Dispatcher {
                     .entry(
                         "endpoint",
                         format!("https://{account_id}.r2.cloudflarestorage.com"),
-                    ))
+                    )
+                    .entry("no_check_bucket", "true");
+                if let Some(token) = session_token.as_ref().filter(|v| !v.is_empty()) {
+                    cfg = cfg.entry("session_token", token);
+                }
+                Ok(cfg)
             }
             (
                 ProviderKind::Wasabi,
@@ -312,30 +327,89 @@ mod tests {
         assert_eq!(session.provider, "backblaze_b2");
     }
 
-    #[test]
-    fn r2_uses_cloudflare_endpoint() {
-        let input = AdapterInput {
-            provider: ProviderKind::CloudflareR2,
-            remote_name: "noland_r2".into(),
+    fn s3_input(provider: ProviderKind, session_token: Option<&str>) -> AdapterInput {
+        AdapterInput {
+            provider,
+            remote_name: "noland_s3".into(),
             credentials: AdapterCredential::S3 {
                 access_key_id: "ak".into(),
                 secret_access_key: "sk".into(),
-                session_token: None,
+                session_token: session_token.map(str::to_string),
             },
-            fields: BTreeMap::from([
-                ("account_id".into(), "acct".into()),
-                ("bucket".into(), "b".into()),
-            ]),
-            bucket: Some("b".into()),
+            fields: BTreeMap::new(),
+            bucket: Some("test-bucket".into()),
             prefix: None,
-        };
-        let session = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap();
-        assert!(session.config_ini.contains("type = s3"));
-        assert!(session.config_ini.contains("provider = Cloudflare"));
-        assert!(session
+        }
+    }
+
+    #[test]
+    fn r2_config_skips_bucket_setup_and_preserves_nonempty_session_tokens() {
+        for token in [None, Some(""), Some("test-token")] {
+            let mut input = s3_input(ProviderKind::CloudflareR2, token);
+            input.fields.insert("account_id".into(), "acct".into());
+            let session = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap();
+            let entries: BTreeMap<_, _> = session
+                .config_ini
+                .lines()
+                .filter_map(|line| line.split_once(" = "))
+                .collect();
+            assert_eq!(entries["type"], "s3");
+            assert_eq!(entries["provider"], "Cloudflare");
+            assert_eq!(entries["region"], "auto");
+            assert_eq!(entries["endpoint"], "https://acct.r2.cloudflarestorage.com");
+            assert_eq!(entries["no_check_bucket"], "true");
+            assert_eq!(
+                entries.get("session_token").copied(),
+                token.filter(|v| !v.is_empty())
+            );
+            assert_eq!(session.root, "test-bucket");
+        }
+    }
+
+    #[test]
+    fn r2_requires_an_explicit_bucket_instead_of_using_the_default() {
+        let mut input = s3_input(ProviderKind::CloudflareR2, None);
+        input.fields.insert("account_id".into(), "acct".into());
+        input.prefix = Some("/repos/".into());
+        for bucket in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("/"),
+            Some("test-bucket/repos"),
+        ] {
+            input.bucket = bucket.map(str::to_string);
+            let err = session_from_input(&input, "op", TokenMode::Operation).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Cloudflare R2 requires the name of an existing bucket."
+            );
+        }
+
+        input.bucket = None;
+        input.fields.insert("bucket".into(), " ".into());
+        assert!(session_from_input(&input, "op", TokenMode::Operation).is_err());
+        input.fields.insert("bucket".into(), "field-bucket".into());
+        let session = session_from_input(&input, "op", TokenMode::Operation).unwrap();
+        assert_eq!(session.root, "field-bucket/repos");
+    }
+
+    #[test]
+    fn aws_config_keeps_existing_bucket_and_session_token_behavior() {
+        let mut input = s3_input(ProviderKind::AmazonS3, Some("test-token"));
+        input.bucket = None;
+        let session = session_from_input(&input, "op", TokenMode::Operation).unwrap();
+        let entries: BTreeMap<_, _> = session
             .config_ini
-            .contains("endpoint = https://acct.r2.cloudflarestorage.com"));
-        assert_eq!(session.root, "b");
+            .lines()
+            .filter_map(|line| line.split_once(" = "))
+            .collect();
+        assert_eq!(entries["type"], "s3");
+        assert_eq!(entries["provider"], "AWS");
+        assert_eq!(entries["region"], "us-east-1");
+        assert_eq!(entries["session_token"], "test-token");
+        assert!(!entries.contains_key("no_check_bucket"));
+        assert_eq!(session.root, "noland");
     }
 
     fn wasabi_input(region: Option<&str>, endpoint: Option<&str>) -> AdapterInput {

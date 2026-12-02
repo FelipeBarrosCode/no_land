@@ -15,6 +15,24 @@ For S3-compatible providers, B2, Google Cloud Storage, and Azure Blob, the desti
 
 Regular rclone operations disable implicit creation for S3-compatible providers, GCS, and Azure. The native B2 backend has no equivalent option; for least privilege after setup, use a bucket-scoped B2 key that cannot create other buckets. This setup is separate from managed FastStore provisioning.
 
+## FastStore staging account
+
+Run a development build of the staging integration branch (the staging card is hidden in production builds), then open **Settings → Shared Storage → FastStore account** and choose **Sign in with FastStore**. No Land starts the native OAuth flow in your default browser. The authorization endpoint opens the FastStore sign-in form with the signed desktop request; it does not open the storefront or dashboard. Finish sign-in, MFA, and desktop consent in the browser. The app registers this installation with the staging API and shows the authenticated account and device ID. Local disconnect removes the saved grant, not the registered device. If the service has revoked the device, contact the staging operator before reconnecting.
+
+The existing `https://quicksave-api-staging.no-land.net` hostname is a technical deployment identifier; users sign in with a FastStore account, not with a QuickSave or No Land account. Signing in does not create a bucket, activate managed backup storage, change the active storage provider, or send repository keys to FastStore. The OS credential vault holds the rotating refresh token; the WebView receives only the account summary. If refresh fails after the old token was consumed locally, sign in again instead of retrying the old token.
+
+### FastStore file transfer test
+
+Once the isolated staging API test lane is enabled for your account, the same card offers **Upload test file** and **Download last test file**. Upload accepts one non-empty local file up to 64 MiB and replaces this account's single test slot. Download is independent of the uploader and uses a native save dialog; No Land verifies the size and SHA-256 before saving and never overwrites a local file. Upload and download show elapsed transfer time and a digest for comparison. Use synthetic disposable files only: these objects do not use No Land's client-side backup encryption. Transfers run from the desktop directly to the private staging R2 bucket, not through a Vast instance, the backup repository, or the Worker. A Stripe sandbox purchase does not enable the test. See the managed API's `docs/runbooks/staging-transfer-test.md` for setup and live acceptance checks.
+
+The existing bring-your-own R2 provider uses a separate rclone profile for Shared Storage: 128 MiB multipart cutoff, 32 MiB parts, and two concurrent parts per object. It expects a pre-created bucket and preserves a supplied S3 session token. Other S3 providers retain the previous defaults. The desktop file test deliberately uses one PUT and is not an end-to-end benchmark of backup or restore from Vast.
+
+### Managed FastStore customer-flow rehearsal (not wired into No Land yet)
+
+The target flow is a FastStore subscription verified by the backend, then an explicit managed-storage setup in No Land. The backend provisions one private R2 bucket for the FastStore account on first setup. Another registered desktop signed into the same account must discover that same bucket and repository generation, not submit its own credentials or create another bucket. A new device still needs the user-held recovery code to unlock encrypted backups.
+
+Use the managed API's `docs/runbooks/staging-feature-tests.md` for the staging checklist. The current sign-in, sandbox billing receipt and disposable file buttons do not exercise this flow. A full pass is a Stripe test payment, first setup on desktop A, a synthetic encrypted backup, and a byte-for-byte restore on desktop B without another bucket being created.
+
 ## Big Picture
 
 ```mermaid

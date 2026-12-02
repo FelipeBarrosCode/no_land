@@ -42,6 +42,7 @@ function harness(provider, { profile, approved = false, check = async () => null
     },
   };
   const mocks = {
+    './QuickSaveAccountCard': { QuickSaveAccountCard: 'QuickSaveAccountCard' },
     react: hooks,
     '@tauri-apps/plugin-dialog': { ask: async () => approved },
     '../../lib/i18n': { translate: (value) => value, translateSource: (value) => value },
