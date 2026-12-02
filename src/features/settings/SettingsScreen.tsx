@@ -44,6 +44,7 @@ import {
   VAST_BILLING_URL,
   VAST_LOGIN_URL,
 } from "../../lib/constants";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 type SettingsSection =
   | "profile"
@@ -214,17 +215,16 @@ function SelectField({
       <span className="font-display text-[10px] uppercase tracking-[0.14em] text-[#9ad9ff]">
         {label}
       </span>
-      <select
+      <Dropdown
         value={value}
-        onChange={(event) => onChange(event.target.value)}
-        className="border border-[#3f476c] bg-[#0b0f23] px-3 py-2 text-[1.2rem] leading-none text-[#dff8ff] outline-none transition focus:border-neon-cyan focus:shadow-[inset_0_0_0_2px_#121731,0_0_0_2px_rgba(68,214,255,0.28)]"
+        onValueChange={(nextValue) => onChange(nextValue)}
       >
         {options.map((option) => (
-          <option key={option.value} value={option.value}>
+          <DropdownOption key={option.value} value={option.value}>
             {translateSource(option.label)}
-          </option>
+          </DropdownOption>
         ))}
-      </select>
+      </Dropdown>
     </label>
   );
 }
@@ -1416,28 +1416,29 @@ export function SettingsScreen({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      className="min-w-52 rounded border border-[#48527a] bg-[#111936] px-3 py-2 text-[1rem] text-white"
+                    <Dropdown
+                      className="min-w-52"
+                      aria-label={translate("generated.457aaf87691571fa")}
                       value={network.preference}
                       disabled={busy || switchingInstanceId === server.instanceId || !status}
-                      onChange={(event) =>
+                      onValueChange={(nextValue) =>
                         void changeConnectionPreference(
                           server.instanceId,
-                          event.target.value as ConnectionPreference,
+                          nextValue as ConnectionPreference,
                         )
                       }
                     >
                       {status?.automaticSelectionEnabled ? (
-                        <option value="auto">{translate("generated.8e302a5e0a46fca1")}</option>
+                        <DropdownOption value="auto">{translate("generated.8e302a5e0a46fca1")}</DropdownOption>
                       ) : network.preference === "auto" ? (
-                        <option value="auto" disabled>{translate("generated.99ece9a6d062c12b")}</option>
+                        <DropdownOption value="auto" disabled>{translate("generated.99ece9a6d062c12b")}</DropdownOption>
                       ) : null}
-                      <option value="direct">{translate("generated.941a194944d452cc")}</option>
+                      <DropdownOption value="direct">{translate("generated.941a194944d452cc")}</DropdownOption>
                       {status?.manualTurnSwitchingEnabled &&
                       network.cloudflareTurn.enabled ? (
-                        <option value="cloudflare_turn">{translate("generated.8b51f06b7f19cf3f")}</option>
+                        <DropdownOption value="cloudflare_turn">{translate("generated.8b51f06b7f19cf3f")}</DropdownOption>
                       ) : null}
-                    </select>
+                    </Dropdown>
                     <Button
                       variant="ghost"
                       disabled={busy || switchingInstanceId === server.instanceId || !status}

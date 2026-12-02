@@ -65,6 +65,12 @@ Moonlight pairing + native client
 Low-latency remote gaming session
 ```
 
+## Destroying a busy rental
+
+**Destroy** attempts a backup when configured. **Destroy without backup** is a separate, explicit choice in the rental card and on progress panels that know the rental ID. It can interrupt an active transfer or reboot, and unsaved data may be lost. If the selected rental is provisioning, No Land requests cancellation and waits for a safe stop before sending the delete request; provisioning on a different rental does not need to stop. No Land does not send a delete if the safe stop times out.
+
+The quit dialog’s **Destroy all rentals and quit** action skips backups and targets all rentals on the connected Vast.ai account, including stopped rentals. No Land stays open if it cannot verify that the account has no rentals left. Choose **Keep app open** if you want to keep the rentals.
+
 ## Engineering highlights
 
 - **Rust orchestration layer** — Tauri backend built with `tokio`, `reqwest`, `serde`, and structured tracing.

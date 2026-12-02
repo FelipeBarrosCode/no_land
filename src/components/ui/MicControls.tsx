@@ -18,6 +18,7 @@ import type {
   MicQualityProfile,
   MicrophoneDevice,
 } from "../../lib/types";
+import { Dropdown, DropdownOption } from "./Dropdown";
 
 interface MicControlsProps {
   instanceId: number;
@@ -399,28 +400,28 @@ export function MicControls({ instanceId, compact = false }: MicControlsProps) {
             {translate("generated.0e91610117029a62")}
           </button>
         </div>
-        <select
-          className="w-full bg-gray-800 border border-gray-600 rounded px-3 py-1.5 text-sm text-gray-200"
+        <Dropdown
+          aria-label={translate("generated.967438abb32e13c2")}
           value={config?.deviceId ?? "default"}
-          onChange={(e) => handleDeviceChange(e.target.value)}
+          onValueChange={(nextValue) => handleDeviceChange(nextValue)}
           disabled={loading || devicesLoading || devices.length === 0}
         >
           {devicesLoading ? (
-            <option value={config?.deviceId ?? "default"}>
+            <DropdownOption value={config?.deviceId ?? "default"}>
               {translate("generated.a0926aa44b31b666")}
-            </option>
+            </DropdownOption>
           ) : devices.length === 0 ? (
-            <option value={config?.deviceId ?? "default"}>
+            <DropdownOption value={config?.deviceId ?? "default"}>
               {translate("generated.a83ecb13b294fb6f")}
-            </option>
+            </DropdownOption>
           ) : (
             devices.map((d) => (
-              <option key={d.id} value={d.id}>
+              <DropdownOption key={d.id} value={d.id}>
                 {d.name} {d.isDefault ? translate("generated.1fc1ffe61be98b40") : ""}
-              </option>
+              </DropdownOption>
             ))
           )}
-        </select>
+        </Dropdown>
         <p className="mt-1 text-[11px] text-gray-500">
           {translate("generated.c09f632874c2511b")} {config?.deviceName ?? "System Default"}
         </p>
@@ -429,17 +430,17 @@ export function MicControls({ instanceId, compact = false }: MicControlsProps) {
       {/* Quality profile */}
       <div>
         <label className="text-xs text-gray-400 block mb-1">{translate("generated.1b2c08a8733d7ff1")}</label>
-        <select
-          className="w-full bg-gray-800 border border-gray-600 rounded px-3 py-1.5 text-sm text-gray-200"
+        <Dropdown
+          aria-label={translate("generated.1b2c08a8733d7ff1")}
           value={config?.qualityProfile ?? "standard"}
-          onChange={(e) =>
-            handleProfileChange(e.target.value as MicQualityProfile)
+          onValueChange={(nextValue) =>
+            handleProfileChange(nextValue as MicQualityProfile)
           }
         >
-          <option value="standard">{translate("generated.919cc4ac2074deb4")}</option>
-          <option value="lowLatency">{translate("generated.3078d46679cbfa8e")}</option>
-          <option value="highQuality">{translate("generated.860ea320f86090e3")}</option>
-        </select>
+          <DropdownOption value="standard">{translate("generated.919cc4ac2074deb4")}</DropdownOption>
+          <DropdownOption value="lowLatency">{translate("generated.3078d46679cbfa8e")}</DropdownOption>
+          <DropdownOption value="highQuality">{translate("generated.860ea320f86090e3")}</DropdownOption>
+        </Dropdown>
       </div>
 
       <label className="flex items-center justify-between gap-3 rounded border border-gray-700 bg-gray-800/60 px-3 py-2 text-xs text-gray-300">

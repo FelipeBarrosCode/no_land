@@ -7,6 +7,7 @@ import type {
   BackupPerformanceMode,
   SharedStorageObjectEntry,
 } from "../../lib/types";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 interface Props {
   open: boolean;
@@ -146,18 +147,17 @@ export function SharedStorageExportModal({
               <span className="font-display text-[10px] uppercase tracking-[0.12em] text-[#9ad9ff]">
                 {translate("generated.71ed8028334c4e88")}
               </span>
-              <select
-                className="h-10 border border-[#3f476c] bg-[#0b0f23] px-3 text-[1.15rem] text-[#dff8ff] outline-none focus:border-neon-cyan"
+              <Dropdown
                 value={performanceMode}
                 disabled={busy || loading}
-                onChange={(event) =>
-                  setPerformanceMode(event.target.value as BackupPerformanceMode)
+                onValueChange={(nextValue) =>
+                  setPerformanceMode(nextValue as BackupPerformanceMode)
                 }
               >
-                <option value="fast">{translate("generated.ca85e53c44cd9df6")}</option>
-                <option value="balanced">{translate("generated.0637fc5e37f3ded2")}</option>
-                <option value="full">{translate("generated.0746b3ba22bbfa4f")}</option>
-              </select>
+                <DropdownOption value="fast">{translate("generated.ca85e53c44cd9df6")}</DropdownOption>
+                <DropdownOption value="balanced">{translate("generated.0637fc5e37f3ded2")}</DropdownOption>
+                <DropdownOption value="full">{translate("generated.0746b3ba22bbfa4f")}</DropdownOption>
+              </Dropdown>
             </label>
             <p className="pb-2 text-[1.1rem] text-[#9ec0e4]">
               {translate("generated.bef9d85df8ea13fe")} {selectedPaths.length}

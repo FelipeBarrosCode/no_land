@@ -7,6 +7,7 @@ import { canJoinFeedback } from "../../lib/feedbackModel";
 import type { FeedbackOptionalProfile, FeedbackProgramDocument } from "../../lib/feedbackTypes";
 import { FeedbackDialog } from "./FeedbackDialog";
 import { useFeedbackStore } from "./feedbackStore";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 const inputClass = "mt-1 w-full border border-[#495188] bg-[#0b0f23] p-2 text-[#dff8ff]";
 
@@ -149,22 +150,22 @@ export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
               onChange={(e) => setProfileValue("country", e.target.value.toUpperCase().replace(/[^A-Z]/g, ""))} />
           </label>
           <label>{translate("feedback.program.region")}
-            <select className={inputClass} value={profile.region ?? ""} onChange={(e) => setProfileValue("region", e.target.value)}>
-              <option value="">{translate("feedback.program.preferNot")}</option>
-              {["Africa", "Asia", "Europe", "North America", "South America", "Oceania"].map((value) => <option key={value}>{value}</option>)}
-            </select>
+            <Dropdown value={profile.region ?? ""} onValueChange={(nextValue) => setProfileValue("region", nextValue)}>
+              <DropdownOption value="">{translate("feedback.program.preferNot")}</DropdownOption>
+              {["Africa", "Asia", "Europe", "North America", "South America", "Oceania"].map((value) => <DropdownOption key={value}>{value}</DropdownOption>)}
+            </Dropdown>
           </label>
           <label>{translate("feedback.program.connection")}
-            <select className={inputClass} value={profile.connectionCategory ?? ""} onChange={(e) => setProfileValue("connectionCategory", e.target.value)}>
-              <option value="">{translate("feedback.program.preferNot")}</option>
-              {["ethernet", "wifi", "cellular", "other", "unknown"].map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
+            <Dropdown value={profile.connectionCategory ?? ""} onValueChange={(nextValue) => setProfileValue("connectionCategory", nextValue)}>
+              <DropdownOption value="">{translate("feedback.program.preferNot")}</DropdownOption>
+              {["ethernet", "wifi", "cellular", "other", "unknown"].map((value) => <DropdownOption key={value} value={value}>{value}</DropdownOption>)}
+            </Dropdown>
           </label>
           <label>{translate("feedback.program.bandwidth")}
-            <select className={inputClass} value={profile.bandwidthTier ?? ""} onChange={(e) => setProfileValue("bandwidthTier", e.target.value)}>
-              <option value="">{translate("feedback.program.preferNot")}</option>
-              {["under_25_mbps", "25_100_mbps", "100_300_mbps", "over_300_mbps", "unknown"].map((value) => <option key={value} value={value}>{value.replace(/_/g, " ")}</option>)}
-            </select>
+            <Dropdown value={profile.bandwidthTier ?? ""} onValueChange={(nextValue) => setProfileValue("bandwidthTier", nextValue)}>
+              <DropdownOption value="">{translate("feedback.program.preferNot")}</DropdownOption>
+              {["under_25_mbps", "25_100_mbps", "100_300_mbps", "over_300_mbps", "unknown"].map((value) => <DropdownOption key={value} value={value}>{value.replace(/_/g, " ")}</DropdownOption>)}
+            </Dropdown>
           </label>
         </div>}
         {status.enabled && <>

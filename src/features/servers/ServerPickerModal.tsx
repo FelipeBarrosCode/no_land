@@ -16,6 +16,7 @@ import { MachineReviewsModal } from "../feedback/MachineReviewsModal";
 import { useFeedbackSummaries } from "../feedback/useFeedbackSummaries";
 import { useFeedbackStore } from "../feedback/feedbackStore";
 import { MIN_STORAGE_GB, storageAllocationLimit, isValidStorageAllocation } from "../../lib/storageAllocation";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 interface Props {
   open: boolean;
@@ -421,20 +422,19 @@ export function ServerPickerModal({
             <span className="block pb-1 text-[1.2rem] leading-none text-[#b4c8de]">
               {translate("generated.701d021d08c54579")}
             </span>
-            <select
-              className="h-11 w-full border border-[#3f476c] bg-[#0b0f23] px-2 py-1 text-[1.35rem] text-[#dff8ff] shadow-[inset_0_0_0_2px_#121731]"
+            <Dropdown
               value={countryCode}
-              onChange={(event) => setCountryCode(event.target.value)}
+              onValueChange={(nextValue) => setCountryCode(nextValue)}
             >
               {countryOptions.map((option) => (
-                <option key={option.code} value={option.code}>
+                <DropdownOption key={option.code} value={option.code}>
                   {translateSource(option.label)} ({option.code})
                   {option.offerCount !== null
                     ? ` · ${option.offerCount.toLocaleString()} offers`
                     : ""}
-                </option>
+                </DropdownOption>
               ))}
-            </select>
+            </Dropdown>
           </label>
 
           <Button
