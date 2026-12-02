@@ -1,5 +1,6 @@
 pub mod agent_handoff;
 pub mod agent_runtime;
+pub(crate) mod bucket_access;
 
 pub mod oauth_flow;
 pub mod object_storage;

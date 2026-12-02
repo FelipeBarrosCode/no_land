@@ -79,12 +79,35 @@ impl SharedStorageManager {
         remote: &RemoteExec,
         target_user: &str,
     ) -> AppResult<(EphemeralRcloneSession, String)> {
+        Self::prepare_agent_operation_with_destination(context, remote, target_user, false).await
+    }
+
+    async fn prepare_agent_operation_with_destination(
+        context: &AppContext,
+        remote: &RemoteExec,
+        target_user: &str,
+        require_destination: bool,
+    ) -> AppResult<(EphemeralRcloneSession, String)> {
+        let active = Self::resolve_active_profile(context).await?;
+        if require_destination {
+            active.require_destination_ready()?;
+        }
         Self::ensure_rclone_installed(remote).await?;
         ensure_state_agent(remote, target_user).await?;
         let session_op = Uuid::new_v4().to_string();
-        let session = Self::mint_session(context, &session_op).await?;
-        let key_hex = Self::master_key_hex(context).await?;
-        Ok((session, key_hex))
+        let session = mint_ephemeral_session(
+            &active.profile.provider,
+            &active.credentials,
+            &active.provider_fields,
+            active.profile.bucket.as_deref(),
+            active.profile.prefix.as_deref(),
+            &active.remote_name,
+            &session_op,
+        )?;
+        let key = shared_profile_manager()
+            .retrieve_repository_key(context, &active.profile)
+            .await?;
+        Ok((session, hex::encode(key)))
     }
 
     pub async fn start_agent_backup(
@@ -97,7 +120,9 @@ impl SharedStorageManager {
         performance_mode: BackupPerformanceMode,
         master_key_hex: Option<&str>,
     ) -> AppResult<serde_json::Value> {
-        let (session, key) = Self::prepare_agent_operation(context, remote, target_user).await?;
+        let (session, key) =
+            Self::prepare_agent_operation_with_destination(context, remote, target_user, true)
+                .await?;
         let hex = master_key_hex.unwrap_or(key.as_str());
         if let Some(operation_id) =
             find_interrupted_operation(remote, "backup", Some(app_id), None).await?
@@ -164,7 +189,9 @@ impl SharedStorageManager {
         mode: &str,
         master_key_hex: Option<&str>,
     ) -> AppResult<serde_json::Value> {
-        let (session, key) = Self::prepare_agent_operation(context, remote, target_user).await?;
+        let (session, key) =
+            Self::prepare_agent_operation_with_destination(context, remote, target_user, true)
+                .await?;
         let hex = master_key_hex.unwrap_or(key.as_str());
         call_agent_raw(
             remote,
@@ -329,30 +356,6 @@ impl SharedStorageManager {
     ) -> AppResult<Vec<AgentCatalogAppRecord>> {
         let catalog = Self::list_agent_catalog(context, remote, target_user, None).await?;
         parse_agent_catalog(&catalog)
-    }
-
-    async fn mint_session(
-        context: &AppContext,
-        operation_id: &str,
-    ) -> AppResult<EphemeralRcloneSession> {
-        let active = Self::resolve_active_profile(context).await?;
-        mint_ephemeral_session(
-            &active.profile.provider,
-            &active.credentials,
-            &active.provider_fields,
-            active.profile.bucket.as_deref(),
-            active.profile.prefix.as_deref(),
-            &active.remote_name,
-            operation_id,
-        )
-    }
-
-    async fn master_key_hex(context: &AppContext) -> AppResult<String> {
-        let active = Self::resolve_active_profile(context).await?;
-        let key = shared_profile_manager()
-            .retrieve_repository_key(context, &active.profile)
-            .await?;
-        Ok(hex::encode(key))
     }
 }
 

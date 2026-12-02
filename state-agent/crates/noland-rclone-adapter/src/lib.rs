@@ -245,6 +245,25 @@ impl Drop for EphemeralRcloneSession {
 }
 
 pub fn default_storage_root(input: &AdapterInput) -> Result<RcloneRoot> {
+    if input.provider == ProviderKind::Sftp {
+        let path = input
+            .prefix
+            .as_ref()
+            .or_else(|| input.fields.get("remote_path"));
+        if let Some(path) = path {
+            // Preserve absolute SFTP paths; skipping the leading slash changes
+            // the destination to be relative to the login directory.
+            let root = if path.starts_with('/') && path.trim_matches('/').is_empty() {
+                "/"
+            } else {
+                path.trim_end_matches('/')
+            };
+            return Ok(RcloneRoot {
+                remote_name: input.remote_name.clone(),
+                root: root.to_owned(),
+            });
+        }
+    }
     if input.provider.uses_bucket_root() {
         let bucket = input
             .bucket

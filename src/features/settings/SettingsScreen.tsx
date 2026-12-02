@@ -91,8 +91,8 @@ interface Props {
     bucket: string | null,
     prefix: string | null,
     displayName: string,
-  ) => Promise<void>;
-  onTestStorageConnection: (profileId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  onTestStorageConnection: (profileId: string, prepareDestination?: boolean) => Promise<void>;
   onLoadSharedStorageProfiles: () => Promise<void>;
   onSetActiveStorageProfile: (profileId: string) => Promise<void>;
   onDisconnectStorageProfile: (profileId: string) => Promise<void>;

@@ -21,8 +21,17 @@ pub fn mint_ephemeral_session(
     operation_id: &str,
 ) -> AppResult<EphemeralRcloneSession> {
     let input = to_input(provider, credentials, fields, bucket, prefix, remote_name)?;
-    session_from_input(&input, operation_id, TokenMode::Operation)
-        .map_err(|e| AppError::InvalidInput(e.to_string()))
+    let mut session = session_from_input(&input, operation_id, TokenMode::Operation)
+        .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+    let no_create = match session.backend_type.as_str() {
+        "s3" | "google cloud storage" => Some("no_check_bucket = true\n"),
+        "azureblob" => Some("no_check_container = true\n"),
+        _ => None,
+    };
+    if let Some(no_create) = no_create {
+        session.config_ini.push_str(no_create);
+    }
+    Ok(session)
 }
 
 pub fn mint_config_ini(
@@ -58,7 +67,7 @@ pub fn storage_source(
     }
 }
 
-fn to_input(
+pub(super) fn to_input(
     provider: &StorageProvider,
     credentials: &StorageCredential,
     fields: &HashMap<String, String>,
@@ -79,7 +88,7 @@ fn to_input(
     })
 }
 
-fn map_provider(provider: &StorageProvider) -> AppResult<ProviderKind> {
+pub(super) fn map_provider(provider: &StorageProvider) -> AppResult<ProviderKind> {
     Ok(match provider {
         StorageProvider::AmazonS3 => ProviderKind::AmazonS3,
         StorageProvider::BackblazeB2 => ProviderKind::BackblazeB2,

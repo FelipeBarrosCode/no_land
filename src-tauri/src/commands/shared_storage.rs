@@ -10,6 +10,7 @@ use crate::models::application_bundle::{
 };
 use crate::services::app_context::AppContext;
 use crate::services::remote_exec::RemoteExec;
+use crate::services::shared_storage::bucket_access;
 use crate::services::shared_storage::object_storage::StorageCredential;
 use crate::services::shared_storage::provider_profiles::{
     shared_profile_manager, SharedStorageProfileManager,
@@ -38,13 +39,13 @@ pub async fn save_static_provider_credentials(
     prefix: Option<String>,
     display_name: String,
 ) -> Result<SharedStorageProfile, FrontendError> {
-    clear_pending_oauth_sessions(context.inner()).await?;
-    let provider: StorageProvider = serde_json::from_str(&format!(r#"\"{}\""#, provider))
+    let provider: StorageProvider = serde_json::from_value(serde_json::Value::String(provider))
         .map_err(|e| AppError::InvalidInput(format!("Unknown provider: {e}")))?;
-
     let raw_fields: HashMap<String, String> = serde_json::from_str(&credentials_json)
         .map_err(|e| AppError::InvalidInput(format!("Invalid credentials payload: {e}")))?;
+    let bucket = normalize_destination_bucket(&provider, bucket.as_deref(), &raw_fields)?;
     let credentials = build_storage_credentials(&provider, &raw_fields)?;
+    clear_pending_oauth_sessions(context.inner()).await?;
 
     let manager = get_profile_manager();
     let profile = manager
@@ -68,6 +69,7 @@ pub async fn save_static_provider_credentials(
         bucket: bucket.clone(),
         prefix: prefix.clone(),
         active: true,
+        destination_ready: false,
     };
 
     context
@@ -87,9 +89,20 @@ pub async fn save_static_provider_credentials(
 }
 
 #[tauri::command]
+pub async fn check_shared_storage_bucket_access(
+    context: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<Option<&'static str>, FrontendError> {
+    Ok(bucket_access::check(context.inner(), &profile_id)
+        .await
+        .err())
+}
+
+#[tauri::command]
 pub async fn test_shared_storage_connection(
     context: State<'_, AppContext>,
     profile_id: String,
+    prepare_destination: Option<bool>,
 ) -> Result<SharedStorageTestResult, FrontendError> {
     info!("Testing shared storage connection for profile: {profile_id}");
 
@@ -108,6 +121,7 @@ pub async fn test_shared_storage_connection(
         &remote,
         &target_user,
         Some(&profile_id),
+        prepare_destination.unwrap_or(false),
     )
     .await
     .map_err(Into::into)
@@ -215,6 +229,46 @@ pub async fn disconnect_shared_storage_profile(
 
     info!("Shared storage profile disconnected and deleted: {profile_id}");
     Ok(())
+}
+
+fn normalize_destination_bucket(
+    provider: &StorageProvider,
+    bucket: Option<&str>,
+    fields: &HashMap<String, String>,
+) -> Result<Option<String>, FrontendError> {
+    let key = match provider {
+        StorageProvider::AzureBlob => "container",
+        StorageProvider::DigitalOceanSpaces => "space_name",
+        StorageProvider::BackblazeB2
+        | StorageProvider::AmazonS3
+        | StorageProvider::CloudflareR2
+        | StorageProvider::Wasabi
+        | StorageProvider::GenericS3
+        | StorageProvider::GoogleCloudStorage => "bucket",
+        _ => return Ok(None),
+    };
+    let bucket = bucket.map(str::trim).filter(|value| !value.is_empty());
+    let field = fields
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    if bucket
+        .zip(field)
+        .is_some_and(|(first, second)| first != second)
+    {
+        return Err(AppError::InvalidInput(format!("Conflicting destination name: {key}")).into());
+    }
+    let name = bucket
+        .or(field)
+        .ok_or_else(|| AppError::InvalidInput(format!("Missing required field: {key}")))?;
+    if matches!(name, "." | "..")
+        || name
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+    {
+        return Err(AppError::InvalidInput(format!("Invalid destination name: {key}")).into());
+    }
+    Ok(Some(name.to_owned()))
 }
 
 fn required_field<'a>(
@@ -647,6 +701,7 @@ pub async fn complete_oauth_authorization(
             .cloned()
             .or_else(|| session.oauth_fields.get("remote_path").cloned()),
         active: true,
+        destination_ready: false,
     };
     context
         .update_state(|state| {

@@ -750,11 +750,18 @@ export async function saveStaticProviderCredentials(
   });
 }
 
+// Use a distinct invoke: an older desktop binary must not fall back to a write-capable probe.
+export async function checkSharedStorageBucketAccess(profileId: string): Promise<string | null> {
+  return invokeSafe<string | null>("check_shared_storage_bucket_access", { profileId });
+}
+
 export async function testSharedStorageConnection(
   profileId: string,
+  prepareDestination = false,
 ): Promise<SharedStorageTestResult> {
   return invokeSafe<SharedStorageTestResult>("test_shared_storage_connection", {
     profileId,
+    prepareDestination,
   });
 }
 

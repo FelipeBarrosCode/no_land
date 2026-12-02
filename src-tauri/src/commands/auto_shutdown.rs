@@ -45,6 +45,12 @@ fn validate_auto_shutdown_request(
             )
         })?;
 
+    if !active_profile.destination_ready {
+        return Err(AppError::InvalidInput(
+            "Create or verify the active storage destination before enabling automatic backup and shutdown.".into(),
+        ));
+    }
+
     let profile_secrets = state
         .shared_storage_credentials
         .profiles
@@ -337,6 +343,7 @@ mod tests {
             bucket: None,
             prefix: None,
             active: true,
+            destination_ready: true,
         });
         state.shared_storage_credentials.repository_key_hex = "ab".repeat(32);
         state.shared_storage_credentials.profiles.insert(

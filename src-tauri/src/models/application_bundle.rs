@@ -23,6 +23,7 @@ pub enum SharedStorageStatus {
     NotConfigured,
     AuthenticationRequired,
     Testing,
+    DestinationSetupRequired,
     Connected,
     Expired,
     Invalid,
@@ -204,4 +205,7 @@ pub struct ProfileReference {
     pub prefix: Option<String>,
     #[serde(default)]
     pub active: bool,
+    /// An explicit destination setup completed and verified the saved profile.
+    #[serde(default)]
+    pub destination_ready: bool,
 }
