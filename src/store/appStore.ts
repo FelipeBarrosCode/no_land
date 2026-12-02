@@ -340,7 +340,8 @@ interface AppStore {
     sunshinePassword: string,
   ) => Promise<void>;
   rebootInstanceServices: (instanceId: number) => Promise<string | null>;
-  destroyInstance: (instanceId: number) => Promise<void>;
+  destroyingInstanceId: number | null;
+  destroyInstance: (instanceId: number, skipBackup?: boolean) => Promise<void>;
 
   micConfig: InstanceMicConfig | null;
   micStatus: InstanceMicRuntimeStatus | null;
@@ -462,6 +463,7 @@ interface AsyncActionOptions {
   key: string;
   label: string;
   detail?: string;
+  instanceId?: number;
   blocking?: boolean;
   background?: boolean;
 }
@@ -599,7 +601,7 @@ async function applyProvisioningEventState(
     }
   }
 
-  if (event.state === "Ready") {
+  if (event.state === "Ready" || event.state === "Idle") {
     try {
       latestAppState = await getAppState();
     } catch {
@@ -661,7 +663,7 @@ async function applyProvisioningEventState(
       return updates;
     }
 
-    if (event.isError || PROVISIONING_INTERACTIVE_STATES.has(event.state)) {
+    if (event.isError || event.state === "Idle" || PROVISIONING_INTERACTIVE_STATES.has(event.state)) {
       updates.busy = false;
       if (state.blockingAction?.key === "provisioning.flow") {
         updates.blockingAction = null;
@@ -682,6 +684,7 @@ async function applyProvisioningEventState(
       progress: getProvisioningProgress(event.state),
       mode: "determinate",
       stage: event.state,
+      instanceId: event.instanceId ?? null,
     });
 
     return updates;
@@ -996,6 +999,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           key: options.key,
           label: options.label,
           detail: options.detail,
+          instanceId: options.instanceId,
           progress: null,
           mode: "indeterminate",
         }),
@@ -1105,6 +1109,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     embeddedMoonlightStatus: null,
     activeMoonlightPairing: null,
     instanceActionRunning: false,
+    destroyingInstanceId: null,
     launchLibrary: null,
     launchLibraryLoading: false,
     launchSoftwareJob: null,
@@ -2134,6 +2139,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       return await runInstanceTask(
         {
           key: "instance.storage.sync",
+          instanceId,
           label: translate("generated.38928c388adf6720"),
           detail:
             translate("generated.ddf87f6b45c36b44"),
@@ -2192,6 +2198,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       return await runInstanceTask(
         {
           key: "instance.storage.export",
+          instanceId,
           label: translate("generated.6e9fc8a84aaaa28a"),
           detail: translate("generated.744d5005ed49ebf5"),
           blocking: false,
@@ -2241,6 +2248,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       await runInstanceTask(
         {
           key: "instance.files.upload",
+          instanceId,
           label: translate("generated.e91ca92cc5ad0131"),
           detail: translate("generated.f49ff416f3bf8c04"),
           blocking: false,
@@ -2497,6 +2505,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       return await runInstanceTask(
         {
           key: "instance.services.reboot",
+          instanceId,
           label: translate("generated.f87a66adc3a6aab5"),
           detail:
             translate("generated.3fd8445568ced854"),
@@ -2508,33 +2517,31 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
 
-    destroyInstance: async (instanceId) => {
-      let providerDestroyed = false;
-      await runInstanceTask(
-        {
-          key: "instance.destroy",
-          label: translate("generated.0c9df74dc6eeab50"),
-          detail:
-            translate("generated.9bb868b4f3f40791"),
-          blocking: true,
-        },
-        async () => {
-          await destroyInstance(instanceId);
-          providerDestroyed = true;
-          const appState = await getAppState();
-          set((state) => ({
-            appState,
-            embeddedMoonlightStatus:
-              state.embeddedMoonlightStatus?.instanceId === instanceId
-                ? null
-                : state.embeddedMoonlightStatus,
-            activeMoonlightPairing: null,
-          }));
-        },
-        undefined,
-      );
-      useFeedbackStore.getState().invalidate();
-      if (!providerDestroyed) throw new Error("Rental destruction was not confirmed.");
+    destroyInstance: async (instanceId, skipBackup = false) => {
+      if (get().destroyingInstanceId !== null) {
+        throw new Error("A rental destruction is already in progress.");
+      }
+      // Do not replace or clear the provisioning or transfer overlay. Its
+      // operation remains responsible for publishing its own terminal state.
+      set({ destroyingInstanceId: instanceId, error: null });
+      try {
+        await destroyInstance(instanceId, skipBackup);
+        const appState = await getAppState().catch(() => null);
+        set((state) => ({
+          ...(appState ? { appState } : {}),
+          rentedInstances: state.rentedInstances.filter((rental) => rental.instanceId !== instanceId),
+          embeddedMoonlightStatus: state.embeddedMoonlightStatus?.instanceId === instanceId
+            ? null : state.embeddedMoonlightStatus,
+          ...(state.appState?.instance.instanceId === instanceId ? { activeMoonlightPairing: null } : {}),
+        }));
+      } catch (error) {
+        const message = mapError(error);
+        set({ error: message });
+        throw new Error(message);
+      } finally {
+        set({ destroyingInstanceId: null });
+        useFeedbackStore.getState().invalidate();
+      }
     },
 
 

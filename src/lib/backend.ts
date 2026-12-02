@@ -990,8 +990,8 @@ export async function rebootInstanceServices(
 }
 
 
-export async function destroyInstance(instanceId: number): Promise<void> {
-  return invokeSafe<void>("destroy_instance", { instanceId });
+export async function destroyInstance(instanceId: number, skipBackup = false): Promise<void> {
+  return invokeSafe<void>("destroy_instance", { instanceId, skipBackup });
 }
 
 

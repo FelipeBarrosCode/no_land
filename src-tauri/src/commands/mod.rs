@@ -2861,12 +2861,9 @@ pub async fn get_rented_instances(
             warn!(%error, "Moonlight configuration unavailable while listing instances; overlay defaults apply");
             crate::moonlight::domain::MoonlightConfiguration::default()
         });
+    // Vast's account list determines which rentals to show, not their readiness.
     let mut instances = instances_source
         .into_iter()
-        .filter(|instance| {
-            let status = instance.status.to_ascii_lowercase();
-            !status.contains("destroy") && !status.contains("stopped") && !status.contains("exited")
-        })
         .map(|instance| {
             let server = state
                 .provisioned_servers
@@ -4376,7 +4373,7 @@ pub async fn reconnect_instance_wireguard(
     .map_err(Into::into)
 }
 
-async fn teardown_local_instance_session(
+pub(crate) async fn teardown_local_instance_session(
     app: &AppHandle,
     context: &AppContext,
     moonlight: &MoonlightManager,
@@ -4449,10 +4446,17 @@ pub async fn destroy_instance(
     context: State<'_, AppContext>,
     moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
+    skip_backup: Option<bool>,
 ) -> Result<(), FrontendError> {
+    let reservation = InstanceLifecycleService::reserve_destroy(
+        context.inner(),
+        instance_id,
+        skip_backup.unwrap_or(false),
+    )
+    .await?;
     teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
 
-    InstanceLifecycleService::destroy_instance(context.inner(), instance_id)
+    InstanceLifecycleService::destroy_instance(context.inner(), reservation, None)
         .await
         .map_err(Into::into)
 }

@@ -4,6 +4,7 @@ import { useLocalization, translate } from "../../lib/i18n";
 import { Button } from "../../components/ui/Button";
 import { SpriteIcon } from "../../components/ui/SpriteIcon";
 import type { RentedInstanceSummary } from "../../lib/types";
+import { useAppStore } from "../../store/appStore";
 import { DestroyFeedbackConfirmation } from "../feedback/DestroyFeedbackConfirmation";
 
 interface Props {
@@ -15,7 +16,7 @@ interface Props {
   onOpenLaunchLibrary: (instanceId: number) => void;
   onDisplay: (instanceId: number) => void;
   onReboot: (instanceId: number) => void;
-  onDestroy: (instanceId: number) => Promise<void>;
+  onDestroy: (instanceId: number, skipBackup?: boolean) => Promise<void>;
   onSaveStorage: (instanceId: number) => void;
   onSyncStorage: (instanceId: number) => void;
 }
@@ -35,8 +36,14 @@ export function InstanceCardActions({
 }: Props) {
   const { t } = useLocalization();
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
-  const isRunning = instance.status.toLowerCase().includes("run");
-  const actionDisabled = busy || instanceActionRunning;
+  const status = instance.status.toLowerCase();
+  const isOffline = ["inactive", "stopped", "exited", "destroy", "deleted"].some((value) =>
+    status.includes(value),
+  );
+  const isRunning = !isOffline && status.includes("run");
+  const destroyingInstanceId = useAppStore((state) => state.destroyingInstanceId);
+  const destroyingThisInstance = destroyingInstanceId === instance.instanceId;
+  const actionDisabled = busy || instanceActionRunning || destroyingThisInstance || isOffline;
   const loadingKey = blockingAction?.key ?? null;
   const transferRunning =
     loadingKey === "instance.storage.export" ||
@@ -118,8 +125,8 @@ export function InstanceCardActions({
         <Button
           variant="ghost"
           className={`w-full text-[14px] ${showDestroyConfirm ? "text-red-400 border-red-500/50" : ""}`}
-          disabled={actionDisabled}
-          loading={loadingKey === "instance.destroy"}
+          disabled={destroyingInstanceId !== null}
+          loading={destroyingThisInstance}
           loadingText={translate("generated.81718696be2eed63")}
           onClick={handleDestroy}
           aria-expanded={showDestroyConfirm}
@@ -131,7 +138,7 @@ export function InstanceCardActions({
       </div>
 
       {showDestroyConfirm && (
-        <DestroyFeedbackConfirmation instanceId={instance.instanceId} disabled={actionDisabled}
+        <DestroyFeedbackConfirmation instanceId={instance.instanceId} disabled={destroyingInstanceId !== null}
           onDestroy={onDestroy} onCancel={() => setShowDestroyConfirm(false)} />
       )}
     </div>

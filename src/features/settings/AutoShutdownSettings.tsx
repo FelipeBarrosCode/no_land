@@ -8,6 +8,7 @@ import type {
   AutoShutdownState,
   LifecycleAgentStatus,
 } from "../../lib/types";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 const TIMEOUT_OPTIONS = [
   { value: 1 / 12, label: "5 minutes" },
@@ -153,19 +154,18 @@ export function AutoShutdownSettings({
           <span className="font-display text-[10px] uppercase tracking-[0.14em] text-[#9ad9ff]">
             {translate("generated.d96b63117f00e362")}
           </span>
-          <select
+          <Dropdown
             value={timeoutMode}
             disabled={busy}
-            onChange={(event) => setTimeoutMode(event.currentTarget.value)}
-            className="border border-[#3f476c] bg-[#0b0f23] px-3 py-2 text-[1.2rem] leading-none text-[#dff8ff] outline-none transition focus:border-neon-cyan focus:shadow-[inset_0_0_0_2px_#121731,0_0_0_2px_rgba(68,214,255,0.28)] disabled:cursor-not-allowed disabled:opacity-50"
+            onValueChange={(nextValue) => setTimeoutMode(nextValue)}
           >
             {TIMEOUT_OPTIONS.map(({ value, label }) => (
-              <option key={value} value={value}>
+              <DropdownOption key={value} value={value}>
                 {translateSource(label)}
-              </option>
+              </DropdownOption>
             ))}
-            <option value="custom">{translate("generated.494ca78f7374e46f")}</option>
-          </select>
+            <DropdownOption value="custom">{translate("generated.494ca78f7374e46f")}</DropdownOption>
+          </Dropdown>
           <p className="text-[1rem] leading-snug text-[#8fa9c8]">
             {translate("generated.789d7db22ba48a3a")}
           </p>

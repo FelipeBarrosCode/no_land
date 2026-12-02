@@ -139,6 +139,7 @@ function RootRoute() {
     const interval = window.setInterval(() => void reconcileInstances(), 60_000);
     window.addEventListener("focus", reconcileInstances);
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    void reconcileInstances();
     return () => {
       window.clearInterval(interval);
       window.removeEventListener("focus", reconcileInstances);
@@ -485,13 +486,14 @@ function CloseWithInstancesModal({
       </div>
       <ModalBody className="space-y-4 px-5 py-5">
         <Card className="border border-[#9a6536] bg-[#3a2518]/60 text-[1.1rem] text-[#ffd3a3]">
-          {translate("quit.billingWarning")}
+          {translateSource("Quitting permanently destroys every rental on the connected Vast.ai account, including stopped rentals and rentals not shown in the current list. No backup will run, and unsaved data will be lost.")}
         </Card>
-        <p>{activeJobs == null ? translate("quit.jobsUnknown") : translate("quit.activeJobs", { count: activeJobs })}</p>
-        {error && <p className="border border-red-500/40 bg-red-900/20 p-3 text-red-300">{translateSource(error)}</p>}
+        <p>{activeJobs == null ? translateSource("Agent job status is unavailable. Active work will be interrupted.") : `${translateSource("Active agent jobs:")} ${activeJobs}. ${translateSource("Active work will be interrupted.")}`}</p>
+        {deleting && <p role="status">{translateSource("Stopping provisioning, destroying rentals, and checking Vast.ai before quitting…")}</p>}
+        {error && <p role="alert" className="border border-red-500/40 bg-red-900/20 p-3 text-red-300">{translateSource(error)}</p>}
         <div className="grid gap-2 sm:grid-cols-2">
           <Button variant="primary" data-mcp-allow="true" onClick={onContinue} disabled={deleting}>{translate("quit.keepOpen")}</Button>
-          <Button variant="danger" onClick={onQuit} disabled={deleting}>{translate("quit.leaveRunning")}</Button>
+          <Button variant="danger" onClick={onQuit} disabled={deleting}>{translateSource("Destroy all rentals and quit")}</Button>
           <Button variant="ghost" data-mcp-allow="true" onClick={onManageInstances} disabled={deleting}>{translate("quit.manageInstances")}</Button>
         </div>
       </ModalBody>
@@ -532,6 +534,7 @@ export function App() {
   const systemHealth = useAppStore((state) => state.systemHealth);
   const blockingAction = useAppStore((state) => state.blockingAction);
   const isBlocking = useAppStore((state) => state.isBlocking);
+  const destroyInstance = useAppStore((state) => state.destroyInstance);
   const cancelSharedStorageOperation = useAppStore(
     (state) => state.cancelSharedStorageOperation,
   );
@@ -790,10 +793,10 @@ export function App() {
   }
 
   async function quitWindow() {
+    if (closeActionRunningRef.current) return;
     closeActionRunningRef.current = true;
     setDeletingBeforeClose(true);
     setCloseGuardError(null);
-    setCloseGuardOpen(false);
     try {
       await exitApp();
     } catch (error) {
@@ -1008,6 +1011,7 @@ export function App() {
               : undefined
           }
           stopRequested={provisioningStopRequested}
+          onDestroyWithoutBackup={(id) => destroyInstance(id, true)}
         />
       )}
 
@@ -1020,6 +1024,7 @@ export function App() {
             action={blockingAction}
             inline
             className="pointer-events-auto p-4"
+            onDestroyWithoutBackup={(id) => destroyInstance(id, true)}
             onCancel={
               blockingAction.instanceId != null
                 ? () => void cancelSharedStorageOperation(blockingAction.instanceId as number)
