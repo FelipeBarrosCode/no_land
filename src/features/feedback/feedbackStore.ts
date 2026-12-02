@@ -21,7 +21,7 @@ interface FeedbackStore {
   dataRevision: number;
   warning: string | null;
   refreshStatus: () => Promise<void>;
-  enroll: (request: FeedbackEnrollmentRequest) => Promise<boolean>;
+  enroll: (request: FeedbackEnrollmentRequest | null) => Promise<boolean>;
   consent: (enabled: boolean, optionalContextEnabled: boolean) => Promise<boolean>;
   deleteContributions: () => Promise<boolean>;
   invalidate: () => void;
@@ -39,7 +39,10 @@ export const useFeedbackStore = create<FeedbackStore>((set, get) => {
   let statusSequence = 0;
   let requestedOff = false;
   function applyStatus(received: FeedbackProgramStatus) {
-    const status = requestedOff ? { ...received, enabled: false } : received;
+    const status: FeedbackProgramStatus = requestedOff ? {
+      ...received, enabled: false,
+      rentalEnrollment: received.rentalEnrollment === "ready" ? "required" : received.rentalEnrollment,
+    } : received;
     const old = get().status;
     const identityChanged = feedbackViewerKey(status) !== feedbackViewerKey(old) ||
       JSON.stringify(status.pendingControlAction) !== JSON.stringify(old.pendingControlAction) ||
@@ -61,7 +64,7 @@ export const useFeedbackStore = create<FeedbackStore>((set, get) => {
     statusSequence += 1;
     set({ controlBusy: true, controlError: null });
     requestedOff = !enabled;
-    applyStatus({ ...get().status, enabled: false });
+    applyStatus({ ...get().status, enabled: false, rentalEnrollment: "pending" });
     get().invalidate();
     try {
       applyStatus(await action());
@@ -71,7 +74,7 @@ export const useFeedbackStore = create<FeedbackStore>((set, get) => {
       // decides whether a withdrawal/deletion is pending; never claim success.
       try { applyStatus(await feedbackProgramStatus()); }
       catch { applyStatus(normalizeFeedbackStatus(null)); }
-      set({ controlError: "The program change could not be confirmed. Check local status and any pending control below before retrying. Rental and streaming are unaffected." });
+      set({ controlError: "The program change could not be confirmed. Check local status and any pending control below before retrying. Existing rentals and streaming are unaffected." });
       return false;
     } finally { set({ controlBusy: false }); }
   }

@@ -17,35 +17,6 @@ pub struct InstanceManager {
 }
 
 impl InstanceManager {
-    pub async fn create_instance(
-        &self,
-        api: &VastApiClient,
-        context: &super::app_context::AppContext,
-        pending_feedback: Option<&str>,
-        label: &str,
-        offer_id: u64,
-        template_hash: &str,
-        storage_gb: u32,
-        env_vars: Option<serde_json::Value>,
-    ) -> AppResult<VastInstance> {
-        let pending_feedback = pending_feedback.map(str::to_string);
-        api.create_instance(
-            offer_id,
-            template_hash,
-            storage_gb,
-            label,
-            env_vars,
-            |instance_id| async move {
-                super::provider_creation::ProviderCreationService::accepted(
-                    context,
-                    pending_feedback,
-                    instance_id,
-                )
-                .await;
-            },
-        )
-        .await
-    }
 
     pub async fn wait_until_ssh_ready<F>(
         &self,
@@ -104,12 +75,8 @@ impl InstanceManager {
             };
             on_poll(attempt, &instance);
 
-            if !instance.image_runtype.trim().is_empty() && !instance.is_vm_runtime() {
-                return Err(AppError::Provisioning(format!(
-                    "Instance {} is not VM runtime while waiting for readiness (runtime='{}'). Choose a VM-backed offer/template.",
-                    instance_id,
-                    instance.image_runtype.trim()
-                )));
+            if instance.has_runtime_metadata() {
+                super::runtime_backend::require_provisioning_backend(&instance)?;
             }
 
             if instance.is_inactive() {

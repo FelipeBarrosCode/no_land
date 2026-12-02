@@ -39,6 +39,7 @@ function RootRoute() {
   const appState = useAppStore((state) => state.appState);
   const busy = useAppStore((state) => state.busy);
   const offers = useAppStore((state) => state.offers);
+  const offersCoverage = useAppStore((state) => state.offersCoverage);
   const rentedInstances = useAppStore((state) => state.rentedInstances);
   const embeddedMoonlightStatus = useAppStore(
     (state) => state.embeddedMoonlightStatus,
@@ -194,6 +195,7 @@ function RootRoute() {
     <DashboardScreen
       appState={appState}
       offers={offers}
+      offersCoverage={offersCoverage}
       rentedInstances={rentedInstances}
       embeddedMoonlightStatus={embeddedMoonlightStatus}
       searchingOffers={searchingOffers}
@@ -1034,7 +1036,7 @@ export function App() {
         </div>
       )}
 
-      <FeedbackProgramEntry />
+      <FeedbackProgramEntry onboardingComplete={appState?.onboardingCompleted === true} />
       <McpApprovals />
       <HashRouter>
         <Routes>

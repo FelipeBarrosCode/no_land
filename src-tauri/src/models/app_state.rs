@@ -2,9 +2,12 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use noland_network_contracts::runtime_qualification::ExecutionBackend;
 pub use noland_network_contracts::state::{
     ConnectionPreference, InstanceNetworkState, NetworkEndpoint, PathAvailability, TransportKind,
 };
+
+pub const STATE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,7 +59,7 @@ impl Default for PersistedAppState {
     fn default() -> Self {
         Self {
             mcp: noland_mcp::policy::Config::default(),
-            version: 5,
+            version: STATE_SCHEMA_VERSION,
             onboarding_completed: false,
             has_completed_guided_setup: false,
             credentials: CredentialsState::default(),
@@ -199,6 +202,8 @@ pub struct ServerPreferences {
     pub min_reliability: f64,
     pub storage_gb: u32,
     pub template_hash: String,
+    #[serde(default = "default_docker_template_hash")]
+    pub docker_template_hash: String,
     pub max_hourly_price: f64,
     pub min_hourly_price: f64,
     pub require_verified: bool,
@@ -233,6 +238,7 @@ impl Default for ServerPreferences {
             min_reliability: 0.8,
             storage_gb: 100,
             template_hash: "566868bff8b15eef891ee706acbbb5e5".to_string(),
+            docker_template_hash: default_docker_template_hash(),
             max_hourly_price: 0.0, // 0 means no limit
             min_hourly_price: 0.0,
             require_verified: false,
@@ -252,6 +258,17 @@ impl Default for ServerPreferences {
     }
 }
 
+fn default_docker_template_hash() -> String {
+    "08f28529944b227aeb7e1370be6609f5".to_string()
+}
+
+/// Validates only the Vast template ID format, not the image or rental's capabilities.
+pub fn normalize_docker_template_hash(hash: &str) -> Option<String> {
+    let hash = hash.trim();
+    (hash.is_empty() || (hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())))
+        .then(|| hash.to_ascii_lowercase())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -268,6 +285,10 @@ fn default_mic_device_name() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct OfferCandidate {
     pub id: u64,
+    #[serde(default)]
+    pub candidate_key: String,
+    #[serde(default = "legacy_offer_backend")]
+    pub execution_backend: ExecutionBackend,
     #[serde(default)]
     pub machine_id: Option<String>,
     pub host_id: Option<u64>,
@@ -312,6 +333,20 @@ pub struct OfferCandidate {
     pub has_avx: bool,
 }
 
+fn legacy_offer_backend() -> ExecutionBackend {
+    ExecutionBackend::Kvm
+}
+
+impl OfferCandidate {
+    pub fn candidate_key(&self) -> String {
+        let backend = match self.execution_backend {
+            ExecutionBackend::Kvm => "kvm",
+            ExecutionBackend::Docker => "docker",
+        };
+        format!("vast:{backend}:{}:{}", self.id, self.offer_type)
+    }
+}
+
 /// A two-letter geolocation code with the number of rentable offers Vast
 /// currently serves there. Used to constrain the server-picker country list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,7 +357,7 @@ pub struct OfferCountryAvailability {
 }
 
 /// Paid-request safety, not feedback state. Never upload this object.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderCreationAttempt {
     pub request_id: String,
@@ -334,12 +369,25 @@ pub struct ProviderCreationAttempt {
     pub requested_at: String,
     pub confirmed_instance_id: Option<u64>,
     pub feedback_session_id: Option<String>,
+    #[serde(default)]
+    pub launch_intent: Option<ProviderLaunchIntent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderLaunchIntent {
+    pub execution_backend: ExecutionBackend,
+    pub template_hash: String,
+    pub storage_gb: u32,
+    pub candidate_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceState {
     pub instance_id: Option<u64>,
+    #[serde(default)]
+    pub execution_backend: Option<ExecutionBackend>,
     #[serde(default)]
     pub machine_id: Option<String>,
     #[serde(default)]
@@ -365,6 +413,7 @@ impl Default for InstanceState {
     fn default() -> Self {
         Self {
             instance_id: None,
+            execution_backend: None,
             machine_id: None,
             feedback_session_id: None,
             feedback_journal_ref: None,
@@ -642,6 +691,8 @@ pub struct ServerPreferencesUpdate {
     pub min_reliability: f64,
     pub storage_gb: u32,
     pub template_hash: String,
+    #[serde(default)]
+    pub docker_template_hash: Option<String>,
     pub max_hourly_price: f64,
     pub min_hourly_price: f64,
     pub require_verified: bool,
@@ -662,6 +713,7 @@ pub struct ServerPreferencesUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RentedInstanceSummary {
+    pub execution_backend: Option<ExecutionBackend>,
     /// Feedback identity never takes the legacy JavaScript Number round trip.
     pub provider_instance_id: String,
     pub machine_id: Option<String>,
@@ -725,6 +777,8 @@ pub struct RemoteDisplayState {
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionedServerState {
     pub instance_id: u64,
+    #[serde(default)]
+    pub execution_backend: Option<ExecutionBackend>,
     #[serde(default)]
     pub machine_id: Option<String>,
     #[serde(default)]
@@ -811,6 +865,7 @@ impl ProvisionedServerState {
     pub fn new(instance_id: u64) -> Self {
         Self {
             instance_id,
+            execution_backend: None,
             machine_id: None,
             feedback_session_id: None,
             feedback_journal_ref: None,

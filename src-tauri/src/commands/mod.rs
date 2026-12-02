@@ -1947,13 +1947,21 @@ pub async fn set_os_location(
     Ok(next_state)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferSearchPage {
+    pub(crate) offers: Vec<OfferCandidate>,
+    coverage: crate::services::vast_api::OfferSearchCoverage,
+    has_next_page: bool,
+}
+
 #[tauri::command]
 pub async fn search_offers(
     limit: Option<usize>,
     page: Option<usize>,
     page_size: Option<usize>,
     context: State<'_, AppContext>,
-) -> Result<Vec<crate::models::app_state::OfferCandidate>, FrontendError> {
+) -> Result<OfferSearchPage, FrontendError> {
     let state_snapshot = context.state.read().await.clone();
     if state_snapshot.credentials.vast_api_key.trim().is_empty() {
         return Err(AppError::InvalidInput(
@@ -2000,8 +2008,8 @@ pub async fn search_offers(
             Some(country_code.as_str())
         };
 
-    let offers = vast
-        .search_offers(
+    let search = vast
+        .search_offers_with_coverage(
             state_snapshot.server_preferences.min_reliability,
             fetch_limit,
             state_snapshot.server_preferences.storage_gb,
@@ -2009,13 +2017,17 @@ pub async fn search_offers(
             state_snapshot.server_preferences.require_verified,
             state_snapshot.server_preferences.require_datacenter,
             state_snapshot.server_preferences.require_avx,
+            crate::models::app_state::ExecutionBackend::Kvm,
         )
         .await?;
+    if context.load_state().await.credentials.vast_api_key != state_snapshot.credentials.vast_api_key {
+        return Err(AppError::Cancelled.into());
+    }
 
     let selector = OfferSelector {
         scoring: context.config.scoring.clone(),
     };
-    let ranked = selector.rank_offers(offers, &state_snapshot.location);
+    let ranked = selector.rank_offers(search.offers, &state_snapshot.location);
 
     let filtered: Vec<_> = ranked
         .into_iter()
@@ -2040,7 +2052,11 @@ pub async fn search_offers(
         })
         .await?;
 
-    Ok(paged)
+    Ok(OfferSearchPage {
+        offers: paged,
+        coverage: search.coverage,
+        has_next_page: filtered.len() > page_start.saturating_add(requested_page_size),
+    })
 }
 
 fn offer_matches_server_preferences(
@@ -2152,7 +2168,8 @@ pub async fn list_available_offer_countries(
 
 #[tauri::command]
 pub async fn select_offer(
-    offer_id: u64,
+    offer_id: Option<u64>,
+    candidate_key: Option<String>,
     storage_gb: u32,
     context: State<'_, AppContext>,
 ) -> Result<PersistedAppState, FrontendError> {
@@ -2162,7 +2179,11 @@ pub async fn select_offer(
 
     let selected = {
         let cache = context.offer_cache.read().await;
-        cache.iter().find(|offer| offer.id == offer_id).cloned()
+        let mut offers = cache.iter().filter(|offer| match candidate_key.as_deref() {
+            Some(key) => offer.candidate_key() == key && offer_id.is_none_or(|id| offer.id == id),
+            None => offer_id == Some(offer.id),
+        });
+        offers.next().filter(|_| offers.next().is_none()).cloned()
     }
     .ok_or_else(|| {
         AppError::NotFound(
@@ -2170,6 +2191,7 @@ pub async fn select_offer(
         )
     })?;
 
+    crate::services::runtime_backend::require_new_rental(selected.execution_backend)?;
     if storage_gb > selected.available_storage_gb.min(10000) {
         return Err(AppError::InvalidInput(format!(
             "Storage must be between 30GB and {}GB for this offer",
@@ -2218,6 +2240,13 @@ pub async fn start_play_flow(
         .into());
     }
 
+    let snapshot = context.load_state().await;
+    if snapshot.pending_provider_creation.is_none() {
+        if let Some(offer) = &snapshot.selected_offer {
+            crate::services::runtime_backend::require_new_rental(offer.execution_backend)?;
+            context.feedback.require_rental_enrollment(context.inner()).await?;
+        }
+    }
     stop_active_stream_if_needed(&app, moonlight.inner()).await?;
     OrchestrationService::start_play_flow(app, context.inner().clone()).await?;
     Ok(())
@@ -2486,6 +2515,7 @@ pub(super) async fn start_launch_pc_for_instance(
     context: &AppContext,
     moonlight: &MoonlightManager,
 ) -> Result<String, FrontendError> {
+    crate::services::runtime_backend::require_streaming_backend(context, instance_id).await?;
     stop_active_stream_if_needed(app, moonlight).await?;
     ensure_network_agent_for_stream(context, instance_id).await;
     context
@@ -2832,6 +2862,9 @@ pub async fn get_rented_instances(
     let list_result = vast.list_instances().await;
     let instances_source = match list_result {
         Ok(instances) => {
+            if context.load_state().await.credentials.vast_api_key != state.credentials.vast_api_key {
+                return Err(AppError::Cancelled.into());
+            }
             if let Err(error) = InstanceLifecycleService::reconcile_owned_instances(
                 context.inner(),
                 &instances,
@@ -2879,6 +2912,10 @@ pub async fn get_rented_instances(
                 &host_id,
             ));
             RentedInstanceSummary {
+                execution_backend: crate::services::runtime_backend::effective_backend(
+                    &instance,
+                    server.and_then(|record| record.execution_backend),
+                ),
                 provider_instance_id: instance.id.to_string(),
                 machine_id: instance.machine_id.clone(),
                 performance_overlay_enabled:
@@ -3055,6 +3092,18 @@ pub async fn update_server_preferences(
     let min_reliability = payload.min_reliability;
     let storage_gb = payload.storage_gb;
     let template_hash = payload.template_hash.trim().to_string();
+    let docker_template_hash = payload
+        .docker_template_hash
+        .as_deref()
+        .map(|hash| {
+            crate::models::app_state::normalize_docker_template_hash(hash).ok_or_else(|| {
+                AppError::InvalidInput(
+                    "Enter a 32-character hexadecimal Docker template hash, or leave it blank."
+                        .into(),
+                )
+            })
+        })
+        .transpose()?;
     let max_hourly_price = payload.max_hourly_price.max(0.0);
     let min_hourly_price = payload.min_hourly_price.max(0.0);
     let require_verified = payload.require_verified;
@@ -3076,6 +3125,9 @@ pub async fn update_server_preferences(
             state.server_preferences.min_reliability = min_reliability;
             state.server_preferences.storage_gb = storage_gb;
             state.server_preferences.template_hash = template_hash.clone();
+            if let Some(hash) = docker_template_hash {
+                state.server_preferences.docker_template_hash = hash;
+            }
             state.server_preferences.max_hourly_price = max_hourly_price;
             state.server_preferences.min_hourly_price = min_hourly_price;
             state.server_preferences.require_verified = require_verified;
@@ -4539,6 +4591,7 @@ pub async fn apply_instance_display_mode(
     let _action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "display apply")
             .await?;
+    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id).await?;
     let result = async {
         let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
         let state = context.load_state().await;
@@ -4593,6 +4646,7 @@ pub async fn reboot_instance_services(
 ) -> Result<String, FrontendError> {
     let _action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "reboot").await?;
+    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id).await?;
     let result = async {
         let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
         let target_user = context.config.audio_target_user.clone();
@@ -5363,6 +5417,10 @@ pub async fn moonlight_start_stream(
     moonlight: State<'_, MoonlightManager>,
     input: MoonlightStartStreamInput,
 ) -> Result<MoonlightStartStreamResponse, FrontendError> {
+    let state = context.load_state().await;
+    if let Some(instance_id) = resolve_instance_id_for_embedded_host(&state, &input.host_id) {
+        crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id).await?;
+    }
     ensure_embedded_identity_ready_for_explicit_action(context.inner(), moonlight.inner())
         .await
         .map_err(moonlight_frontend_error)?;

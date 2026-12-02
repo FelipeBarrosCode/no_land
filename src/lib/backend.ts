@@ -11,7 +11,7 @@ import type {
   LifecycleAgentStatus,
   ManualLocationInput,
   MoonlightPreferences,
-  OfferCandidate,
+  OfferSearchPage,
   OnboardingPayload,
   PlatformCredentialsUpdate,
   PersistedAppState,
@@ -169,8 +169,8 @@ export async function setOsLocation(
 export async function searchOffers(
   page = 1,
   pageSize = 24,
-): Promise<OfferCandidate[]> {
-  return invokeSafe<OfferCandidate[]>("search_offers", { page, pageSize });
+): Promise<OfferSearchPage> {
+  return invokeSafe<OfferSearchPage>("search_offers", { page, pageSize });
 }
 
 export async function listAvailableOfferCountries(): Promise<
@@ -180,10 +180,10 @@ export async function listAvailableOfferCountries(): Promise<
 }
 
 export async function selectOffer(
-  offerId: number,
+  candidateKey: string,
   storageGb: number,
 ): Promise<PersistedAppState> {
-  return invokeSafe<PersistedAppState>("select_offer", { offerId, storageGb });
+  return invokeSafe<PersistedAppState>("select_offer", { candidateKey, storageGb });
 }
 
 export async function startPlayFlow(): Promise<void> {

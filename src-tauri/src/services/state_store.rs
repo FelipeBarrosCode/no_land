@@ -7,8 +7,8 @@ use tokio::fs;
 use crate::{
     errors::{AppError, AppResult},
     models::app_state::{
-        ConnectionProvider, NetworkEndpoint, PathAvailability, PersistedAppState, TransportKind,
-        WireGuardSetupStatus,
+        ConnectionProvider, ExecutionBackend, NetworkEndpoint, PathAvailability, PersistedAppState,
+        TransportKind, WireGuardSetupStatus, STATE_SCHEMA_VERSION,
     },
     utils::atomic_file::write_atomically,
 };
@@ -67,7 +67,12 @@ impl JsonStateStore {
         };
         baseline["feedbackProgram"] = serde_json::to_value(feedback)?;
         let mut migrated: PersistedAppState = serde_json::from_value(baseline)?;
+        if let Some(offer) = &mut migrated.selected_offer {
+            offer.candidate_key = offer.candidate_key();
+        }
         let current_instance_id = migrated.instance.instance_id;
+        let migrate_v5_runtime = self.current_version >= STATE_SCHEMA_VERSION
+            && raw_value.get("version").and_then(Value::as_u64) == Some(5);
         let direct_endpoint = (!migrated.wireguard.endpoint_host.trim().is_empty()
             && migrated.wireguard.endpoint_port != 0)
             .then(|| NetworkEndpoint {
@@ -75,6 +80,19 @@ impl JsonStateStore {
                 port: migrated.wireguard.endpoint_port,
             });
         for server in &mut migrated.provisioned_servers {
+            // V5 reached NVIDIA provisioning only after the VM gate. A record made
+            // by importing the owned-instance list has no such provenance.
+            if migrate_v5_runtime
+                && server.execution_backend.is_none()
+                && server.offer_id.is_some()
+                && server.steps.instance_created
+                && server.steps.nvidia_headless_configured
+            {
+                server.execution_backend = Some(ExecutionBackend::Kvm);
+                if current_instance_id == Some(server.instance_id) {
+                    migrated.instance.execution_backend = server.execution_backend;
+                }
+            }
             server.connection_provider = ConnectionProvider::Wireguard;
             server.embedded_moonlight_pipeline_enabled = true;
             if server.embedded_moonlight_host_id.trim().is_empty() {
@@ -238,6 +256,36 @@ fn reconcile_json(target: &mut Value, source: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn v5_preserves_provisioned_vm_provenance_but_leaves_unclassified_imports_unknown() {
+        use crate::models::app_state::{ExecutionBackend, STATE_SCHEMA_VERSION};
+        let mut state = PersistedAppState {
+            version: 5,
+            ..Default::default()
+        };
+        let mut vm = ProvisionedServerState::new(37);
+        vm.offer_id = Some(730);
+        vm.steps.instance_created = true;
+        vm.steps.nvidia_headless_configured = true;
+        state
+            .provisioned_servers
+            .extend([vm, ProvisionedServerState::new(38)]);
+        state.instance.instance_id = Some(37);
+        let store = JsonStateStore::new(PathBuf::new(), STATE_SCHEMA_VERSION);
+        let migrated = store
+            .migrate_value(serde_json::to_value(state).unwrap())
+            .unwrap();
+        assert_eq!(migrated.version, STATE_SCHEMA_VERSION);
+        assert_eq!(
+            migrated.provisioned_servers[0].execution_backend,
+            Some(ExecutionBackend::Kvm)
+        );
+        assert_eq!(
+            migrated.instance.execution_backend,
+            Some(ExecutionBackend::Kvm)
+        );
+        assert_eq!(migrated.provisioned_servers[1].execution_backend, None);
+    }
     use std::path::PathBuf;
 
     use serde_json::json;
@@ -256,6 +304,70 @@ mod tests {
         ));
         std::fs::create_dir_all(&base).unwrap();
         base.join("state.json")
+    }
+
+    #[tokio::test]
+    async fn docker_template_hash_defaults_and_persists_separately_from_kvm() {
+        use crate::models::app_state::{
+            normalize_docker_template_hash, ServerPreferencesUpdate, STATE_SCHEMA_VERSION,
+        };
+
+        let path = temp_state_path("docker-template-hash");
+        let store = JsonStateStore::new(path.clone(), STATE_SCHEMA_VERSION);
+        fs::write(
+            &path,
+            r#"{"version":6,"serverPreferences":{"templateHash":"custom-kvm-template"}}"#,
+        )
+        .await
+        .unwrap();
+        let mut state = store.load_state().await.unwrap();
+        assert_eq!(
+            state.server_preferences.template_hash,
+            "custom-kvm-template"
+        );
+        assert_eq!(
+            state.server_preferences.docker_template_hash,
+            "08f28529944b227aeb7e1370be6609f5"
+        );
+
+        let mut legacy_update = serde_json::to_value(&state.server_preferences).unwrap();
+        legacy_update
+            .as_object_mut()
+            .unwrap()
+            .remove("dockerTemplateHash");
+        assert!(
+            serde_json::from_value::<ServerPreferencesUpdate>(legacy_update)
+                .unwrap()
+                .docker_template_hash
+                .is_none()
+        );
+
+        state.server_preferences.docker_template_hash =
+            normalize_docker_template_hash(" ABCDEF0123456789ABCDEF0123456789 ").unwrap();
+        store.save_state(&state).await.unwrap();
+        let mut reloaded = store.load_state().await.unwrap();
+        assert_eq!(
+            reloaded.server_preferences.template_hash,
+            "custom-kvm-template"
+        );
+        assert_eq!(
+            reloaded.server_preferences.docker_template_hash,
+            "abcdef0123456789abcdef0123456789"
+        );
+
+        reloaded.server_preferences.docker_template_hash =
+            normalize_docker_template_hash(" ").unwrap();
+        store.save_state(&reloaded).await.unwrap();
+        let cleared = store.load_state().await.unwrap();
+        assert!(cleared.server_preferences.docker_template_hash.is_empty());
+        assert_eq!(
+            cleared.server_preferences.template_hash,
+            "custom-kvm-template"
+        );
+        assert!(normalize_docker_template_hash("abc").is_none());
+        assert!(normalize_docker_template_hash("gabcdef0123456789abcdef012345678").is_none());
+        assert!(normalize_docker_template_hash("08f28529944b227aeb7e1370be6609f5a").is_none());
+        fs::remove_file(path).await.unwrap();
     }
 
     #[test]

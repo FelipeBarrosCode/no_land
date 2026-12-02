@@ -14,6 +14,8 @@ import {
   SoftwareLaunchCard,
 } from "./LaunchLibraryCard";
 
+const CLOUD_CATALOG_EMPTY = "Connected shared storage contains no software backups.";
+
 interface Props {
   instanceId: number;
   instanceLabel: string;
@@ -54,6 +56,11 @@ export function LaunchLibraryModal({
   const [loadRequested, setLoadRequested] = useState(false);
   const [search, setSearch] = useState("");
   const navigate = useNavigate();
+  const instanceLibrary = library?.instanceId === instanceId ? library : null;
+  const instanceJob = job?.instanceId === instanceId ? job : null;
+  const activeJobId = instanceJob && !isTerminalLaunchJob(instanceJob) ? instanceJob.jobId : null;
+  const trackedAppId = instanceJob?.appId ?? launchingAppId;
+  const launchInProgress = launchingAppId !== null || activeJobId !== null;
 
   useEffect(() => {
     setLoadRequested(true);
@@ -61,7 +68,7 @@ export function LaunchLibraryModal({
   }, [instanceId, onLoadLibrary]);
 
   useEffect(() => {
-    if (!job || isTerminalLaunchJob(job)) {
+    if (!activeJobId) {
       return;
     }
 
@@ -71,27 +78,27 @@ export function LaunchLibraryModal({
         return;
       }
       polling = true;
-      void onPollJob(job.jobId).finally(() => {
+      void onPollJob(activeJobId).finally(() => {
         polling = false;
       });
     }, 1500);
 
     return () => window.clearInterval(intervalId);
-  }, [job?.jobId, job?.status, job?.finishedAt, onPollJob]);
+  }, [activeJobId, onPollJob]);
 
-  const launchInProgress =
-    launchingAppId !== null || (job !== null && !isTerminalLaunchJob(job));
   const filteredItems = useMemo(() => {
     const term = search.trim().toLowerCase();
+    const items = instanceLibrary?.items ?? [];
     if (!term) {
-      return library?.items ?? [];
+      return items;
     }
-    return (library?.items ?? []).filter((item) =>
+    return items.filter((item) =>
+      item.appId === trackedAppId ||
       [item.displayName, item.appId, ...item.aliases].some((value) =>
         value.toLowerCase().includes(term),
       ),
     );
-  }, [library?.items, search]);
+  }, [instanceLibrary?.items, search, trackedAppId]);
 
   async function launchPc() {
     onClose();
@@ -130,7 +137,7 @@ export function LaunchLibraryModal({
       <ModalBody className="p-5">
         <div className="mb-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <LaunchPcCard
-            available={library?.launchPcAvailable ?? true}
+            available={instanceLibrary?.launchPcAvailable ?? true}
             disabled={launchInProgress}
             onLaunch={() => void launchPc()}
           />
@@ -154,18 +161,29 @@ export function LaunchLibraryModal({
         </div>
 
         {loading || !loadRequested ? (
-          <div className="flex min-h-40 flex-col items-center justify-center gap-4 text-[#a8bed6]">
+          <div role="status" className="flex min-h-40 flex-col items-center justify-center gap-4 text-[#a8bed6]">
             <span className="h-8 w-8 animate-spin rounded-full border-2 border-neon-cyan border-t-transparent" />
             <p className="font-display text-xs uppercase tracking-[0.12em]">
               {translate("generated.265bcb09adbb4128")}
             </p>
           </div>
-        ) : library ? (
+        ) : instanceLibrary ? (
           <>
+            {instanceLibrary.cloudCatalogState === "failed" ? (
+              <p role="status" className="mb-4 border border-amber-400/40 bg-[#0d132b] p-4 text-sm text-amber-200">
+                {"Shared storage could not be checked. Only software detected on this PC can be listed."}
+              </p>
+            ) : instanceLibrary.cloudCatalogState === "empty" ? (
+              <p role="status" className="mb-4 border border-[#283252] bg-[#0d132b] p-4 text-sm text-[#a8bed6]">
+                {instanceLibrary.items.length === 0
+                  ? translate("generated.9592be79a0699345")
+                  : CLOUD_CATALOG_EMPTY}
+              </p>
+            ) : null}
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {filteredItems.map((item) => {
                 const artworkName = item.artworkKey.trim() || item.displayName;
-                const itemJob = job?.appId === item.appId ? job : null;
+                const itemJob = instanceJob?.appId === item.appId ? instanceJob : null;
                 return (
                   <SoftwareLaunchCard
                     key={item.appId}
@@ -174,7 +192,7 @@ export function LaunchLibraryModal({
                     artworkLoading={Boolean(artworkLoading[artworkName])}
                     job={itemJob}
                     launching={launchingAppId === item.appId}
-                    disabled={launchInProgress && !itemJob && launchingAppId !== item.appId}
+                    disabled={launchInProgress}
                     onLoadArtwork={onLoadArtwork}
                     onLaunch={() => void onLaunchSoftware(instanceId, item.appId)}
                   />
@@ -182,11 +200,7 @@ export function LaunchLibraryModal({
               })}
             </div>
 
-            {library.items.length === 0 ? (
-              <div className="border border-[#283252] bg-[#0d132b] p-4 text-sm text-[#a8bed6]">
-                {translate("generated.9592be79a0699345")}
-              </div>
-            ) : filteredItems.length === 0 ? (
+            {instanceLibrary.items.length > 0 && filteredItems.length === 0 ? (
               <div className="border border-[#283252] bg-[#0d132b] p-4 text-sm text-[#a8bed6]">
                 {translate("generated.318dc6997872935f")}{search.trim()}”.
               </div>

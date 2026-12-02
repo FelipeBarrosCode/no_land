@@ -24,6 +24,7 @@ import type {
   BackupPerformanceMode,
   OfferCandidate,
   OfferCountryAvailability,
+  OfferSearchCoverage,
   PersistedAppState,
   RentedInstanceSummary,
   ServerPreferences,
@@ -76,6 +77,7 @@ function healthStatusGlyph(status: "ok" | "warning" | "failed") {
 interface Props {
   appState: PersistedAppState;
   offers: OfferCandidate[];
+  offersCoverage: OfferSearchCoverage | null;
   rentedInstances: RentedInstanceSummary[];
   embeddedMoonlightStatus: EmbeddedMoonlightInstanceStatus | null;
   vastWalletSummary: VastWalletSummary | null;
@@ -127,7 +129,7 @@ interface Props {
     name: string,
   ) => Promise<SoftwareArtworkResult | null>;
   onClearLaunchLibrary: () => void;
-  onSelectOffer: (offerId: number, storageGb: number) => Promise<boolean>;
+  onSelectOffer: (candidateKey: string, storageGb: number) => Promise<boolean>;
   onStartPlay: () => Promise<void>;
   onSaveServerPreferences: (
     payload: Partial<ServerPreferences>,
@@ -167,6 +169,7 @@ interface Props {
 export function DashboardScreen({
   appState,
   offers,
+  offersCoverage,
   rentedInstances,
   embeddedMoonlightStatus,
   vastWalletSummary,
@@ -701,9 +704,9 @@ export function DashboardScreen({
                     <div className="flex items-center gap-2">
                       <StatusPill
                         state={
-                          isActive
-                            ? "Ready"
-                            : isInactive ? "Inactive" : "Waiting for instance"
+                          isInactive ? "Inactive"
+                            : isActive && instance.executionBackend === "kvm" ? "Ready"
+                              : "Waiting for instance"
                         }
                       />
                       <Button
@@ -748,13 +751,18 @@ export function DashboardScreen({
                     <p>{translate("generated.4728386bbdc046f4")} {instance.gpuName}</p>
                     <p>{translate("generated.2057beebaff849ee")} {instance.sshHost || "pending"}</p>
                   </div>
+                  <p className="mt-2 text-sm text-[#bfd3ee]">
+                    {instance.executionBackend === "kvm" ? translate("runtime.kvm")
+                      : instance.executionBackend === "docker" ? translate("runtime.docker.unqualified")
+                        : translate("runtime.backend.unconfirmed")}
+                  </p>
                   {isInactive && (
                     <div className="mt-3 border border-[#9a6536]/70 bg-[#3a2518]/70 px-3 py-2 text-sm text-[#ffd3a3]">
                       <strong className="uppercase tracking-wide">{translate("generated.25d176847e116da8")}</strong>
                       <p className="mt-1">{translate("generated.071ed7ead80c2626")}</p>
                     </div>
                   )}
-                  {instance.embeddedMoonlightPipelineEnabled && (
+                  {instance.executionBackend !== "docker" && instance.embeddedMoonlightPipelineEnabled && (
                     <div className="mt-2 space-y-2">
                       <div className="rounded border border-neon-cyan/30 bg-neon-cyan/10 px-2 py-1 text-[11px] uppercase tracking-wide text-neon-cyan">
                         {translate("generated.90dd80c0a2d8e7d4")}
@@ -859,7 +867,7 @@ export function DashboardScreen({
                       onSyncStorage={handleSyncStorage}
                     />
                   </div>
-                  {isActive && (
+                  {isActive && instance.executionBackend !== "docker" && (
                     <div className="mt-3">
                       <MicControls instanceId={instance.instanceId} />
                     </div>
@@ -1030,7 +1038,8 @@ export function DashboardScreen({
         open={pickerOpen}
         onClose={() => setPickerOpen(false)}
         offers={offers}
-        selectedOfferId={appState.selectedOffer?.id ?? null}
+        offersCoverage={offersCoverage}
+        selectedOfferKey={appState.selectedOffer?.candidateKey ?? null}
         serverPreferences={appState.serverPreferences}
         storageGb={appState.serverPreferences.storageGb}
         availableCountries={availableOfferCountries}
@@ -1042,8 +1051,8 @@ export function DashboardScreen({
         onNextPage={onNextOffersPage}
         onPreviousPage={onPreviousOffersPage}
         onManualLocationSave={onManualLocationSave}
-        onSelectOffer={async (offerId, storageGb) => {
-          const selected = await onSelectOffer(offerId, storageGb);
+        onSelectOffer={async (candidateKey, storageGb) => {
+          const selected = await onSelectOffer(candidateKey, storageGb);
           if (!selected) {
             return;
           }

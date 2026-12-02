@@ -217,7 +217,7 @@ test('rental inventory maps every Vast row without a readiness filter', () => {
   assert.doesNotMatch(command, /\binstances\.(?:retain|remove|pop|truncate)\(/);
 });
 
-test('stopped and exited rentals can be removed but not used for remote actions', () => {
+test('stopped and unqualified rentals keep safe management actions but cannot launch', () => {
   const { InstanceCardActions } = compile(read('src/features/shared-storage-manager/InstanceCardActions.tsx'), {
     react: { useState: (initial) => [initial, () => {}] },
     '../../lib/i18n': { useLocalization: () => ({ t: (key) => key }), translate: (key) => key },
@@ -235,6 +235,9 @@ test('stopped and exited rentals can be removed but not used for remote actions'
     }
     assert.equal(buttons.at(-1).props.disabled, false, 'Destroy remains available for the rental');
   }
+  const docker = InstanceCardActions({ instance: { instanceId: 2, status: 'running', executionBackend: 'docker' } });
+  const dockerActions = docker.props.children.slice(0, 3).flatMap((group) => group.props.children);
+  assert.deepEqual(Array.from(dockerActions, (action) => action.props.disabled), [true, true, false, false, true, true, false]);
 });
 
 const appSource = ts.createSourceFile('App.tsx', read('src/app/App.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);

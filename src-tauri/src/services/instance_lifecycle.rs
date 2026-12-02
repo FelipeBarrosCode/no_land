@@ -273,6 +273,9 @@ impl InstanceLifecycleService {
 
         context
             .update_state(|state| {
+                if state.credentials.vast_api_key != provider_key {
+                    return;
+                }
                 for instance in owned_instances {
                     let index = state
                         .provisioned_servers
@@ -286,7 +289,9 @@ impl InstanceLifecycleService {
                         });
 
                     let record = &mut state.provisioned_servers[index];
+                    record.execution_backend = super::runtime_backend::effective_backend(instance, record.execution_backend);
                     if state.instance.instance_id == Some(instance.id) {
+                        state.instance.execution_backend = record.execution_backend;
                         record.offer_id = state.instance.offer_id.or(record.offer_id);
                     }
                     if instance.machine_id.is_some() {
@@ -719,6 +724,7 @@ impl InstanceLifecycleService {
             if let Err(error) = context.update_state(|state| {
                 if state.credentials.vast_api_key.trim() != api_key.trim() { return; }
                 state.spend.record_instance_destroyed(instance_id, chrono::Utc::now());
+                super::provider_creation::resolve_confirmed_destruction(state, &api_key, instance_id);
                 state.provisioned_servers.retain(|record| record.instance_id != instance_id);
                 if state.instance.instance_id == Some(instance_id) {
                     state.instance = InstanceState::default();

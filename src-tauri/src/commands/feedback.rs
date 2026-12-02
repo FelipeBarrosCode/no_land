@@ -1,4 +1,5 @@
 //! Exact cross-client command seam. No credentials or HTTP clients are exposed to the webview.
+use noland_network_contracts::runtime_qualification::ExecutionBackend;
 use serde_json::{json, Value};
 use tauri::State;
 
@@ -31,16 +32,12 @@ pub async fn feedback_program_status(
 pub async fn feedback_program_notices(
     context: State<'_, AppContext>,
 ) -> Result<Value, FrontendError> {
-    context
-        .feedback
-        .notices(context.inner())
-        .await
-        .map_err(Into::into)
+    context.feedback.notices().await.map_err(Into::into)
 }
 #[tauri::command]
 pub async fn feedback_program_enroll(
     context: State<'_, AppContext>,
-    request: EnrollmentRequest,
+    request: Option<EnrollmentRequest>,
 ) -> Result<Value, FrontendError> {
     context
         .feedback
@@ -74,12 +71,23 @@ pub async fn feedback_program_delete(
 pub async fn feedback_machine_summaries(
     context: State<'_, AppContext>,
     machine_ids: Vec<String>,
+    execution_backend: Option<ExecutionBackend>,
 ) -> Result<Value, FrontendError> {
-    context
-        .feedback
-        .machine_summaries(context.inner(), machine_ids)
-        .await
-        .map_err(Into::into)
+    match execution_backend {
+        Some(backend) => {
+            context
+                .feedback
+                .machine_summaries_scoped(context.inner(), machine_ids, backend)
+                .await
+        }
+        None => {
+            context
+                .feedback
+                .machine_summaries(context.inner(), machine_ids)
+                .await
+        }
+    }
+    .map_err(Into::into)
 }
 #[tauri::command]
 pub async fn feedback_machine_reviews(

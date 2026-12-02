@@ -49,21 +49,29 @@ function isFailedLaunchJob(job: LaunchSoftwareJob): boolean {
 }
 
 function jobProgress(job: LaunchSoftwareJob): number {
-  if (job.streamStarted || (!isFailedLaunchJob(job) && isTerminalLaunchJob(job))) {
-    return 100;
+  switch (job.status) {
+    case "queued": return 10;
+    case "checking_target": return 25;
+    case "restoring_application": return 40;
+    case "applying_personal_state": return 55;
+    case "verifying_restore": return 65;
+    case "starting_stream": return 80;
+    case "launching_application": return 90;
+    case "completed": return 100;
+    default: return job.streamStarted ? 90 : job.restorePerformed ? 65 : 25;
   }
+}
 
-  const status = job.status.toLowerCase();
-  if (status.includes("stream") || status.includes("launch") || status.includes("start")) {
-    return 78;
+function targetStatus(item: LaunchLibraryItem): string {
+  switch (item.targetState) {
+    case "verified": return "Launch target verified";
+    case "unknown": return "Launch target could not be verified";
+    case "missing":
+      if (item.restoreRequired) return "Restore, then launch";
+      return item.inSharedStorage
+        ? "Target missing — no complete application backup"
+        : "Target missing — install the application first";
   }
-  if (job.restorePerformed || status.includes("restore")) {
-    return 52;
-  }
-  if (status.includes("queue") || status.includes("pending")) {
-    return 18;
-  }
-  return 32;
 }
 
 function Badge({ children, tone = "blue" }: { children: string; tone?: "blue" | "green" | "amber" }) {
@@ -146,11 +154,7 @@ export function SoftwareLaunchCard({
     ? "Starting launch…"
     : job
       ? job.error || job.message || job.status
-      : item.launchable
-        ? item.restoreRequired
-          ? "Restore, then launch"
-          : "Ready to launch"
-        : "Not launchable";
+      : targetStatus(item);
 
   return (
     <button
@@ -181,7 +185,7 @@ export function SoftwareLaunchCard({
 
       <div className="flex flex-1 flex-col p-4">
         <div className="flex flex-wrap gap-2">
-          {item.installed ? <Badge tone="green">{translate("generated.f8b32f4e92bd84ce")}</Badge> : <Badge>{translate("generated.25a4c55bd7fc946a")}</Badge>}
+          {item.installed ? <Badge>{"Detected on this PC"}</Badge> : null}
           {item.inSharedStorage ? <Badge>{translate("generated.7d6d3b3158b0ee5f")}</Badge> : null}
           {item.restoreRequired ? <Badge tone="amber">{translate("generated.0d020c02b73983d3")}</Badge> : null}
         </div>
@@ -204,6 +208,7 @@ export function SoftwareLaunchCard({
         <div className="mt-auto border-t border-[#283252] pt-4">
           <div className="flex items-start justify-between gap-3">
             <p
+              role="status"
               className={clsx(
                 "break-words font-display text-[10px] uppercase tracking-[0.1em]",
                 failed ? "text-red-300" : active ? "text-neon-cyan" : item.launchable ? "text-neon-lime" : "text-[#7890ae]",

@@ -1,3 +1,4 @@
+use noland_network_contracts::runtime_qualification::ExecutionBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::IpAddr;
@@ -225,6 +226,8 @@ pub struct VastInstance {
     #[serde(default)]
     pub image_runtype: String,
     #[serde(default)]
+    pub vm: Option<bool>,
+    #[serde(default)]
     pub hosting_type: String,
 }
 
@@ -327,6 +330,7 @@ impl VastInstance {
             compute_hourly_price: compute_hourly_price(value),
             storage_hourly_price: storage_hourly_price(value),
             image_runtype,
+            vm: value.get("vm").and_then(Value::as_bool),
             hosting_type,
         })
     }
@@ -358,9 +362,24 @@ impl VastInstance {
         self.status.trim().eq_ignore_ascii_case("inactive")
     }
 
-    pub fn is_vm_runtime(&self) -> bool {
-        let runtime = self.image_runtype.trim().to_ascii_lowercase();
-        runtime == "vm" || runtime == "kvm" || runtime == "qemu"
+    pub fn has_runtime_metadata(&self) -> bool {
+        self.vm.is_some() || !self.image_runtype.trim().is_empty()
+    }
+
+    pub fn execution_backend(&self) -> Option<ExecutionBackend> {
+        use ExecutionBackend::{Docker, Kvm};
+        let runtime = match self.image_runtype.trim().to_ascii_lowercase().as_str() {
+            "vm" | "kvm" | "qemu" => Some(Kvm),
+            "docker" | "jupyter" | "jupyter_direct" | "jupyter_proxy" | "ssh" | "ssh_direct"
+            | "ssh_proxy" | "args" | "entrypoint" => Some(Docker),
+            _ => None,
+        };
+        match (runtime, self.vm) {
+            (Some(Kvm), Some(false)) | (Some(Docker), Some(true)) => None,
+            (Some(backend), _) => Some(backend),
+            (None, Some(vm)) => Some(if vm { Kvm } else { Docker }),
+            _ => None,
+        }
     }
 
     pub fn wireguard_endpoint_host(&self) -> String {

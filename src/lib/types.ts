@@ -306,6 +306,7 @@ export interface ServerPreferences {
   minReliability: number;
   storageGb: number;
   templateHash: string;
+  dockerTemplateHash: string;
   maxHourlyPrice: number;
   minHourlyPrice: number;
   requireVerified: boolean;
@@ -328,8 +329,37 @@ export interface OfferCountryAvailability {
   offerCount: number;
 }
 
+export type ExecutionBackend = "kvm" | "docker";
+
+export interface OfferSearchCoverage {
+  executionBackend: ExecutionBackend;
+  fetchedAt: string;
+  countryCode: string | null;
+  returnedRows: number;
+  uniqueOffers: number;
+  uniquePhysicalMachines: number;
+  rowsWithoutMachineId: number;
+  partitions: {
+    category: string;
+    limit: number;
+    returnedRows: number | null;
+    uniquePhysicalMachines: number | null;
+    rowsWithoutMachineId: number | null;
+    truncated: boolean;
+    failed: boolean;
+  }[];
+}
+
+export interface OfferSearchPage {
+  offers: OfferCandidate[];
+  coverage: OfferSearchCoverage;
+  hasNextPage: boolean;
+}
+
 export interface OfferCandidate {
   id: number;
+  candidateKey: string;
+  executionBackend: ExecutionBackend;
   machineId: string | null;
   hostId: number | null;
   hostLabel: string;
@@ -363,6 +393,7 @@ export interface OfferCandidate {
 
 export interface InstanceState {
   instanceId: number | null;
+  executionBackend?: ExecutionBackend | null;
   machineId: string | null;
   feedbackSessionId?: string | null;
   feedbackJournalRef?: string | null;
@@ -465,6 +496,7 @@ export interface ApplyDisplayModeResult {
 
 export interface ProvisionedServerState {
   instanceId: number;
+  executionBackend?: ExecutionBackend | null;
   machineId: string | null;
   feedbackSessionId?: string | null;
   feedbackJournalRef?: string | null;
@@ -563,6 +595,7 @@ export interface MoonlightHostLatencyPreferencesResponse {
 }
 
 export interface RentedInstanceSummary {
+  executionBackend?: ExecutionBackend | null;
   performanceOverlayEnabled: boolean;
   instanceId: number;
   label: string;
@@ -608,6 +641,7 @@ export interface LaunchLibraryItem {
   displayName: string;
   aliases: string[];
   installed: boolean;
+  targetState: "verified" | "missing" | "unknown";
   inSharedStorage: boolean;
   latestBundleId: string | null;
   sourceLabels: string[];
@@ -620,6 +654,7 @@ export interface LaunchLibraryItem {
 export interface LaunchLibraryResponse {
   instanceId: number;
   launchPcAvailable: boolean;
+  cloudCatalogState: "available" | "empty" | "failed";
   items: LaunchLibraryItem[];
 }
 
@@ -646,6 +681,7 @@ export interface ServerPreferencesUpdate {
   minReliability: number;
   storageGb: number;
   templateHash: string;
+  dockerTemplateHash?: string;
   maxHourlyPrice: number;
   minHourlyPrice: number;
   requireVerified: boolean;

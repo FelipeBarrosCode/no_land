@@ -103,6 +103,7 @@ import type {
   ManualLocationInput,
   MoonlightPreferences,
   OfferCandidate,
+  OfferSearchCoverage,
   OfferCountryAvailability,
   OnboardingPayload,
   PlatformCredentialsUpdate,
@@ -152,6 +153,7 @@ import type {
 interface AppStore {
   appState: PersistedAppState | null;
   offers: OfferCandidate[];
+  offersCoverage: OfferSearchCoverage | null;
   rentedInstances: RentedInstanceSummary[];
   instancesStatus: "loading" | "known" | "unavailable";
   logs: ProvisioningEvent[];
@@ -186,7 +188,7 @@ interface AppStore {
   loadAvailableOfferCountries: () => Promise<
     OfferCountryAvailability[] | null
   >;
-  chooseOffer: (offerId: number, storageGb: number) => Promise<boolean>;
+  chooseOffer: (candidateKey: string, storageGb: number) => Promise<boolean>;
   startPlay: () => Promise<void>;
   resumeProvisioningExisting: (instanceId: number) => Promise<string | null>;
   startPlayExisting: (instanceId: number) => Promise<string | null>;
@@ -1077,6 +1079,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   return {
     appState: null,
     offers: [],
+    offersCoverage: null,
     rentedInstances: [],
     instancesStatus: "loading",
     logs: [],
@@ -1264,15 +1267,16 @@ export const useAppStore = create<AppStore>((set, get) => {
       try {
         const state = get();
         const targetPage = Math.max(1, page ?? state.offersPage);
-        const offers = await searchOffers(targetPage, state.offersPageSize);
+        const result = await searchOffers(targetPage, state.offersPageSize);
         set({
-          offers,
+          offers: result.offers,
+          offersCoverage: result.coverage,
           offersPage: targetPage,
-          offersHasNextPage: offers.length === state.offersPageSize,
+          offersHasNextPage: result.hasNextPage,
           searching: false,
         });
       } catch (error) {
-        set({ searching: false, error: mapError(error) });
+        set({ offers: [], offersCoverage: null, offersHasNextPage: false, searching: false, error: mapError(error) });
       }
     },
 
@@ -1303,7 +1307,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
     },
 
-    chooseOffer: async (offerId, storageGb) => {
+    chooseOffer: async (candidateKey, storageGb) => {
       return runBusyTask(
         {
           key: "server.select",
@@ -1312,7 +1316,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           blocking: true,
         },
         async () => {
-          const appState = await selectOffer(offerId, storageGb);
+          const appState = await selectOffer(candidateKey, storageGb);
           set({ appState });
           return true;
         },
@@ -1604,6 +1608,7 @@ export const useAppStore = create<AppStore>((set, get) => {
             minReliability: payload.minReliability ?? current.minReliability,
             storageGb: payload.storageGb ?? current.storageGb,
             templateHash: payload.templateHash ?? current.templateHash,
+            dockerTemplateHash: payload.dockerTemplateHash,
             maxHourlyPrice: payload.maxHourlyPrice ?? current.maxHourlyPrice,
             minHourlyPrice: payload.minHourlyPrice ?? current.minHourlyPrice,
             requireVerified: payload.requireVerified ?? current.requireVerified,

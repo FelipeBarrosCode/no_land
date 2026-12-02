@@ -44,6 +44,7 @@ export function InstanceCardActions({
   const destroyingInstanceId = useAppStore((state) => state.destroyingInstanceId);
   const destroyingThisInstance = destroyingInstanceId === instance.instanceId;
   const actionDisabled = busy || instanceActionRunning || destroyingThisInstance || isOffline;
+  const streamingDisabled = actionDisabled || instance.executionBackend === "docker";
   const loadingKey = blockingAction?.key ?? null;
   const transferRunning =
     loadingKey === "instance.storage.export" ||
@@ -57,7 +58,7 @@ export function InstanceCardActions({
       <div className="grid grid-cols-2 gap-2">
         <Button
           className="w-full"
-          disabled={actionDisabled}
+          disabled={streamingDisabled}
           loading={loadingKey === "provisioning.flow"}
           loadingText={t("instance.launching")}
           onClick={() => onProvisioning(instance.instanceId)}
@@ -69,7 +70,7 @@ export function InstanceCardActions({
         <Button
           variant="secondary"
           className="w-full"
-          disabled={actionDisabled}
+          disabled={streamingDisabled}
           onClick={() => onOpenLaunchLibrary(instance.instanceId)}
         >
           <SpriteIcon icon="play" />
@@ -105,7 +106,7 @@ export function InstanceCardActions({
         <Button
           variant="ghost"
           className="w-full text-[14px]"
-          disabled={actionDisabled || !isRunning}
+          disabled={streamingDisabled || !isRunning}
           onClick={() => onDisplay(instance.instanceId)}
         >
           {translate("generated.34e108c0896d0158")}
@@ -114,7 +115,7 @@ export function InstanceCardActions({
         <Button
           variant="ghost"
           className="w-full text-[14px]"
-          disabled={actionDisabled}
+          disabled={streamingDisabled}
           loading={loadingKey === "instance.services.reboot"}
           loadingText={translate("generated.6a5b9e2c84b8ffe6")}
           onClick={() => onReboot(instance.instanceId)}

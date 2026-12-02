@@ -310,6 +310,15 @@ export function SettingsScreen({
     storageGb: appState.serverPreferences.storageGb.toString(),
     templateHash: appState.serverPreferences.templateHash,
   });
+  const savedDockerTemplateHash = appState.serverPreferences.dockerTemplateHash;
+  const [dockerTemplateHash, setDockerTemplateHash] = useState(savedDockerTemplateHash);
+  const trimmedDockerTemplateHash = dockerTemplateHash.trim();
+  const invalidDockerTemplateHash =
+    trimmedDockerTemplateHash !== "" && !/^[0-9a-f]{32}$/i.test(trimmedDockerTemplateHash);
+
+  useEffect(() => {
+    setDockerTemplateHash(savedDockerTemplateHash);
+  }, [savedDockerTemplateHash]);
 
   const [clientForm, setClientForm] = useState<ClientForm>(() => ({
     bitrate: appState.moonlightPreferences.bitrate.toString(),
@@ -691,10 +700,26 @@ export function SettingsScreen({
             }))
           }
         />
+        <div className="min-w-0 md:col-span-2">
+          <InputField
+            label={translate("settings.server.dockerTemplateHash")}
+            value={dockerTemplateHash}
+            onChange={(event) => setDockerTemplateHash(event.target.value)}
+            autoCapitalize="none"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={invalidDockerTemplateHash}
+            aria-describedby="docker-template-hash-hint"
+            error={invalidDockerTemplateHash ? translate("settings.server.dockerTemplateHashInvalid") : undefined}
+          />
+          <p id="docker-template-hash-hint" className="mt-1.5 text-sm text-[#8fb4d4]">
+            {translate("settings.server.dockerTemplateHashHint")}
+          </p>
+        </div>
       </div>
       <div className="mt-4">
         <Button
-          disabled={busy || !serverForm.templateHash.trim()}
+          disabled={busy || !serverForm.templateHash.trim() || invalidDockerTemplateHash}
           onClick={() =>
             onSaveServerPreferences({
               minReliability: Math.max(
@@ -714,23 +739,7 @@ export function SettingsScreen({
                 ),
               ),
               templateHash: serverForm.templateHash.trim(),
-              maxHourlyPrice: appState.serverPreferences.maxHourlyPrice,
-              minHourlyPrice: appState.serverPreferences.minHourlyPrice,
-              requireVerified: appState.serverPreferences.requireVerified,
-              requireDatacenter: appState.serverPreferences.requireDatacenter,
-              includeOnDemand: appState.serverPreferences.includeOnDemand,
-              includeInterruptible:
-                appState.serverPreferences.includeInterruptible,
-              includeReserved: appState.serverPreferences.includeReserved,
-              requireStaticIp: false,
-              requireAvx: appState.serverPreferences.requireAvx,
-              minGpuCount: 1,
-              minGpuRamGb: appState.serverPreferences.minGpuRamGb,
-              minCpuCores: appState.serverPreferences.minCpuCores,
-              minInetDownMbps: appState.serverPreferences.minInetDownMbps,
-              minInetUpMbps: appState.serverPreferences.minInetUpMbps,
-              geolocationCountryCode:
-                appState.serverPreferences.geolocationCountryCode,
+              dockerTemplateHash: trimmedDockerTemplateHash.toLowerCase(),
             })
           }
         >

@@ -7,6 +7,7 @@ import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import type {
   OfferCandidate,
   OfferCountryAvailability,
+  OfferSearchCoverage,
   ServerPreferences,
 } from "../../lib/types";
 import { APP_PROMPTS } from "../../prompts/appPrompts";
@@ -22,7 +23,8 @@ interface Props {
   open: boolean;
   onClose: () => void;
   offers: OfferCandidate[];
-  selectedOfferId: number | null;
+  offersCoverage: OfferSearchCoverage | null;
+  selectedOfferKey: string | null;
   serverPreferences: ServerPreferences;
   storageGb: number;
   availableCountries: OfferCountryAvailability[];
@@ -40,7 +42,7 @@ interface Props {
     latitude: number;
     longitude: number;
   }) => Promise<void>;
-  onSelectOffer: (offerId: number, storageGb: number) => Promise<void>;
+  onSelectOffer: (candidateKey: string, storageGb: number) => Promise<void>;
   onUpdateServerPreferences: (
     payload: Partial<ServerPreferences>,
   ) => Promise<void>;
@@ -175,7 +177,8 @@ export function ServerPickerModal({
   open,
   onClose,
   offers,
-  selectedOfferId,
+  offersCoverage,
+  selectedOfferKey,
   serverPreferences,
   storageGb,
   availableCountries,
@@ -202,7 +205,7 @@ export function ServerPickerModal({
     String(serverPreferences.storageGb || storageGb || ""),
   );
   const storageInputRef = useRef(storageInput);
-  const [pendingOfferId, setPendingOfferId] = useState<number | null>(null);
+  const [pendingOfferKey, setPendingOfferKey] = useState<string | null>(null);
   const [reviewOffer, setReviewOffer] = useState<OfferCandidate | null>(null);
   const retryFeedbackReads = useFeedbackStore((state) => state.retryReads);
 
@@ -304,7 +307,8 @@ export function ServerPickerModal({
           return left.reliability - right.reliability;
         case "recommended":
         default:
-          return right.score - left.score;
+          // The native order already includes locality tiers and score tie-breakers.
+          return 0;
       }
     });
   }, [
@@ -319,26 +323,25 @@ export function ServerPickerModal({
   // Enrichment never participates in the provider-based filter/sort above.
   const feedback = useFeedbackSummaries(displayedOffers.map((offer) => offer.machineId), open);
 
-  const pendingOffer = offers.find((offer) => offer.id === pendingOfferId);
+  const pendingOffer = offers.find((offer) => offer.candidateKey === pendingOfferKey);
   const maxStorageGb = storageAllocationLimit(pendingOffer?.availableStorageGb ?? 0);
   const storageValid = !!pendingOffer && isValidStorageAllocation(storageInput, maxStorageGb);
 
   async function confirmProvisioning() {
-    if (busy || pendingOfferId === null || !pendingOffer ||
+    if (busy || pendingOfferKey === null || !pendingOffer ||
       !isValidStorageAllocation(storageInputRef.current, maxStorageGb)) {
       return;
     }
 
     const effectiveStorage = Number(storageInputRef.current);
-    const offerId = pendingOfferId;
-    setPendingOfferId(null);
-    await onSelectOffer(offerId, effectiveStorage);
+    setPendingOfferKey(null);
+    await onSelectOffer(pendingOfferKey, effectiveStorage);
   }
 
   useEffect(() => {
     if (!open) {
       setReviewOffer(null);
-      setPendingOfferId(null);
+      setPendingOfferKey(null);
     }
   }, [open]);
 
@@ -662,6 +665,9 @@ export function ServerPickerModal({
           {translate("generated.d604310a789a1848")} {displayedOffers.length} {translate("generated.28391d3bc64ec15c")} {offers.length} {translate("generated.80078650c6d04361")} {offersPage}
         </p>
 
+        {offersCoverage?.partitions.some((partition) => partition.truncated || partition.failed) && (
+          <p className="mb-3 text-sm text-[#ffd78a]" role="status">{translate("offers.coverage.partial")}</p>
+        )}
         <p className="mb-3 text-sm text-[#9ec4df]">{translate("feedback.vast.order")}</p>
         {feedback.enabled && feedback.loading && <p role="status" className="mb-2 text-[#9ec4df]">{translate("feedback.loading")}</p>}
         {feedback.enabled && feedback.error && <div role="status" className="mb-3 flex flex-wrap items-center gap-2 text-[#ffd78a]">
@@ -674,10 +680,10 @@ export function ServerPickerModal({
             </Card>
           ) : (
             displayedOffers.map((offer) => {
-              const isSelected = offer.id === selectedOfferId;
+              const isSelected = offer.candidateKey === selectedOfferKey;
               return (
                 <Card
-                  key={offer.id}
+                  key={offer.candidateKey}
                   className={`min-w-0 border-2 transition ${
                     isSelected
                       ? "border-neon-lime shadow-[0_0_0_2px_#090a17,inset_0_0_0_2px_#304126]"
@@ -761,7 +767,7 @@ export function ServerPickerModal({
                        const nextStorage = String(serverPreferences.storageGb || storageGb || "");
                        setStorageInput(nextStorage);
                        storageInputRef.current = nextStorage;
-                       setPendingOfferId(offer.id);
+                       setPendingOfferKey(offer.candidateKey);
                      }}
                   >
                     {isSelected ? translate("generated.41112adcd22c7aa1") : translate("generated.8187bebd12c29bf6")}
@@ -801,7 +807,7 @@ export function ServerPickerModal({
         {reviewOffer && feedbackMachineId(reviewOffer.machineId) && (
           <MachineReviewsModal machineId={feedbackMachineId(reviewOffer.machineId)!} offer={reviewOffer} onClose={() => setReviewOffer(null)} />
         )}
-        {pendingOfferId !== null && (
+        {pendingOfferKey !== null && (
           <ModalFrame
             panelClassName="glass-panel pixel-frame max-w-md"
             zIndexClassName="z-[60]"
@@ -848,7 +854,7 @@ export function ServerPickerModal({
                 </span>
               </label>
               <div className="mt-5 flex justify-end gap-2">
-                <Button variant="ghost" onClick={() => setPendingOfferId(null)}>
+                <Button variant="ghost" onClick={() => setPendingOfferKey(null)}>
                   {translate("generated.19766ed6ccb2f4a3")}
                 </Button>
                 <Button
