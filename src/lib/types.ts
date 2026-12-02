@@ -780,6 +780,7 @@ export interface SearchOffersRequest {
 }
 
 export interface ProvisioningEvent {
+  instanceId?: number | null;
   state: OrchestrationState;
   message: string;
   details?: string;

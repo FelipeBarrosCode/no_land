@@ -8,6 +8,7 @@ import { FeedbackDialog } from "./FeedbackDialog";
 import { FeedbackReviewContent } from "./FeedbackReviewContent";
 import { useFeedbackStore } from "./feedbackStore";
 import { useFeedbackSummaries } from "./useFeedbackSummaries";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 export function MachineReviewsModal({ machineId, offer, onClose }: { machineId: string; offer: OfferCandidate; onClose: () => void }) {
   const status = useFeedbackStore((s) => s.status);
@@ -118,9 +119,9 @@ export function MachineReviewsModal({ machineId, offer, onClose }: { machineId: 
           </div>
           {actionReview === review.reviewId && action && <div className="space-y-2 border-t border-[#495188] pt-2">
             {action === "report" ? <label>{translate("feedback.reviews.reason")}
-              <select className="mt-1 block w-full border border-[#495188] bg-[#0b0f23] p-2" value={reason} onChange={(e) => setReason(e.target.value)} disabled={actionBusy}>
-                <option value="">{translate("feedback.reviews.chooseReason")}</option><option value="spam">{translate("feedback.reviews.spam")}</option><option value="harassment">{translate("feedback.reviews.harassment")}</option><option value="private_information">{translate("feedback.reviews.private")}</option><option value="unlawful_content">{translate("feedback.reviews.unlawful")}</option><option value="other">{translate("feedback.reviews.other")}</option>
-              </select>
+              <Dropdown value={reason} onValueChange={(nextValue) => setReason(nextValue)} disabled={actionBusy}>
+                <DropdownOption value="">{translate("feedback.reviews.chooseReason")}</DropdownOption><DropdownOption value="spam">{translate("feedback.reviews.spam")}</DropdownOption><DropdownOption value="harassment">{translate("feedback.reviews.harassment")}</DropdownOption><DropdownOption value="private_information">{translate("feedback.reviews.private")}</DropdownOption><DropdownOption value="unlawful_content">{translate("feedback.reviews.unlawful")}</DropdownOption><DropdownOption value="other">{translate("feedback.reviews.other")}</DropdownOption>
+              </Dropdown>
             </label> : <p>{translate("feedback.reviews.blockHelp")}</p>}
             <div className="flex flex-wrap gap-2"><Button variant="secondary" disabled={actionBusy || (action === "report" && !reason)} onClick={() => void moderate()}>{action === "report" ? translate("feedback.reviews.send") : translate("feedback.reviews.confirmBlock")}</Button>
               <Button variant="ghost" disabled={actionBusy} onClick={() => { setAction(null); setActionReview(null); }}>{translate("common.cancel")}</Button></div>

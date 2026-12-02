@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -27,12 +28,84 @@ use super::{
     wireguard::{remove_local_wireguard_config, teardown_local_wireguard_client},
 };
 
-/// In-memory tracking of lifecycle actions per instance to prevent overlap.
-static LIFECYCLE_ACTIONS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, String>>> =
+/// The destruction reservation is independent of the old action's guard.
+/// Its Drop cannot accidentally reopen admission while the delete is in flight.
+#[derive(Default)]
+struct LifecycleReservations {
+    actions: HashMap<u64, String>,
+    destroying: HashSet<u64>,
+}
+
+impl LifecycleReservations {
+    fn check_not_destroying(&self, instance_id: u64) -> AppResult<()> {
+        if self.destroying.contains(&instance_id) {
+            return Err(AppError::Command(
+                "This instance is already being destroyed.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve_destroy(
+        &mut self,
+        instance_id: u64,
+        provisioning_target: bool,
+        skip_backup: bool,
+    ) -> AppResult<()> {
+        self.check_not_destroying(instance_id)?;
+        if !skip_backup && (provisioning_target || self.actions.contains_key(&instance_id)) {
+            return Err(AppError::Command("This instance has active work. Confirm Destroy without backup to interrupt it, or wait for it to finish.".into()));
+        }
+        self.destroying.insert(instance_id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::LifecycleReservations;
+
+    #[test]
+    fn confirmed_destroy_reserves_a_busy_target_without_releasing_its_action() {
+        let mut locks = LifecycleReservations::default();
+        locks.actions.insert(42, "storage backup".into());
+        assert!(locks.reserve_destroy(42, false, false).is_err());
+        assert!(locks.reserve_destroy(42, false, true).is_ok());
+        assert!(locks.reserve_destroy(42, false, true).is_err());
+        locks.actions.remove(&42);
+        assert!(locks.check_not_destroying(42).is_err());
+        assert!(locks.check_not_destroying(43).is_ok());
+        locks.destroying.remove(&42);
+        assert!(locks.check_not_destroying(42).is_ok());
+    }
+
+    #[test]
+    fn provisioning_protects_its_exact_target_but_not_another_rental() {
+        let mut locks = LifecycleReservations::default();
+        assert!(locks.reserve_destroy(42, true, false).is_err());
+        assert!(locks.reserve_destroy(43, false, false).is_ok());
+        assert!(locks.reserve_destroy(42, true, true).is_ok());
+    }
+}
+
+static LIFECYCLE_ACTIONS: std::sync::OnceLock<std::sync::Mutex<LifecycleReservations>> =
     std::sync::OnceLock::new();
 
-fn get_lifecycle_actions() -> &'static std::sync::Mutex<HashMap<u64, String>> {
-    LIFECYCLE_ACTIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn get_lifecycle_actions() -> &'static std::sync::Mutex<LifecycleReservations> {
+    LIFECYCLE_ACTIONS.get_or_init(|| std::sync::Mutex::new(LifecycleReservations::default()))
+}
+
+pub(crate) struct DestroyActionGuard {
+    instance_id: u64,
+    skip_backup: bool,
+}
+
+impl Drop for DestroyActionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut actions) = get_lifecycle_actions().lock() {
+            actions.destroying.remove(&self.instance_id);
+        }
+    }
 }
 
 /// Shared by UI, MCP, and scheduled lifecycle actions. RAII also releases a
@@ -43,7 +116,7 @@ pub struct InstanceActionGuard {
 impl Drop for InstanceActionGuard {
     fn drop(&mut self) {
         if let Ok(mut actions) = get_lifecycle_actions().lock() {
-            actions.remove(&self.instance_id);
+            actions.actions.remove(&self.instance_id);
         }
     }
 }
@@ -413,19 +486,23 @@ impl InstanceLifecycleService {
         action: &str,
     ) -> AppResult<InstanceActionGuard> {
         let provisioning = context.orchestration_guard.lock().await;
+        if context.quit_rental_cleanup.load(Ordering::SeqCst) {
+            return Err(AppError::Command("No Land is destroying rentals before quitting.".into()));
+        }
         if *provisioning {
             return Err(AppError::Command("Provisioning is running; wait for its current stage before another machine mutation".into()));
         }
         let mut actions = get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?;
-        if let Some(running) = actions.get(&instance_id) {
+        actions.check_not_destroying(instance_id)?;
+        if let Some(running) = actions.actions.get(&instance_id) {
             return Err(AppError::Provisioning(format!(
                 "Instance {} is already running action: {}. Please wait.",
                 instance_id, running
             )));
         }
-        actions.insert(instance_id, action.to_string());
+        actions.actions.insert(instance_id, action.to_string());
         Ok(InstanceActionGuard { instance_id })
     }
 
@@ -433,7 +510,7 @@ impl InstanceLifecycleService {
         let actions = get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?;
-        if actions.is_empty() {
+        if actions.actions.is_empty() && actions.destroying.is_empty() {
             Ok(())
         } else {
             Err(AppError::Command(
@@ -522,9 +599,65 @@ impl InstanceLifecycleService {
         result
     }
 
-    /// Destroy a provisioned instance. Runs backup first if available.
-    pub async fn destroy_instance(context: &AppContext, instance_id: u64) -> AppResult<()> {
-        let _action = Self::begin_action(context, instance_id, "destroy").await?;
+    pub(crate) fn ensure_not_destroying(instance_id: u64) -> AppResult<()> {
+        get_lifecycle_actions()
+            .lock()
+            .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?
+            .check_not_destroying(instance_id)
+    }
+
+    pub(crate) async fn reserve_destroy(
+        context: &AppContext,
+        instance_id: u64,
+        skip_backup: bool,
+    ) -> AppResult<DestroyActionGuard> {
+        if instance_id == 0 {
+            return Err(AppError::InvalidInput(
+                "Select an existing rental to destroy.".into(),
+            ));
+        }
+        let provisioning = context.orchestration_guard.lock().await;
+        let same_target =
+            *provisioning && context.provisioning_instance_id.load(Ordering::SeqCst) == instance_id;
+        get_lifecycle_actions()
+            .lock()
+            .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?
+            .reserve_destroy(instance_id, same_target, skip_backup)?;
+        let reservation = DestroyActionGuard {
+            instance_id,
+            skip_backup,
+        };
+        if same_target {
+            context.cancel_requested.store(true, Ordering::SeqCst);
+            // Do not immediately restart the stopped setup or start a queued rental.
+            context.pending_start.lock().await.take();
+        } else {
+            let mut pending = context.pending_start.lock().await;
+            if matches!(pending.as_ref(), Some(super::app_context::OrchestrationStartRequest::ExistingInstance(id)) if *id == instance_id)
+            {
+                pending.take();
+            }
+        }
+        drop(provisioning);
+        if same_target {
+            // Let the stage release its local state writers before applying DELETE
+            // and removing the instance. Unrelated provisioning need not finish.
+            tokio::time::timeout(Duration::from_secs(180), async {
+                while context.provisioning_instance_id.load(Ordering::SeqCst) == instance_id {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }).await.map_err(|_| AppError::Command("Provisioning has not reached a safe stop yet. No destroy request was sent. Try again when the current stage stops.".into()))?;
+        }
+        Ok(reservation)
+    }
+
+    /// The reservation is held through provider confirmation and local cleanup.
+    pub(crate) async fn destroy_instance(
+        context: &AppContext,
+        action: DestroyActionGuard,
+        expected_provider_key: Option<&str>,
+    ) -> AppResult<()> {
+        let instance_id = action.instance_id;
         let feedback_context = context.clone();
         let _ = super::feedback::native_task(async move {
             feedback_context.feedback.checkpoint(false).await;
@@ -532,105 +665,77 @@ impl InstanceLifecycleService {
         .await;
 
         let result = async {
-            // Run backup first if shared storage is configured
-            Self::maybe_run_backup_first(context, instance_id).await?;
-
-            let (wireguard_config_path, should_clear_active_wireguard_state) = {
-                let state = context.state.read().await;
-                let record_path = state
-                    .provisioned_servers
-                    .iter()
-                    .find(|record| record.instance_id == instance_id)
-                    .map(|record| record.wireguard_config_path.clone())
-                    .unwrap_or_default();
-                let active_path = state.wireguard.config_path.clone();
-                let path = if !record_path.trim().is_empty() {
-                    record_path
-                } else {
-                    active_path.clone()
-                };
-                let should_clear_active = !path.trim().is_empty() && path == active_path;
-                (path, should_clear_active)
-            };
-
-            let api_key = {
-                let state = context.state.read().await;
-                state.credentials.vast_api_key.clone()
-            };
-
-            if api_key.trim().is_empty() {
-                return Err(AppError::InvalidInput(
-                    "Vast API key is missing.".to_string(),
-                ));
+            if !action.skip_backup {
+                Self::maybe_run_backup_first(context, instance_id).await?;
             }
 
+            let state = context.load_state().await;
+            let wireguard_config_path = state.provisioned_servers.iter()
+                .find(|record| record.instance_id == instance_id)
+                .map(|record| record.wireguard_config_path.clone())
+                .filter(|path| !path.trim().is_empty())
+                .or_else(|| (state.instance.instance_id == Some(instance_id))
+                    .then(|| state.wireguard.config_path.clone()))
+                .unwrap_or_default();
+            let api_key = state.credentials.vast_api_key;
+            if expected_provider_key.is_some_and(|expected| expected != api_key) {
+                return Err(AppError::Cancelled);
+            }
+            if api_key.trim().is_empty() {
+                return Err(AppError::InvalidInput("Vast API key is missing.".into()));
+            }
             let vast = VastApiClient::new(
                 context.http_client.clone(),
                 context.config.vast_base_url.clone(),
                 api_key.clone(),
             );
-
             vast.destroy_instance(instance_id).await?;
             let feedback_context = context.clone();
             let _ = super::feedback::native_task(async move {
                 feedback_context.feedback.confirmed_destroy(&feedback_context, instance_id).await;
             }).await;
-            context.update_state(|state| {
-                if state.credentials.vast_api_key.trim() != api_key.trim() { return; }
-                state.spend.record_instance_destroyed(instance_id, chrono::Utc::now());
-            }).await?;
 
-            if !wireguard_config_path.trim().is_empty() {
+            // A successful DELETE is authoritative for this ID, not for the
+            // rest of the inventory (which another provisioning job may change).
+            let provisioning = context.orchestration_guard.lock().await;
+            let other_provisioning = *provisioning;
+            let latest = context.load_state().await;
+            let same_account = latest.credentials.vast_api_key.trim() == api_key.trim();
+            if same_account && !wireguard_config_path.trim().is_empty()
+                && !latest.provisioned_servers.iter().any(|record| {
+                    record.instance_id != instance_id && record.wireguard_config_path == wireguard_config_path
+                })
+                && (latest.instance.instance_id == Some(instance_id)
+                    || latest.wireguard.config_path != wireguard_config_path)
+            {
                 let config_path = Path::new(&wireguard_config_path);
                 if let Err(error) = teardown_local_wireguard_client(config_path) {
-                    warn!(
-                        instance_id = instance_id,
-                        config_path = %config_path.display(),
-                        "Failed to stop local WireGuard tunnel immediately after destroy: {}",
-                        error
-                    );
+                    warn!(instance_id, %error, "Failed to stop the destroyed instance's WireGuard tunnel");
+                }
+                if let Err(error) = remove_local_wireguard_config(config_path) {
+                    warn!(instance_id, %error, "Failed to remove the destroyed instance's WireGuard configuration");
                 }
             }
-
-            match vast.list_instances().await {
-                Ok(owned_instances) => {
-                    Self::reconcile_owned_instances(context, &owned_instances, &api_key).await?;
-                }
-                Err(error) => {
-                    info!(
-                        instance_id = instance_id,
-                        "Destroy succeeded but rented-instance refresh failed; falling back to targeted local cleanup: {}",
-                        error
-                    );
-
-                    if !wireguard_config_path.trim().is_empty() {
-                        let config_path = Path::new(&wireguard_config_path);
-                        if let Err(error) = teardown_local_wireguard_client(config_path) {
-                            warn!(
-                                instance_id = instance_id,
-                                config_path = %config_path.display(),
-                                "Failed to stop local WireGuard tunnel during destroy cleanup: {}",
-                                error
-                            );
-                        }
-
-                        remove_local_wireguard_config(config_path)?;
+            if let Err(error) = context.update_state(|state| {
+                if state.credentials.vast_api_key.trim() != api_key.trim() { return; }
+                state.spend.record_instance_destroyed(instance_id, chrono::Utc::now());
+                state.provisioned_servers.retain(|record| record.instance_id != instance_id);
+                if state.instance.instance_id == Some(instance_id) {
+                    state.instance = InstanceState::default();
+                    state.wireguard = WireGuardState::default();
+                    state.moonlight = MoonlightState::default();
+                    if !other_provisioning {
+                        state.selected_offer = None;
+                        state.orchestration_state = OrchestrationState::Idle;
                     }
-
-                    let _ = context
-                        .update_state(|state| {
-                            state.instance = crate::models::app_state::InstanceState::default();
-                            if should_clear_active_wireguard_state {
-                                state.wireguard = crate::models::app_state::WireGuardState::default();
-                                state.moonlight.host_address.clear();
-                            }
-                            state
-                                .provisioned_servers
-                                .retain(|s| s.instance_id != instance_id);
-                        })
-                        .await;
                 }
+                if state.post_wireguard_setup.current_instance_id == Some(instance_id) {
+                    state.post_wireguard_setup = PostWireGuardSetupState::default();
+                }
+            }).await {
+                warn!(instance_id, %error, "Provider confirmed destruction but local cleanup could not be saved");
             }
+            drop(provisioning);
 
             info!(instance_id = instance_id, "Instance destroyed successfully");
             Ok(())

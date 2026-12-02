@@ -614,7 +614,7 @@ test('review pagination appends, deduplicates, and stops a repeated opaque curso
 test('review reporting and confirmed blocking send only the public review ID and chosen reason', async (t) => {
   const { modal, calls } = reviewsHarness(); t.after(() => modal.dispose()); await modal.flush();
   modal.button('Report').props.onClick(); modal.render();
-  modal.nodes().find((node) => node.type === 'select').props.onChange({ target: { value: 'spam' } }); modal.render();
+  modal.nodes().find((node) => node.props.onValueChange).props.onValueChange('spam'); modal.render();
   modal.button('Send report').props.onClick(); await modal.flush();
   assert.deepEqual(calls.find(([kind]) => kind === 'report'), ['report', idA, 'spam']);
   modal.button('Block contributor…').props.onClick(); modal.render();

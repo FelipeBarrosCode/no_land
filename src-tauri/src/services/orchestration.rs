@@ -294,7 +294,19 @@ impl OrchestrationService {
         request: OrchestrationStartRequest,
     ) -> AppResult<()> {
         let mut guard = context.orchestration_guard.lock().await;
+        if context.quit_rental_cleanup.load(Ordering::SeqCst) {
+            return Err(AppError::Command("Cannot start provisioning while shutting down rentals to quit.".into()));
+        }
+        if let OrchestrationStartRequest::ExistingInstance(id) = &request {
+            super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(*id)?;
+        }
         if *guard {
+            let current = context.provisioning_instance_id.load(Ordering::SeqCst);
+            if current != 0 {
+                super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(
+                    current,
+                )?;
+            }
             if matches!(&request, OrchestrationStartRequest::ApprovedRental(_)) {
                 return Err(AppError::Command("A provisioning flow is already running. Paid MCP requests are never queued to replace it.".into()));
             }
@@ -325,6 +337,14 @@ impl OrchestrationService {
             *guard = false;
             return Err(error);
         }
+        let target = match &request {
+            OrchestrationStartRequest::ExistingInstance(id) => *id,
+            _ => 0,
+        };
+        context
+            .provisioning_instance_id
+            .store(target, Ordering::SeqCst);
+        context.cancel_requested.store(false, Ordering::SeqCst);
         drop(guard);
 
         let health = run_system_health_report(&app, &context).await;
@@ -343,6 +363,7 @@ impl OrchestrationService {
                 .join("; ");
             {
                 let mut guard = context.orchestration_guard.lock().await;
+                context.provisioning_instance_id.store(0, Ordering::SeqCst);
                 *guard = false;
             }
             return Err(AppError::Provisioning(format!(
@@ -350,7 +371,6 @@ impl OrchestrationService {
             )));
         }
 
-        context.cancel_requested.store(false, Ordering::SeqCst);
         context.provisioning_epoch.fetch_add(1, Ordering::SeqCst);
         Self::spawn_run(app, context, request);
         Ok(())
@@ -424,14 +444,11 @@ impl OrchestrationService {
                 }
             }
 
-            {
-                let mut guard = context.orchestration_guard.lock().await;
-                *guard = false;
-            }
-
             let pending = {
-                let mut pending = context.pending_start.lock().await;
-                pending.take()
+                let mut guard = context.orchestration_guard.lock().await;
+                context.provisioning_instance_id.store(0, Ordering::SeqCst);
+                *guard = false;
+                context.pending_start.lock().await.take()
             };
 
             if let Some(next_request) = pending {
@@ -811,6 +828,7 @@ async fn run_orchestration(
                     }
                 };
                 if let Some(existing) = existing {
+                    bind_provisioning_target(&context, existing.id).await?;
                     emit_transition(
                         &app,
                         &context,
@@ -863,6 +881,7 @@ async fn run_orchestration(
     if instance.machine_id.is_none() {
         instance.machine_id = offer.machine_id.clone();
     }
+    bind_provisioning_target(&context, instance.id).await?;
     ensure_not_cancelled(&context)?;
 
     emit_transition(
@@ -4148,6 +4167,15 @@ async fn emit_step_skipped(
         false,
     )
     .await;
+}
+
+async fn bind_provisioning_target(context: &AppContext, instance_id: u64) -> AppResult<()> {
+    let _provisioning = context.orchestration_guard.lock().await;
+    super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(instance_id)?;
+    context
+        .provisioning_instance_id
+        .store(instance_id, Ordering::SeqCst);
+    Ok(())
 }
 
 fn ensure_not_cancelled(context: &AppContext) -> AppResult<()> {

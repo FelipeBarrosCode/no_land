@@ -11,6 +11,7 @@ import type {
   InstanceDisplayStatus,
   RentedInstanceSummary,
 } from "../../lib/types";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 interface Props {
   instance: RentedInstanceSummary;
@@ -160,21 +161,20 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
               <span className="mb-2 block text-sm font-medium text-[#d7e6f7]">
                 {translate("generated.052f8adb4237c3a4")}
               </span>
-              <select
-                className="w-full rounded border border-[#354269] bg-[#080d1f] px-3 py-3 text-white outline-none focus:border-neon-cyan"
+              <Dropdown
                 value={selectedKey}
                 disabled={applying}
-                onChange={(event) => setSelectedKey(event.target.value)}
+                onValueChange={(nextValue) => setSelectedKey(nextValue)}
               >
                 {status.desiredProfile.advertisedModes.map((mode) => (
-                  <option key={modeKey(mode)} value={modeKey(mode)}>
+                  <DropdownOption key={modeKey(mode)} value={modeKey(mode)}>
                     {modeLabel(mode)}
                     {modeKey(mode) === modeKey(status.desiredProfile.preferredMode)
                       ? translate("generated.36248cd2a36664d6")
                       : ""}
-                  </option>
+                  </DropdownOption>
                 ))}
-              </select>
+              </Dropdown>
             </label>
 
             <p className="text-sm text-[#91a9c4]">
