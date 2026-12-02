@@ -595,6 +595,8 @@ fn main() {
             set_manual_location,
             set_os_location,
             search_offers,
+            search_docker_test_offers,
+            rent_docker_test_offer,
             list_available_offer_countries,
             select_offer,
             start_play_flow,

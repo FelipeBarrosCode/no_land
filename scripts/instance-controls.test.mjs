@@ -95,6 +95,59 @@ test('storage allocation uses the selected card capacity without rounding above 
   assert.equal(storage.isValidStorageAllocation('30', 29), false);
 });
 
+test('Docker preview only requests a paid allocation after explicit confirmation, once', async () => {
+  const calls = [];
+  const hooks = [];
+  const renderedRentals = [];
+  const quotes = {
+    quoteId: 'quote', templateHash: 'template', launchMode: 'jupyter', storageGb: 100,
+    coverage: { partitions: [] }, offers: [{ hourlyMicrousd: 185_000, offer: { candidateKey: 'vast:docker:42:on-demand', gpuName: 'GPU 42' } }],
+  };
+  let cursor = 0;
+  let resolveRental;
+  function useState(initial) {
+    const i = cursor++;
+    if (!(i in hooks)) hooks[i] = initial;
+    return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+  }
+  const { DockerOfferPreview } = compile(read('src/features/servers/DockerOfferPreview.tsx'), {
+    react: { useState, useRef: (current) => useState({ current })[0], useEffect: (run) => {
+      if (!hooks[cursor++]) { hooks[cursor - 1] = true; run(); }
+    } },
+    '../../components/ui/Button': { Button: 'button' }, '../../components/ui/Card': { Card: 'section' },
+    '../../lib/i18n': { translate: (key) => key },
+    '../../lib/tauri': { invokeSafe: (command, payload) => {
+      calls.push({ command, payload });
+      return command === 'search_docker_test_offers' ? Promise.resolve(quotes) : new Promise((resolve) => { resolveRental = resolve; });
+    } },
+  }, { window: { location: { protocol: 'http:', hostname: '127.0.0.1' }, setTimeout: (run) => run(), clearTimeout() {} } });
+  const render = () => {
+    cursor = 0;
+    return DockerOfferPreview({ preferences: { dockerTemplateHash: 'template' }, busy: false,
+      onRented: (id) => renderedRentals.push(id), onRefreshRentals: async () => {} });
+  };
+  function action(node, label) {
+    if (Array.isArray(node)) return node.map((child) => action(child, label)).find(Boolean);
+    if (node?.type === 'button' && node.props.children === label) return node.props.onClick;
+    return node?.props && action(node.props.children, label);
+  }
+  render();
+  await new Promise(setImmediate);
+  action(render(), 'offers.docker.rent')();
+  assert.equal(calls.length, 1);
+  const confirm = action(render(), 'offers.docker.confirm');
+  assert.equal(typeof confirm, 'function');
+  confirm();
+  confirm();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].command, 'rent_docker_test_offer');
+  assert.equal(calls[1].payload.quoteId, 'quote');
+  assert.equal(calls[1].payload.candidateKey, 'vast:docker:42:on-demand');
+  resolveRental('81');
+  await new Promise(setImmediate);
+  assert.deepEqual(renderedRentals, ['81']);
+});
+
 function terminalHarness(open) {
   const slots = [];
   let cursor = 0;

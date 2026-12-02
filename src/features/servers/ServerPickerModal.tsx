@@ -18,6 +18,7 @@ import { useFeedbackSummaries } from "../feedback/useFeedbackSummaries";
 import { useFeedbackStore } from "../feedback/feedbackStore";
 import { MIN_STORAGE_GB, storageAllocationLimit, isValidStorageAllocation } from "../../lib/storageAllocation";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
+import { DockerOfferPreview } from "./DockerOfferPreview";
 
 interface Props {
   open: boolean;
@@ -43,6 +44,8 @@ interface Props {
     longitude: number;
   }) => Promise<void>;
   onSelectOffer: (candidateKey: string, storageGb: number) => Promise<void>;
+  onDockerTestRented: (instanceId: string) => void;
+  onRefreshRentals: () => Promise<void>;
   onUpdateServerPreferences: (
     payload: Partial<ServerPreferences>,
   ) => Promise<void>;
@@ -191,6 +194,8 @@ export function ServerPickerModal({
   onPreviousPage,
   onManualLocationSave,
   onSelectOffer,
+  onDockerTestRented,
+  onRefreshRentals,
   onUpdateServerPreferences,
 }: Props) {
   const [countryCode, setCountryCode] = useState(
@@ -660,6 +665,9 @@ export function ServerPickerModal({
             </div>
           </div>
         </details>
+
+        <DockerOfferPreview preferences={serverPreferences} busy={busy}
+          onRented={onDockerTestRented} onRefreshRentals={onRefreshRentals} />
 
         <p className="mb-3 text-[1rem] text-[#9ec4df]" aria-live="polite">
           {translate("generated.d604310a789a1848")} {displayedOffers.length} {translate("generated.28391d3bc64ec15c")} {offers.length} {translate("generated.80078650c6d04361")} {offersPage}

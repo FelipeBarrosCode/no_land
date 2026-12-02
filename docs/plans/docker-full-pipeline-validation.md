@@ -24,6 +24,12 @@ During validation the first offline standalone Rust run lacked a locked cached d
 - The launcher handles the verified/missing/unknown distinction without destructive fallbacks. Local unit and host tests do not demonstrate restoration of a real application on Vast.
 - Registry fixtures prove that the API derives and scopes evidence rather than trusting a submitted verdict. They are not provider attestation and cannot certify a current rental.
 
+## Follow-up: dev Docker rental path
+
+- Linux host workspace tests: **363 passed** (346 desktop, 11 MCP, 6 network helper). Loopback fixtures verify the exact Vast create request and non-VM payload, retained paid ID after detail failure, and recovery by exact label without changing the active KVM rental. Quote checks cover price changes, machine/offer substitution, and disk capacity.
+- `npm run build`, `npm run i18n:check`, and the four desktop regression suites passed (**65 tests**). A UI fixture verifies that selection is free and explicit confirmation submits once.
+- The isolated v2 feedback service reports `available: true` and `collectionPaused: false`. Its notices and data are for development only. No real allocation was made by validation; provider acceptance, SSH and the container pipeline still need the user's live test.
+
 ## Release evidence still missing
 
 | Gate | Status |
@@ -34,4 +40,4 @@ During validation the first offline standalone Rust run lacked a locked cached d
 | Performance | **Not measured.** A valid comparison must match resolution, refresh, codec, bitrate, FEC and measurement definitions; separate capture/encode, decode/presentation and RTT/jitter, and record medians and tails. The earlier ~8 ms observation was a user report, not a measured acceptance criterion. |
 | Feedback production rollout | **Not done.** Existing v1 production remains unchanged. Review and publish v2 documents, verify v2 on staging with the registry migration, then enable the API gate before releasing this desktop enrollment requirement. |
 
-No Docker commands, Vast rental/create/destroy, production database migration, Worker deployment, image publication, commit or push were performed. This work created no paid request to reconcile. Normal Docker discovery and paid creation remain disabled; owned rentals are not filtered out by that decision.
+No Docker commands, real Vast create/destroy, production migration, Worker deployment, or image publication were performed during validation. Release builds do not expose Docker selection or paid creation. Dev builds can rent a test candidate after explicit confirmation; neither confirmed allocation nor SSH access qualifies it to stream.

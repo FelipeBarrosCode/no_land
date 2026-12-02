@@ -8,7 +8,7 @@ use crate::{
     models::{
         app_state::{
             ExecutionBackend, OfferCandidate, ProviderCreationAttempt, ProviderLaunchIntent,
-            ProvisionedServerState,
+            ProvisionedServerState, ServerPreferences,
         },
         vast::VastInstance,
     },
@@ -16,7 +16,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
-fn provider_key_fingerprint(key: &str) -> String {
+pub(super) fn provider_key_fingerprint(key: &str) -> String {
     hex::encode(Sha256::digest(key.trim().as_bytes()))
 }
 
@@ -29,25 +29,38 @@ impl ProviderCreationService {
         template_hash: &str,
         storage_gb: u32,
     ) -> AppResult<ProviderCreationAttempt> {
-        if context.load_state().await.credentials.vast_api_key != provider_key {
-            return Err(AppError::Cancelled);
-        }
-        if context
-            .load_state()
-            .await
-            .pending_provider_creation
-            .is_some()
-        {
-            return Err(ambiguous());
-        }
         runtime_backend::require_new_rental(offer.execution_backend)?;
-        context.feedback.require_rental_enrollment(context).await?;
-        let launch_intent = ProviderLaunchIntent {
+        let intent = ProviderLaunchIntent {
             execution_backend: offer.execution_backend,
             template_hash: template_hash.to_owned(),
             storage_gb,
             candidate_key: offer.candidate_key(),
+            docker_test: None,
         };
+        Self::prepare_intent(context, offer, provider_key, intent, None).await
+    }
+
+    pub(super) async fn prepare_intent(
+        context: &AppContext,
+        offer: &OfferCandidate,
+        provider_key: &str,
+        launch_intent: ProviderLaunchIntent,
+        quoted_preferences: Option<&ServerPreferences>,
+    ) -> AppResult<ProviderCreationAttempt> {
+        let snapshot = context.load_state().await;
+        if snapshot.credentials.vast_api_key != provider_key {
+            return Err(AppError::Cancelled);
+        }
+        if snapshot.pending_provider_creation.is_some() {
+            return Err(ambiguous());
+        }
+        require_creation_intent(&launch_intent, quoted_preferences)?;
+        if launch_intent.execution_backend != offer.execution_backend
+            || launch_intent.candidate_key != offer.candidate_key()
+        {
+            return Err(AppError::InvalidInput("The rental offer does not match the approved launch intent.".into()));
+        }
+        context.feedback.require_rental_enrollment(context).await?;
         let execution_backend = launch_intent.execution_backend;
         let feedback_context = context.clone();
         let feedback_offer = offer.clone();
@@ -60,8 +73,13 @@ impl ProviderCreationService {
         .await
         .flatten();
         let request_id = Uuid::new_v4().to_string();
+        let label = if execution_backend == ExecutionBackend::Docker {
+            "No Land Docker test"
+        } else {
+            "Noland Connect"
+        };
         let attempt = ProviderCreationAttempt {
-            provider_label: format!("Noland Connect {request_id}"),
+            provider_label: format!("{label} {request_id}"),
             request_id,
             credential_fingerprint: provider_key_fingerprint(provider_key),
             offer_id: offer.id,
@@ -75,8 +93,7 @@ impl ProviderCreationService {
             .update_state(|state| {
                 if state.pending_provider_creation.is_none()
                     && state.credentials.vast_api_key == provider_key
-                    && state.server_preferences.template_hash == template_hash
-                    && state.server_preferences.storage_gb == storage_gb
+                    && settings_match(&state.server_preferences, attempt.launch_intent.as_ref().expect("prepared intent"), quoted_preferences)
                 {
                     state.pending_provider_creation = Some(attempt.clone());
                 }
@@ -96,9 +113,18 @@ impl ProviderCreationService {
         attempt: &ProviderCreationAttempt,
         env_vars: serde_json::Value,
     ) -> AppResult<VastInstance> {
+        Self::submit_intent(context, attempt, Some(env_vars), None).await
+    }
+
+    pub(super) async fn submit_intent(
+        context: &AppContext,
+        attempt: &ProviderCreationAttempt,
+        env_vars: Option<serde_json::Value>,
+        quoted_preferences: Option<&ServerPreferences>,
+    ) -> AppResult<VastInstance> {
         let admission = async {
             let intent = attempt.launch_intent.as_ref().ok_or_else(ambiguous)?;
-            runtime_backend::require_new_rental(intent.execution_backend)?;
+            require_creation_intent(intent, quoted_preferences)?;
             context.feedback.require_rental_enrollment(context).await?;
             let state = context.load_state().await;
             if context.cancel_requested.load(Ordering::SeqCst)
@@ -109,8 +135,7 @@ impl ProviderCreationService {
             if state.pending_provider_creation.as_ref() != Some(attempt)
                 || attempt.confirmed_instance_id.is_some()
                 || provider_key_fingerprint(&state.credentials.vast_api_key) != attempt.credential_fingerprint
-                || state.server_preferences.template_hash != intent.template_hash
-                || state.server_preferences.storage_gb != intent.storage_gb
+                || !settings_match(&state.server_preferences, intent, quoted_preferences)
             {
                 return Err(AppError::InvalidInput(
                     "The saved rental approval no longer matches the current account or settings. No paid request was sent.".into(),
@@ -133,10 +158,9 @@ impl ProviderCreationService {
         let result = api
             .create_instance(
                 attempt.offer_id,
-                &intent.template_hash,
-                intent.storage_gb,
+                intent,
                 &attempt.provider_label,
-                Some(env_vars),
+                env_vars,
                 |instance| Self::accepted(context, attempt, instance),
             )
             .await;
@@ -207,6 +231,90 @@ impl ProviderCreationService {
         Ok(())
     }
 
+    pub(super) async fn record_docker_test(
+        context: &AppContext,
+        attempt: &ProviderCreationAttempt,
+        instance: &VastInstance,
+        recovered: bool,
+    ) -> AppResult<()> {
+        if instance.has_runtime_metadata() && instance.execution_backend() != Some(ExecutionBackend::Docker)
+            || matches!((&attempt.machine_id, &instance.machine_id), (Some(expected), Some(actual)) if expected != actual)
+        {
+            return Err(AppError::Provisioning(format!(
+                "Vast accepted rental {}, but its backend or machine does not match the test. Check Rented Servers. No replacement was requested.", instance.id
+            )));
+        }
+        // Hydration can lag the paid response. Keep the confirmed ID in the durable attempt
+        // until the owned instance has actually reported its backend.
+        if instance.execution_backend() != Some(ExecutionBackend::Docker) {
+            return Ok(());
+        }
+        let mut recorded = false;
+        context.update_state(|state| {
+            if provider_key_fingerprint(&state.credentials.vast_api_key) != attempt.credential_fingerprint
+                || !state.pending_provider_creation.as_ref().is_some_and(|current| {
+                    current.request_id == attempt.request_id && is_docker_test(current)
+                        && current.confirmed_instance_id.is_none_or(|id| id == instance.id)
+                })
+            {
+                return;
+            }
+            let index = state.provisioned_servers.iter().position(|record| record.instance_id == instance.id)
+                .unwrap_or_else(|| {
+                    state.provisioned_servers.push(ProvisionedServerState::new(instance.id));
+                    state.provisioned_servers.len() - 1
+                });
+            let record = &mut state.provisioned_servers[index];
+            record.execution_backend = Some(ExecutionBackend::Docker);
+            record.offer_id = Some(attempt.offer_id);
+            record.machine_id = instance.machine_id.clone().or_else(|| attempt.machine_id.clone());
+            record.status = instance.status.clone();
+            record.ssh_host = instance.ssh_host.clone();
+            record.ssh_port = instance.ssh_port;
+            record.ssh_command = instance.ssh_command.clone();
+            record.hourly_price = instance.hourly_price;
+            record.compute_hourly_price = instance.compute_hourly_price;
+            record.storage_hourly_price = instance.storage_hourly_price;
+            record.steps.instance_created = true;
+            state.pending_provider_creation = None;
+            recorded = true;
+        }).await?;
+        if !recorded {
+            return Err(ambiguous());
+        }
+        let context = context.clone();
+        let session = attempt.feedback_session_id.clone();
+        let id = instance.id;
+        let _ = native_task(async move {
+            if recovered {
+                context.feedback.confirm_rental_with_recovery(&context, session.as_deref(), id, true).await;
+            }
+            context.feedback.attach_references(&context, id).await;
+        }).await;
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_docker_test(
+        context: &AppContext,
+        owned: &[VastInstance],
+        provider_key: &str,
+    ) -> AppResult<()> {
+        let Ok(guard) = context.orchestration_guard.try_lock() else { return Ok(()); };
+        if *guard || context.quit_rental_cleanup.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(attempt) = context.load_state().await.pending_provider_creation.filter(is_docker_test) else {
+            return Ok(());
+        };
+        if attempt.credential_fingerprint != provider_key_fingerprint(provider_key) {
+            return Ok(());
+        }
+        if let Ok(instance) = match_allocation(owned.iter().cloned(), &attempt) {
+            Self::record_docker_test(context, &attempt, &instance, true).await?;
+        }
+        Ok(())
+    }
+
     pub async fn recover(
         context: &AppContext,
         api: &VastApiClient,
@@ -214,6 +322,7 @@ impl ProviderCreationService {
         let Some(attempt) = context.load_state().await.pending_provider_creation else {
             return Ok(None);
         };
+        require_kvm_recovery(&attempt)?;
         if Uuid::parse_str(&attempt.request_id).is_err()
             || attempt.credential_fingerprint
                 != provider_key_fingerprint(&context.load_state().await.credentials.vast_api_key)
@@ -378,8 +487,45 @@ pub(super) fn resolve_confirmed_destruction(
     }
 }
 
+fn require_creation_intent(intent: &ProviderLaunchIntent, quoted_preferences: Option<&ServerPreferences>) -> AppResult<()> {
+    match (&intent.docker_test, quoted_preferences) {
+        (None, None) => runtime_backend::require_new_rental(intent.execution_backend),
+        (Some(profile), Some(_)) if intent.execution_backend == ExecutionBackend::Docker
+            && profile.approved_hourly_microusd > 0
+            && super::vast_api::is_container_launch_mode(&profile.launch_mode) =>
+        {
+            runtime_backend::require_docker_test_build()
+        }
+        _ => Err(AppError::InvalidInput("The approved rental profile is invalid.".into())),
+    }
+}
+
+fn settings_match(
+    current: &ServerPreferences,
+    intent: &ProviderLaunchIntent,
+    quoted: Option<&ServerPreferences>,
+) -> bool {
+    let current_template = match intent.execution_backend {
+        ExecutionBackend::Kvm => &current.template_hash,
+        ExecutionBackend::Docker => &current.docker_template_hash,
+    };
+    current_template == &intent.template_hash && current.storage_gb == intent.storage_gb
+        && quoted.is_none_or(|expected| current == expected)
+}
+
+pub(crate) fn is_docker_test(attempt: &ProviderCreationAttempt) -> bool {
+    attempt.launch_intent.as_ref().is_some_and(|intent| intent.execution_backend == ExecutionBackend::Docker)
+}
+
+pub(crate) fn require_kvm_recovery(attempt: &ProviderCreationAttempt) -> AppResult<()> {
+    if is_docker_test(attempt) {
+        return Err(AppError::InvalidInput("A Docker test rental is still being reconciled. Check Rented Servers before requesting another rental.".into()));
+    }
+    Ok(())
+}
+
 fn match_allocation(
-    instances: Vec<VastInstance>,
+    instances: impl IntoIterator<Item = VastInstance>,
     attempt: &ProviderCreationAttempt,
 ) -> AppResult<VastInstance> {
     let mut matches =
@@ -406,6 +552,58 @@ fn ambiguous() -> AppError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn reconcile_docker_test_persists_allocation_without_replacing_active_kvm() {
+        use crate::{models::app_state::{DockerTestLaunch, PersistedAppState}, services::{app_config::AppConfig, state_store::JsonStateStore}};
+        use std::sync::Arc;
+        let config = AppConfig::default();
+        let path = std::env::temp_dir().join(format!("docker-recovery-{}.json", Uuid::new_v4()));
+        let store = Arc::new(JsonStateStore::new(path.clone(), config.state_schema_version));
+        let mut state = PersistedAppState::default();
+        state.credentials.vast_api_key = "fixture".into();
+        state.instance.instance_id = Some(7);
+        state.instance.execution_backend = Some(ExecutionBackend::Kvm);
+        let intent = ProviderLaunchIntent {
+            execution_backend: ExecutionBackend::Docker,
+            template_hash: state.server_preferences.docker_template_hash.clone(),
+            storage_gb: state.server_preferences.storage_gb,
+            candidate_key: "vast:docker:23:on-demand".into(),
+            docker_test: Some(DockerTestLaunch {
+                launch_mode: "jupyter".into(), template_config_hash: "fixture".into(), approved_hourly_microusd: 3,
+            }),
+        };
+        let attempt = ProviderCreationAttempt {
+            request_id: Uuid::new_v4().to_string(),
+            credential_fingerprint: provider_key_fingerprint("fixture"),
+            offer_id: 23,
+            machine_id: Some("71".into()),
+            provider_label: "No Land Docker test fixture".into(),
+            requested_at: "2026-11-20T00:00:00Z".into(),
+            confirmed_instance_id: None,
+            feedback_session_id: None,
+            launch_intent: Some(intent),
+        };
+        state.pending_provider_creation = Some(attempt.clone());
+        let context = AppContext::new(config, store, state);
+        let wrong = VastInstance::from_value(&json!({"id": 8, "machine_id": 71, "label": "unrelated", "runtype": "jupyter"})).unwrap();
+        let matched = VastInstance::from_value(&json!({"id": 9, "machine_id": 71, "label": attempt.provider_label, "runtype": "jupyter"})).unwrap();
+        assert!(require_kvm_recovery(&attempt).is_err());
+        ProviderCreationService::reconcile_docker_test(&context, &[wrong.clone()], "fixture").await.unwrap();
+        assert!(context.load_state().await.pending_provider_creation.is_some());
+        ProviderCreationService::reconcile_docker_test(&context, &[wrong, matched], "fixture").await.unwrap();
+        let saved = context.state_store.load_state().await.unwrap();
+        assert!(saved.pending_provider_creation.is_none());
+        assert_eq!(saved.instance.instance_id, Some(7));
+        assert_eq!(saved.instance.execution_backend, Some(ExecutionBackend::Kvm));
+        assert_eq!(saved.provisioned_servers.len(), 1);
+        let record = &saved.provisioned_servers[0];
+        assert_eq!(record.instance_id, 9);
+        assert_eq!(record.offer_id, Some(23));
+        assert_eq!(record.execution_backend, Some(ExecutionBackend::Docker));
+        assert!(record.steps.instance_created && !record.steps.pairing_completed);
+        tokio::fs::remove_file(path).await.unwrap();
+    }
 
     #[test]
     fn recovery_pins_confirmed_contract_and_never_adopts_an_active_fallback() {

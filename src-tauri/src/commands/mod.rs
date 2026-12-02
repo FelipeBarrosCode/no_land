@@ -2059,7 +2059,23 @@ pub async fn search_offers(
     })
 }
 
-fn offer_matches_server_preferences(
+#[tauri::command]
+pub(crate) async fn search_docker_test_offers(
+    context: State<'_, AppContext>,
+) -> Result<Option<crate::services::docker_test_rental::TestOffers>, FrontendError> {
+    crate::services::docker_test_rental::search(context.inner()).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub(crate) async fn rent_docker_test_offer(
+    quote_id: uuid::Uuid,
+    candidate_key: String,
+    context: State<'_, AppContext>,
+) -> Result<String, FrontendError> {
+    crate::services::docker_test_rental::rent(context.inner(), quote_id, &candidate_key).await.map_err(Into::into)
+}
+
+pub(crate) fn offer_matches_server_preferences(
     offer: &OfferCandidate,
     preferences: &ServerPreferences,
 ) -> bool {
@@ -2241,11 +2257,11 @@ pub async fn start_play_flow(
     }
 
     let snapshot = context.load_state().await;
-    if snapshot.pending_provider_creation.is_none() {
-        if let Some(offer) = &snapshot.selected_offer {
-            crate::services::runtime_backend::require_new_rental(offer.execution_backend)?;
-            context.feedback.require_rental_enrollment(context.inner()).await?;
-        }
+    if let Some(attempt) = &snapshot.pending_provider_creation {
+        crate::services::provider_creation::require_kvm_recovery(attempt)?;
+    } else if let Some(offer) = &snapshot.selected_offer {
+        crate::services::runtime_backend::require_new_rental(offer.execution_backend)?;
+        context.feedback.require_rental_enrollment(context.inner()).await?;
     }
     stop_active_stream_if_needed(&app, moonlight.inner()).await?;
     OrchestrationService::start_play_flow(app, context.inner().clone()).await?;
@@ -2864,6 +2880,11 @@ pub async fn get_rented_instances(
         Ok(instances) => {
             if context.load_state().await.credentials.vast_api_key != state.credentials.vast_api_key {
                 return Err(AppError::Cancelled.into());
+            }
+            if let Err(error) = crate::services::provider_creation::ProviderCreationService::reconcile_docker_test(
+                context.inner(), &instances, &state.credentials.vast_api_key,
+            ).await {
+                warn!(%error, "Could not reconcile the pending Docker test; showing the Vast account list");
             }
             if let Err(error) = InstanceLifecycleService::reconcile_owned_instances(
                 context.inner(),

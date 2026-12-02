@@ -8,6 +8,7 @@ pub mod connection_manager;
 pub mod desktop_password;
 pub mod diagnostics;
 pub mod display_profile;
+pub(crate) mod docker_test_rental;
 pub mod feedback;
 pub mod health_check;
 pub mod instance_lifecycle;

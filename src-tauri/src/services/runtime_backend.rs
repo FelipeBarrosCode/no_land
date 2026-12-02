@@ -6,11 +6,21 @@ use crate::{
 
 use super::{app_context::AppContext, vast_api::VastApiClient};
 
+pub(super) fn require_docker_test_build() -> AppResult<()> {
+    if cfg!(debug_assertions) {
+        Ok(())
+    } else {
+        Err(AppError::InvalidInput(
+            "Docker test rentals are only available in development builds.".into(),
+        ))
+    }
+}
+
 pub fn require_new_rental(backend: ExecutionBackend) -> AppResult<()> {
     match backend {
         ExecutionBackend::Kvm => Ok(()),
         ExecutionBackend::Docker => Err(AppError::InvalidInput(
-            "New Docker rentals are disabled until the full No Land pipeline is qualified.".into(),
+            "Docker cannot use the normal rental and Play flow. In a development build, use Rent for testing in the Docker offers list.".into(),
         )),
     }
 }

@@ -105,7 +105,7 @@ interface Props {
     latitude: number;
     longitude: number;
   }) => Promise<void>;
-  onLoadRentedInstances: () => Promise<void>;
+  onLoadRentedInstances: (options?: { background?: boolean }) => Promise<void>;
   onRefreshVastWalletSummary: () => Promise<VastWalletSummary | null>;
   onResumeProvisioningExisting: (instanceId: number) => Promise<string | null>;
   onStartPlayExisting: (instanceId: number) => Promise<string | null>;
@@ -219,6 +219,7 @@ export function DashboardScreen({
   onUploadPathsToInstance,
 }: Props) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [dockerTestRental, setDockerTestRental] = useState<string | null>(null);
   const [availableOfferCountries, setAvailableOfferCountries] = useState<
     OfferCountryAvailability[]
   >([]);
@@ -677,7 +678,7 @@ export function DashboardScreen({
               </div>
               <Button
                 variant="secondary"
-                onClick={onLoadRentedInstances}
+                onClick={() => void onLoadRentedInstances()}
                 disabled={busy}
                 loading={busy && !blockingAction}
                 loadingText={translate("generated.69d2daed978a7b05")}
@@ -687,6 +688,11 @@ export function DashboardScreen({
             </div>
 
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {dockerTestRental && (
+                <p role="status" className="col-span-full text-[#9ad9ff]">
+                  {translate("offers.docker.created", { instanceId: dockerTestRental })}
+                </p>
+              )}
               {rentedInstances.map((instance) => (
                 (() => {
                   const rawStatus = instance.status.toLowerCase();
@@ -702,13 +708,9 @@ export function DashboardScreen({
                       {instance.label}
                     </h4>
                     <div className="flex items-center gap-2">
-                      <StatusPill
-                        state={
-                          isInactive ? "Inactive"
-                            : isActive && instance.executionBackend === "kvm" ? "Ready"
-                              : "Waiting for instance"
-                        }
-                      />
+                      {!(isActive && instance.executionBackend === "docker") && (
+                        <StatusPill state={isInactive ? "Inactive" : isActive && instance.executionBackend === "kvm" ? "Ready" : "Waiting for instance"} />
+                      )}
                       <Button
                         variant="ghost"
                         aria-label={translate("dashboard.upload.for", { instance: instance.label })}
@@ -724,7 +726,7 @@ export function DashboardScreen({
                         aria-label={translate("dashboard.terminal.for", { instance: instance.label })}
                         title={translate("generated.786dd1c4619c5886")}
                         className="h-8 w-8 rounded border border-[#3a4068] p-0 font-mono text-lg leading-none"
-                         disabled={busy || !isActive}
+                        disabled={busy || !isActive || (instance.executionBackend === "docker" && (!instance.sshHost || !instance.sshPort))}
                         onClick={() => setTerminalInstanceId(instance.instanceId)}
                       >
                         <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
@@ -1061,6 +1063,12 @@ export function DashboardScreen({
           await onStartPlay();
           navigate("/provisioning");
         }}
+        onDockerTestRented={(instanceId) => {
+          setDockerTestRental(instanceId);
+          setPickerOpen(false);
+          void onLoadRentedInstances({ background: true });
+        }}
+        onRefreshRentals={() => onLoadRentedInstances({ background: true })}
         onUpdateServerPreferences={onSaveServerPreferences}
       />
 

@@ -30,6 +30,7 @@ pub struct AppContext {
     pub feedback: Arc<super::feedback::FeedbackProgramService>,
     pub provisioning_logs: Arc<RwLock<Vec<ProvisioningEvent>>>,
     pub offer_cache: Arc<RwLock<Vec<OfferCandidate>>>,
+    pub(super) docker_test_quotes: Arc<RwLock<Option<super::docker_test_rental::CachedQuotes>>>,
 
     pub orchestration_guard: Arc<Mutex<bool>>,
     pub quit_rental_cleanup: Arc<AtomicBool>,
@@ -129,6 +130,7 @@ impl AppContext {
             http_client: reqwest::Client::new(),
             provisioning_logs: Arc::new(RwLock::new(Vec::new())),
             offer_cache: Arc::new(RwLock::new(Vec::new())),
+            docker_test_quotes: Arc::new(RwLock::new(None)),
 
             orchestration_guard: Arc::new(Mutex::new(false)),
             quit_rental_cleanup: Arc::new(AtomicBool::new(false)),

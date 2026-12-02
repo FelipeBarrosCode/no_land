@@ -196,7 +196,7 @@ impl Default for LocationState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerPreferences {
     pub min_reliability: f64,
@@ -380,6 +380,16 @@ pub struct ProviderLaunchIntent {
     pub template_hash: String,
     pub storage_gb: u32,
     pub candidate_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_test: Option<DockerTestLaunch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DockerTestLaunch {
+    pub launch_mode: String,
+    pub template_config_hash: String,
+    pub approved_hourly_microusd: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
