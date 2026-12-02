@@ -137,7 +137,7 @@ import type {
   VastWalletSummary,
   ProviderDefinition,
   ProfileReference,
-  SharedStorageProfile,
+
   SharedStorageTestResult,
   LaunchLibraryResponse,
   LaunchSoftwareJob,
@@ -262,8 +262,8 @@ interface AppStore {
     bucket: string | null,
     prefix: string | null,
     displayName: string,
-  ) => Promise<void>;
-  testStorageConnection: (profileId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  testStorageConnection: (profileId: string, prepareDestination?: boolean) => Promise<void>;
   loadSharedStorageProfiles: () => Promise<void>;
   setActiveStorageProfile: (profileId: string) => Promise<void>;
   disconnectStorageProfile: (profileId: string) => Promise<void>;
@@ -1939,7 +1939,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       prefix,
       displayName,
     ) => {
-      await runBusyTask(
+      return await runBusyTask(
         {
           key: "storage.connect",
           label: translate("generated.2c7ddc59b61759fd"),
@@ -1947,7 +1947,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         },
         async () => {
           const credentialsJson = JSON.stringify(credentials);
-          const profile = await saveStaticProviderCredentials(
+          await saveStaticProviderCredentials(
             provider,
             credentialsJson,
             bucket,
@@ -1955,21 +1955,23 @@ export const useAppStore = create<AppStore>((set, get) => {
             displayName,
           );
           await get().loadSharedStorageProfiles();
-          return profile;
+          return true;
         },
-        null as unknown as SharedStorageProfile,
+        false,
       );
     },
 
-    testStorageConnection: async (profileId) => {
+    testStorageConnection: async (profileId, prepareDestination = false) => {
+      set({ sharedStorageTestResult: null });
       await runBusyTask(
         {
           key: "storage.test",
           label: translate("generated.04dfed9c1dcdcb4a"),
         },
         async () => {
-          const result = await testSharedStorageConnection(profileId);
-          set({ sharedStorageTestResult: result });
+          const result = await testSharedStorageConnection(profileId, prepareDestination);
+          set({ sharedStorageTestResult: { ...result, profileId } });
+          await get().loadSharedStorageProfiles();
           return result;
         },
         null as unknown as SharedStorageTestResult,

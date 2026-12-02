@@ -78,7 +78,7 @@ impl SharedStorageProfileManager {
                 "secure-store://shared-storage/profile/{profile_id}"
             ),
             repository_id,
-            status: SharedStorageStatus::Connected,
+            status: SharedStorageStatus::DestinationSetupRequired,
             last_verified_at: None,
             protected_bundles_count: 0,
             total_stored_bytes: 0,

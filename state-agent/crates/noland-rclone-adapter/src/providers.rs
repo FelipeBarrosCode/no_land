@@ -80,21 +80,26 @@ impl RcloneProviderAdapter for Dispatcher {
                     ..
                 },
             ) => {
-                let mut cfg = RcloneRemoteConfig::new(name, "s3")
+                let region = fields
+                    .get("region")
+                    .map(String::as_str)
+                    .unwrap_or("us-east-1");
+                let endpoint = fields
+                    .get("endpoint")
+                    .map(String::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| wasabi_endpoint(region))
+                    .ok_or_else(|| {
+                        AdapterError::Invalid(format!(
+                            "Unsupported Wasabi region {region:?}; specify an explicit endpoint."
+                        ))
+                    })?;
+                Ok(RcloneRemoteConfig::new(name, "s3")
                     .entry("provider", "Wasabi")
                     .entry("access_key_id", access_key_id)
                     .entry("secret_access_key", secret_access_key)
-                    .entry(
-                        "region",
-                        fields
-                            .get("region")
-                            .cloned()
-                            .unwrap_or_else(|| "us-east-1".into()),
-                    );
-                if let Some(endpoint) = fields.get("endpoint").filter(|v| !v.trim().is_empty()) {
-                    cfg = cfg.entry("endpoint", endpoint);
-                }
-                Ok(cfg)
+                    .entry("region", region)
+                    .entry("endpoint", endpoint))
             }
             (
                 ProviderKind::DigitalOceanSpaces,
@@ -161,8 +166,14 @@ impl RcloneProviderAdapter for Dispatcher {
                 oauth_config(name, "box", input)
             }
             (ProviderKind::GoogleCloudStorage, AdapterCredential::ServiceAccount { json }) => {
+                // rclone reads the credentials as a single INI value.
+                let credentials: serde_json::Value = serde_json::from_str(json).map_err(|_| {
+                    AdapterError::Invalid(
+                        "Invalid Google Cloud Storage service account JSON.".into(),
+                    )
+                })?;
                 Ok(RcloneRemoteConfig::new(name, "google cloud storage")
-                    .entry("service_account_credentials", json))
+                    .entry("service_account_credentials", credentials.to_string()))
             }
             (
                 ProviderKind::AzureBlob,
@@ -212,6 +223,18 @@ impl RcloneProviderAdapter for Dispatcher {
             ))),
         }
     }
+}
+
+fn wasabi_endpoint(region: &str) -> Option<&'static str> {
+    // https://docs.wasabi.com/docs/service-urls-for-wasabis-storage-regions.md
+    Some(match region {
+        "us-east-1" => "https://s3.wasabisys.com",
+        "us-east-2" => "https://s3.us-east-2.wasabisys.com",
+        "us-west-1" => "https://s3.us-west-1.wasabisys.com",
+        "eu-central-1" => "https://s3.eu-central-1.wasabisys.com",
+        "ap-northeast-1" => "https://s3.ap-northeast-1.wasabisys.com",
+        _ => return None,
+    })
 }
 
 fn oauth_config(name: String, backend: &str, input: &AdapterInput) -> Result<RcloneRemoteConfig> {
@@ -313,6 +336,129 @@ mod tests {
             .config_ini
             .contains("endpoint = https://acct.r2.cloudflarestorage.com"));
         assert_eq!(session.root, "b");
+    }
+
+    fn wasabi_input(region: Option<&str>, endpoint: Option<&str>) -> AdapterInput {
+        AdapterInput {
+            provider: ProviderKind::Wasabi,
+            remote_name: "noland_wasabi".into(),
+            credentials: AdapterCredential::S3 {
+                access_key_id: "ak".into(),
+                secret_access_key: "sk".into(),
+                session_token: None,
+            },
+            fields: [("region", region), ("endpoint", endpoint)]
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key.into(), value.into())))
+                .collect(),
+            bucket: Some("b".into()),
+            prefix: None,
+        }
+    }
+
+    #[test]
+    fn wasabi_uses_documented_https_endpoints() {
+        for (region, endpoint) in [
+            (None, "https://s3.wasabisys.com"),
+            (Some("us-east-1"), "https://s3.wasabisys.com"),
+            (Some("us-east-2"), "https://s3.us-east-2.wasabisys.com"),
+            (Some("us-west-1"), "https://s3.us-west-1.wasabisys.com"),
+            (
+                Some("eu-central-1"),
+                "https://s3.eu-central-1.wasabisys.com",
+            ),
+            (
+                Some("ap-northeast-1"),
+                "https://s3.ap-northeast-1.wasabisys.com",
+            ),
+        ] {
+            let input = wasabi_input(region, None);
+            let session = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap();
+            let region = region.unwrap_or("us-east-1");
+            assert_eq!(
+                session.config_ini,
+                format!(
+                    "[noland_wasabi]\n\
+                     type = s3\n\
+                     provider = Wasabi\n\
+                     access_key_id = ak\n\
+                     secret_access_key = sk\n\
+                     region = {region}\n\
+                     endpoint = {endpoint}\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn wasabi_preserves_explicit_endpoint_overrides() {
+        for (region, endpoint) in [
+            ("us-east-1", "s3.us-east-1.wasabisys.com"),
+            ("custom-region", "https://storage.example.test"),
+        ] {
+            let input = wasabi_input(Some(region), Some(endpoint));
+            let session = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap();
+            assert_eq!(
+                session
+                    .config_ini
+                    .lines()
+                    .find_map(|line| line.strip_prefix("endpoint = ")),
+                Some(endpoint)
+            );
+        }
+    }
+
+    #[test]
+    fn wasabi_unknown_region_requires_an_explicit_endpoint() {
+        for endpoint in [None, Some(" ")] {
+            let input = wasabi_input(Some("unknown-region"), endpoint);
+            let error = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Unsupported Wasabi region \"unknown-region\"; specify an explicit endpoint."
+            );
+        }
+    }
+
+    fn gcs_input(json: &str) -> AdapterInput {
+        AdapterInput {
+            provider: ProviderKind::GoogleCloudStorage,
+            remote_name: "noland_gcs".into(),
+            credentials: AdapterCredential::ServiceAccount { json: json.into() },
+            fields: BTreeMap::new(),
+            bucket: Some("b".into()),
+            prefix: None,
+        }
+    }
+
+    #[test]
+    fn gcs_service_account_json_is_a_single_ini_scalar() {
+        let input = gcs_input(
+            r#"{
+                "private_key": "test key line one\nline two\n",
+                "type": "service_account"
+            }"#,
+        );
+        let session = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap();
+        assert_eq!(
+            session.config_ini,
+            concat!(
+                "[noland_gcs]\n",
+                "type = google cloud storage\n",
+                r#"service_account_credentials = {"private_key":"test key line one\nline two\n","type":"service_account"}"#,
+                "\n"
+            )
+        );
+    }
+
+    #[test]
+    fn invalid_gcs_json_does_not_expose_credentials() {
+        let input = gcs_input(r#"{"private_key": "do-not-echo","#);
+        let error = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid Google Cloud Storage service account JSON."
+        );
     }
 
     #[test]
