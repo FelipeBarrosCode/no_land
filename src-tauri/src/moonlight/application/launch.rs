@@ -107,8 +107,8 @@ pub async fn start_stream_request(
     })?;
     let params = build_launch_parameters(app_id, operation, &merged, &crypto);
 
-    // The native start ABI has no decoder selector. Both current audio renderers
-    // retain the buffer preferences but use fixed queue thresholds instead.
+    // Linux applies the requested decoder policy through its additive start API.
+    // Audio renderers retain buffer preferences but use fixed queue thresholds.
     // Keep configured values distinct from negotiated/applied settings in diagnostics.
     tracing::info!(
         host_id,
@@ -122,7 +122,7 @@ pub async fn start_stream_request(
         negotiated_bit_depth = ?negotiated.bit_depth,
         negotiated_chroma = ?negotiated.chroma,
         configured_decoder_preference = ?merged.video.decoder_preference,
-        decoder_preference_applied = false,
+        decoder_preference_applied = cfg!(target_os = "linux"),
         configured_audio_target_buffer_ms = merged.audio.target_buffer_ms,
         configured_audio_maximum_buffer_ms = merged.audio.maximum_buffer_ms,
         audio_buffer_preferences_applied = false,

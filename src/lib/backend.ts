@@ -44,6 +44,7 @@ import type {
   MicrophoneDevice,
   MoonlightPairingSessionResponse,
   MoonlightHostLatencyPreferencesResponse,
+  MoonlightDecoderSelectionSupport,
   NolandLatencyConfig,
   EmbeddedMoonlightInstanceStatus,
   PostWireGuardSetupState,
@@ -511,6 +512,10 @@ export async function updateServerPreferences(
   return invokeSafe<PersistedAppState>("update_server_preferences", {
     payload,
   });
+}
+
+export async function moonlightGetDecoderSelectionSupport(): Promise<MoonlightDecoderSelectionSupport> {
+  return invokeSafe<MoonlightDecoderSelectionSupport>("moonlight_get_decoder_selection_support");
 }
 
 export async function updateMoonlightPreferences(

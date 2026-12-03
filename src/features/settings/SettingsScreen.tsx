@@ -19,6 +19,7 @@ import { LOCALE_OPTIONS, translateSource, useLocalization, type LocalePreference
 import { BudgetSettings } from "../spend/BudgetSettings";
 import {
   getInstanceConnectionStatus,
+  moonlightGetDecoderSelectionSupport,
   repairInstanceConnection,
   setInstanceConnectionPreference,
 } from "../../lib/backend";
@@ -167,12 +168,6 @@ const codecOptions: SelectOption[] = [
   { value: "3", label: "Force AV1" },
 ];
 
-const decoderOptions: SelectOption[] = [
-  { value: "0", label: "Automatic" },
-  { value: "1", label: "Force software decode" },
-  { value: "2", label: "Force hardware decode" },
-];
-
 function SettingsSubsection({
   title,
   description,
@@ -264,6 +259,27 @@ export function SettingsScreen({
   onRegenerateEdid,
 }: Props) {
   const { preference, setLocale, t } = useLocalization();
+  const [decoderSelectionSupported, setDecoderSelectionSupported] =
+    useState<boolean | null>(null);
+  const [decoderSupportError, setDecoderSupportError] = useState<string | null>(null);
+  const decoderOptions: SelectOption[] = [
+    { value: "0", label: translate("moonlight.effective.automatic") },
+    { value: "1", label: translate("moonlight.shared.forceSoftware") },
+    { value: "2", label: translate("moonlight.shared.forceHardware") },
+  ];
+  useEffect(() => {
+    let cancelled = false;
+    moonlightGetDecoderSelectionSupport()
+      .then(({ decoderSelectionSupported: supported }) => {
+        if (!cancelled) setDecoderSelectionSupported(supported);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setDecoderSupportError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [searchParams] = useSearchParams();
   const [section, setSection] = useState<SettingsSection>(() =>
     searchParams.get("section") === "storage"
@@ -1004,7 +1020,7 @@ export function SettingsScreen({
                 label={translate("generated.27ba55a55b481cdc")}
                 value={clientForm.videodec}
                 options={decoderOptions}
-                disabled
+                disabled={decoderSelectionSupported !== true}
                 onChange={(value) =>
                   setClientForm((prev) => ({ ...prev, videodec: value }))
                 }
@@ -1012,6 +1028,16 @@ export function SettingsScreen({
               <SettingHelp>
                 {translate("moonlight.shared.decoderHelp")}
               </SettingHelp>
+              {decoderSelectionSupported !== true && (
+                <SettingHelp>
+                  {translate(decoderSupportError
+                    ? "moonlight.shared.decoderSupportError"
+                    : decoderSelectionSupported === null
+                      ? "moonlight.shared.decoderSupportChecking"
+                      : "moonlight.shared.decoderUnsupported")}
+                  {decoderSupportError && ` ${decoderSupportError}`}
+                </SettingHelp>
+              )}
             </div>
             <div>
               <SelectField

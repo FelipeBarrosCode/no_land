@@ -98,6 +98,14 @@ pub enum RuntimeCommand {
         window_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
         response: oneshot::Sender<Result<(), MoonlightError>>,
     },
+    #[cfg(target_os = "linux")]
+    SetSurfaceVisible {
+        epoch: u64,
+        surface: NativeSurfaceDescriptor,
+        visible: bool,
+        window_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        response: oneshot::Sender<Result<(), MoonlightError>>,
+    },
     SendRelativeMouse {
         delta_x: i16,
         delta_y: i16,
@@ -378,6 +386,26 @@ impl MoonlightRuntimeHandle {
         rx.await.map_err(|_| {
             MoonlightError::Persistence("runtime actor dropped resize response".to_string())
         })?
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn subscribe_surface_attachment(&self) -> watch::Receiver<Option<SurfaceAttachment>> {
+        self.surface_attachment.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn set_surface_visible(
+        &self,
+        epoch: u64,
+        surface: NativeSurfaceDescriptor,
+        visible: bool,
+        window_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), MoonlightError> {
+        let (tx, rx) = oneshot::channel();
+        self.commands.send(RuntimeCommand::SetSurfaceVisible {
+            epoch, surface, visible, window_alive, response: tx,
+        }).await.map_err(|_| MoonlightError::Persistence("runtime actor is unavailable".into()))?;
+        rx.await.map_err(|_| MoonlightError::Persistence("runtime actor dropped visibility response".into()))?
     }
 
     pub async fn detach_surface(&self) -> Result<(), MoonlightError> {
@@ -744,6 +772,8 @@ impl NativeRuntime {
             audio_target_buffer_ms = request.preferences.audio.target_buffer_ms,
             audio_maximum_buffer_ms = request.preferences.audio.maximum_buffer_ms,
             supported_video_formats = format!("0x{:08X}", request.supported_video_formats),
+            decoder_preference = ?request.preferences.video.decoder_preference,
+            decoder_preference_applied = cfg!(target_os = "linux"),
             encryption = ?request.preferences.network.encryption,
             "starting moonlight native stream"
         );
@@ -823,6 +853,15 @@ impl NativeRuntime {
                 late_frame_tolerance_us: request.preferences.latency.late_frame_tolerance_us,
             },
         };
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            native::nl_runtime_start_with_decoder_policy(
+                self.raw,
+                &mut native_request,
+                request.preferences.video.decoder_preference.policy_id(),
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
         let result = unsafe { native::nl_runtime_start(self.raw, &mut native_request) };
         map_native_result(result, "nl_runtime_start")
     }
@@ -847,6 +886,13 @@ impl NativeRuntime {
         let native_surface = surface.to_native();
         let result = unsafe { native::nl_runtime_resize_surface(self.raw, &native_surface) };
         map_native_result(result, "nl_runtime_resize_surface")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_surface_visible(&mut self, surface: &NativeSurfaceDescriptor, visible: bool) -> Result<(), MoonlightError> {
+        let native_surface = surface.to_native();
+        let result = unsafe { native::nl_runtime_set_surface_visible(self.raw, &native_surface, visible) };
+        map_native_result(result, "nl_runtime_set_surface_visible")
     }
 
     fn detach_surface(&mut self) -> Result<(), MoonlightError> {
@@ -1715,6 +1761,11 @@ fn should_auto_reconnect(
         })
 }
 
+fn is_decoder_failure_event(event: &NativeEvent) -> bool {
+    event.kind == native::nl_event_kind_NL_EVENT_ERROR
+        && event.code == native::NL_ERROR_DECODER_FAILED
+}
+
 fn process_native_event(
     state: &mut SessionState,
     state_tx: &watch::Sender<SessionState>,
@@ -1724,7 +1775,20 @@ fn process_native_event(
 ) {
     tracing::debug!(kind = event.kind, code = event.code, message = %event.message, "moonlight native event");
 
-    if event.kind == native::nl_event_kind_NL_EVENT_CONNECTED {
+    // Preserve the explicit decoder failure against late start/teardown callbacks.
+    if latest_event_tx.borrow().as_ref().is_some_and(|existing| {
+        existing.kind == "error"
+            && existing.code == native::NL_ERROR_DECODER_FAILED
+            && existing.session_generation == event.session_generation
+    }) {
+        return;
+    }
+
+    let decoder_failed = is_decoder_failure_event(&event);
+    if decoder_failed {
+        *state = SessionState::Idle;
+        let _ = state_tx.send(state.clone());
+    } else if event.kind == native::nl_event_kind_NL_EVENT_CONNECTED {
         if let Ok(next) = transition(state, SessionSignal::ConnectionEstablished) {
             *state = next;
             let _ = state_tx.send(state.clone());
@@ -1770,7 +1834,7 @@ fn process_native_event(
                 .map(|existing| existing.kind.as_str()),
             Some("stageFailed" | "error" | "terminated")
         )
-    } else if event.kind == native::nl_event_kind_NL_EVENT_ERROR {
+    } else if event.kind == native::nl_event_kind_NL_EVENT_ERROR && !decoder_failed {
         matches!(
             latest_event_tx
                 .borrow()
@@ -1999,7 +2063,17 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                 _ = tick.tick() => {
                     let mut failure_reconnect_requested = false;
                     let mut terminal_cleanup_requested = false;
-                    if let Ok(native_events) = native_runtime.drain_events() {
+                    if let Ok(mut native_events) = native_runtime.drain_events() {
+                        // A decoder failure is terminal, even if connection callbacks
+                        // raced it in this batch. Do not publish a reconnectable termination.
+                        if let Some(index) = native_events.iter().position(|event| {
+                            event.session_generation == active_generation
+                                && is_decoder_failure_event(event)
+                        }) {
+                            let failure = native_events.swap_remove(index);
+                            native_events.clear();
+                            native_events.push(failure);
+                        }
                         for mut event in native_events {
                             if event.session_generation != 0
                                 && event.session_generation != active_generation
@@ -2013,10 +2087,12 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                             }
 
                             let connected = event.kind == native::nl_event_kind_NL_EVENT_CONNECTED;
-                            let terminal = event.kind == native::nl_event_kind_NL_EVENT_STAGE_FAILED
+                            let terminal = is_decoder_failure_event(&event)
+                                || event.kind == native::nl_event_kind_NL_EVENT_STAGE_FAILED
                                 || event.kind == native::nl_event_kind_NL_EVENT_STOPPED
                                 || event.kind == native::nl_event_kind_NL_EVENT_TERMINATED;
                             let reconnect_teardown = terminal
+                                && !is_decoder_failure_event(&event)
                                 && state == SessionState::Reconnecting
                                 && (packet_size_deferred
                                     || failure_reconnect_requested);
@@ -2389,6 +2465,19 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                                 });
                             let result = if valid {
                                 native_runtime.resize_surface(&surface)
+                            } else {
+                                Ok(())
+                            };
+                            let _ = response.send(result);
+                        }
+                        #[cfg(target_os = "linux")]
+                        RuntimeCommand::SetSurfaceVisible { epoch, surface, visible, window_alive, response } => {
+                            let valid = window_alive.load(std::sync::atomic::Ordering::SeqCst)
+                                && surface_tx.borrow().as_ref().is_some_and(|attachment| {
+                                    attachment.epoch == epoch && attachment.matches(&surface)
+                                });
+                            let result = if valid {
+                                native_runtime.set_surface_visible(&surface, visible)
                             } else {
                                 Ok(())
                             };

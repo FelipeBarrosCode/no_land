@@ -44,6 +44,7 @@ typedef struct nl_owned_start_request {
   int8_t remote_input_aes_iv[16];
   uint64_t session_generation;
   nl_latency_config_t latency_config;
+  uint32_t decoder_policy;
 } nl_owned_start_request_t;
 
 struct nl_runtime {
@@ -51,6 +52,10 @@ struct nl_runtime {
   nl_owned_start_request_t request;
   nl_surface_descriptor_t surface;
   bool has_surface;
+#if defined(__linux__)
+  bool surface_visible;
+  bool decoder_failed;
+#endif
   bool worker_running;
   bool stop_requested;
   bool connection_needs_cleanup;
@@ -238,6 +243,12 @@ static void nl_runtime_push_event_locked(nl_runtime_t* runtime, nl_event_kind_t 
   if (runtime == NULL) {
     return;
   }
+#if defined(__linux__)
+  /* Keep the terminal decoder error visible until the next explicit start.
+   * Late connection/log callbacks must neither evict it nor trigger reconnect. */
+  if (runtime->decoder_failed &&
+      !(kind == NL_EVENT_ERROR && code == NL_ERROR_DECODER_FAILED)) return;
+#endif
   nl_event_init(&event, kind, runtime->state, code, message);
   event.session_generation = runtime->session_generation;
 
@@ -268,6 +279,23 @@ static void nl_runtime_push_event(nl_runtime_t* runtime, nl_event_kind_t kind, i
   nl_runtime_push_event_locked(runtime, kind, code, message);
   nl_runtime_unlock(runtime);
 }
+
+#if defined(__linux__)
+static void nl_decoder_failed_locked(nl_runtime_t* runtime, const char* message) {
+  if (runtime->decoder_failed || runtime->stop_requested) return;
+  runtime->decoder_failed = true;
+  nl_runtime_push_event_locked(runtime, NL_EVENT_ERROR, NL_ERROR_DECODER_FAILED, message);
+}
+
+static void nl_decoder_failed(void* user_data, const char* message) {
+  nl_runtime_t* runtime = (nl_runtime_t*)user_data;
+  if (runtime == NULL) return;
+  /* Never stop/join here: this can run on the decoder pull thread. */
+  nl_runtime_lock(runtime);
+  nl_decoder_failed_locked(runtime, message);
+  nl_runtime_unlock(runtime);
+}
+#endif
 
 static nl_runtime_t* nl_get_active_runtime(void) {
   nl_runtime_t* runtime;
@@ -458,7 +486,23 @@ static int nl_video_setup(int videoFormat, int width, int height, int redrawRate
   }
   nl_runtime_lock(runtime);
   runtime->video_setup_count += 1U;
+#if defined(__linux__)
+  /* Cleanup recreates the platform context on reconnect; retain the lease's visibility. */
+  nl_video_renderer_platform_set_surface_visible(&runtime->renderer, runtime->surface_visible);
+#endif
   result = nl_video_renderer_setup(&runtime->renderer, videoFormat, width, height, redrawRate);
+#if defined(__linux__)
+  if (result != 0) {
+    snprintf(message, sizeof(message),
+             "Linux decoder setup failed: policy=%s format=0x%x; no usable decoder/parser/sink pipeline.%s",
+             runtime->request.decoder_policy == NL_DECODER_POLICY_HARDWARE ? "hardware" :
+             runtime->request.decoder_policy == NL_DECODER_POLICY_SOFTWARE ? "software" : "automatic",
+             videoFormat,
+             runtime->request.decoder_policy == NL_DECODER_POLICY_HARDWARE
+                 ? " Software fallback is forbidden; try H.264 on older GPUs." : "");
+    nl_decoder_failed_locked(runtime, message);
+  }
+#endif
   nl_video_renderer_set_frame_processor(&runtime->renderer, nl_video_frame_processor, runtime);
   snprintf(message, sizeof(message), "video setup %dx%d fmt=%d", width, height, videoFormat);
   nl_runtime_push_event_locked(runtime, NL_EVENT_STATE_CHANGED, result, message);
@@ -489,7 +533,15 @@ static void nl_video_cleanup(void) {
   if (runtime == NULL) {
     return;
   }
+#if defined(__linux__)
+  /* The stop callback has joined the pull thread before cleanup. Serialize
+   * context destruction with actor visibility/geometry updates. */
+  nl_runtime_lock(runtime);
+#endif
   nl_video_renderer_cleanup(&runtime->renderer);
+#if defined(__linux__)
+  nl_runtime_unlock(runtime);
+#endif
   nl_runtime_push_event(runtime, NL_EVENT_STATE_CHANGED, 0, "video renderer cleaned up");
 }
 
@@ -685,6 +737,11 @@ static int nl_run_connection(nl_runtime_t* runtime) {
   streamConfig.encryptionFlags = runtime->request.encryption_flags;
   memcpy(streamConfig.remoteInputAesKey, runtime->request.remote_input_aes_key, sizeof(streamConfig.remoteInputAesKey));
   memcpy(streamConfig.remoteInputAesIv, runtime->request.remote_input_aes_iv, sizeof(streamConfig.remoteInputAesIv));
+#if defined(__linux__)
+  runtime->renderer.decoder_policy = runtime->request.decoder_policy;
+  runtime->renderer.decoder_failure_callback = nl_decoder_failed;
+  runtime->renderer.decoder_failure_user_data = runtime;
+#endif
   nl_video_renderer_set_latency_config(
       &runtime->renderer,
       &runtime->request.latency_config,
@@ -785,6 +842,9 @@ nl_result_t nl_runtime_create(nl_runtime_t** output) {
     return NL_RESULT_OUT_OF_MEMORY;
   }
   runtime->state = NL_STREAM_STATE_IDLE;
+#if defined(__linux__)
+  runtime->surface_visible = true;
+#endif
   nl_video_renderer_init(&runtime->renderer);
   memset(&runtime->audio_renderer, 0, sizeof(runtime->audio_renderer));
   runtime->audio_renderer.target_buffer_ms = 20U;
@@ -852,7 +912,8 @@ size_t nl_sizeof_stats(void) {
   return sizeof(nl_stats_t);
 }
 
-nl_result_t nl_runtime_start(nl_runtime_t* runtime, const nl_start_request_t* request) {
+static nl_result_t nl_runtime_start_internal(nl_runtime_t* runtime, const nl_start_request_t* request, uint32_t decoder_policy) {
+  if (decoder_policy > NL_DECODER_POLICY_HARDWARE) return NL_RESULT_INVALID_ARGUMENT;
   if (runtime == NULL || request == NULL || request->host_id == NULL || request->host_address == NULL || request->server_app_version == NULL) {
     return NL_RESULT_INVALID_ARGUMENT;
   }
@@ -868,6 +929,10 @@ nl_result_t nl_runtime_start(nl_runtime_t* runtime, const nl_start_request_t* re
     nl_runtime_unlock(runtime);
     return NL_RESULT_OUT_OF_MEMORY;
   }
+  runtime->request.decoder_policy = decoder_policy;
+#if defined(__linux__)
+  runtime->decoder_failed = false;
+#endif
   runtime->state = NL_STREAM_STATE_STARTING;
   runtime->session_generation = request->session_generation;
   runtime->worker_running = true;
@@ -900,6 +965,18 @@ nl_result_t nl_runtime_start(nl_runtime_t* runtime, const nl_start_request_t* re
 
   return NL_RESULT_OK;
 }
+
+nl_result_t nl_runtime_start(nl_runtime_t* runtime, const nl_start_request_t* request) {
+  return nl_runtime_start_internal(runtime, request, NL_DECODER_POLICY_AUTOMATIC);
+}
+
+#if defined(__linux__)
+nl_result_t nl_runtime_start_with_decoder_policy(nl_runtime_t* runtime,
+                                                 const nl_start_request_t* request,
+                                                 uint32_t decoder_policy) {
+  return nl_runtime_start_internal(runtime, request, decoder_policy);
+}
+#endif
 
 nl_result_t nl_runtime_request_stop(nl_runtime_t* runtime) {
   bool should_interrupt = false;
@@ -951,6 +1028,10 @@ nl_result_t nl_runtime_attach_surface(nl_runtime_t* runtime, const nl_surface_de
   runtime->surface = *surface;
   runtime->has_surface = true;
   nl_video_renderer_attach_surface(&runtime->renderer, surface);
+#if defined(__linux__)
+  runtime->surface_visible = true;
+  nl_video_renderer_platform_set_surface_visible(&runtime->renderer, true);
+#endif
   runtime->surface_attach_count += 1U;
   nl_runtime_push_event_locked(runtime, NL_EVENT_SURFACE_ATTACHED, 0, "surface attached");
   nl_runtime_unlock(runtime);
@@ -972,6 +1053,22 @@ nl_result_t nl_runtime_detach_surface(nl_runtime_t* runtime) {
 }
 
 #if defined(__linux__)
+nl_result_t nl_runtime_set_surface_visible(nl_runtime_t* runtime,
+                                            const nl_surface_descriptor_t* surface,
+                                            bool visible) {
+  if (runtime == NULL || surface == NULL) return NL_RESULT_INVALID_ARGUMENT;
+  nl_runtime_lock(runtime);
+  if (runtime->has_surface && runtime->renderer.surface_attached &&
+      runtime->surface.surface_type == surface->surface_type &&
+      runtime->surface.window_handle == surface->window_handle &&
+      runtime->surface.display_handle == surface->display_handle) {
+    runtime->surface_visible = visible;
+    nl_video_renderer_platform_set_surface_visible(&runtime->renderer, visible);
+  }
+  nl_runtime_unlock(runtime);
+  return NL_RESULT_OK;
+}
+
 nl_result_t nl_runtime_resize_surface(nl_runtime_t* runtime, const nl_surface_descriptor_t* surface) {
   if (runtime == NULL || surface == NULL || surface->width == 0 || surface->height == 0 ||
       surface->width > INT32_MAX || surface->height > INT32_MAX) {

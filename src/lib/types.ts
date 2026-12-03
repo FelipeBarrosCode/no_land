@@ -634,13 +634,19 @@ export interface NolandLatencyConfig {
   vsyncEnabled: boolean;
 }
 
+export type MoonlightDecoderPreference = "automatic" | "software" | "hardware";
+
+export interface MoonlightDecoderSelectionSupport {
+  decoderSelectionSupported: boolean;
+}
+
 export interface MoonlightVideoPreferences {
   width: number;
   height: number;
   fps: number;
   bitrateKbps: number;
   codecPreference: Array<"h264" | "hevc" | "av1">;
-  decoderPreference: "hardware" | "software";
+  decoderPreference: MoonlightDecoderPreference;
   hdr: boolean;
   yuv444: boolean;
 }

@@ -144,6 +144,14 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        native_root.join("moonlight-common-c/src/VideoDepacketizer.c").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        native_root.join("moonlight-common-c/src/Limelight.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         native_root
             .join("noland-moonlight/src/noland_audio_renderer.h")
             .display()
@@ -616,6 +624,8 @@ pub struct nl_stats_t {
     pub effective_pacing_mode: nl_pacing_mode_t,
 }
 
+pub const NL_ERROR_DECODER_FAILED: i32 = -4101;
+
 unsafe extern "C" {
     pub fn nl_runtime_create(output: *mut *mut nl_runtime_t) -> nl_result_t;
     pub fn nl_runtime_destroy(runtime: *mut nl_runtime_t);
@@ -626,11 +636,15 @@ unsafe extern "C" {
     pub fn nl_sizeof_event() -> usize;
     pub fn nl_sizeof_stats() -> usize;
     pub fn nl_runtime_start(runtime: *mut nl_runtime_t, request: *const nl_start_request_t) -> nl_result_t;
+    #[cfg(target_os = "linux")]
+    pub fn nl_runtime_start_with_decoder_policy(runtime: *mut nl_runtime_t, request: *const nl_start_request_t, decoder_policy: u32) -> nl_result_t;
     pub fn nl_runtime_request_stop(runtime: *mut nl_runtime_t) -> nl_result_t;
     pub fn nl_runtime_attach_surface(runtime: *mut nl_runtime_t, surface: *const nl_surface_descriptor_t) -> nl_result_t;
     pub fn nl_runtime_detach_surface(runtime: *mut nl_runtime_t) -> nl_result_t;
     #[cfg(target_os = "linux")]
     pub fn nl_runtime_resize_surface(runtime: *mut nl_runtime_t, surface: *const nl_surface_descriptor_t) -> nl_result_t;
+    #[cfg(target_os = "linux")]
+    pub fn nl_runtime_set_surface_visible(runtime: *mut nl_runtime_t, surface: *const nl_surface_descriptor_t, visible: bool) -> nl_result_t;
     pub fn nl_runtime_poll_event(runtime: *mut nl_runtime_t, output: *mut nl_event_t) -> nl_result_t;
     pub fn nl_runtime_read_stats(runtime: *mut nl_runtime_t, output: *mut nl_stats_t) -> nl_result_t;
     pub fn nl_runtime_read_performance(runtime: *mut nl_runtime_t, output: *mut nl_performance_stats_t);

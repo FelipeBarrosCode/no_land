@@ -707,6 +707,7 @@ fn main() {
             moonlight_send_controller_arrival,
             moonlight_send_controller_state,
             moonlight_update_preferences,
+            moonlight_get_decoder_selection_support,
             moonlight_get_host_latency_preferences,
             moonlight_update_host_latency_preferences,
             moonlight_forget_host,

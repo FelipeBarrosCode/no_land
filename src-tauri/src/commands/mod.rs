@@ -3788,6 +3788,20 @@ pub async fn update_server_preferences(
     Ok(next_state)
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonlightDecoderSelectionSupport {
+    pub decoder_selection_supported: bool,
+}
+
+#[tauri::command]
+pub fn moonlight_get_decoder_selection_support() -> MoonlightDecoderSelectionSupport {
+    MoonlightDecoderSelectionSupport {
+        decoder_selection_supported:
+            crate::moonlight::application::preferences::decoder_selection_supported(),
+    }
+}
+
 #[tauri::command]
 pub async fn update_moonlight_preferences(
     payload: MoonlightPreferences,

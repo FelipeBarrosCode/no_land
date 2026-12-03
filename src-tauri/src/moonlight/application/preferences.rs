@@ -1,11 +1,15 @@
 use crate::{
     models::app_state::MoonlightPreferences,
-    moonlight::domain::{Codec, MoonlightError, StreamPreferences},
+    moonlight::domain::{Codec, DecoderPreference, MoonlightError, StreamPreferences},
 };
 
+/// Platform support for explicit decoder policies, not a GPU/codec availability probe.
+pub const fn decoder_selection_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
 /// Shared Settings supply the base only; callers still merge host then session patches.
-/// Do not translate legacy decoder/pacing controls into native tuning: those controls
-/// do not have equivalent semantics in the embedded client.
+/// Legacy pacing controls remain separate from embedded latency preferences.
 pub fn apply_shared_video_audio_defaults(
     defaults: &mut StreamPreferences,
     shared: &MoonlightPreferences,
@@ -22,6 +26,20 @@ pub fn apply_shared_video_audio_defaults(
             ))
         }
     };
+    // Non-Linux renderers retain their existing selection behavior. In particular,
+    // saving unrelated Settings must not activate a legacy shared decoder value.
+    if decoder_selection_supported() {
+        defaults.video.decoder_preference = match shared.videodec {
+            0 => DecoderPreference::Automatic,
+            1 => DecoderPreference::Software,
+            2 => DecoderPreference::Hardware,
+            _ => {
+                return Err(MoonlightError::Validation(
+                    "video decoder must be Automatic, Software, or Hardware".into(),
+                ))
+            }
+        };
+    }
     defaults.video.width = shared.width;
     defaults.video.height = shared.height;
     defaults.video.fps = shared.fps;

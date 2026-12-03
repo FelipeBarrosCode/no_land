@@ -659,6 +659,7 @@ pub struct MoonlightPreferences {
     pub vsync: u8,
     pub hdr: u8,
     pub videocfg: u8,
+    #[serde(default)]
     pub videodec: u8,
     pub yuv444: u8,
     pub gameopts: u8,
@@ -685,7 +686,7 @@ impl Default for MoonlightPreferences {
             vsync: 1,
             hdr: 0,
             videocfg: 0,
-            videodec: 1,
+            videodec: 0,
             yuv444: 0,
             gameopts: 1,
             gamepadmouse: 1,
