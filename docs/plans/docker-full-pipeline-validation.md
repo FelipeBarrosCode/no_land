@@ -2,6 +2,38 @@
 
 See [implementation and rollout](docker-full-pipeline-implementation.md) and [the KVM baseline inventory](docker-full-pipeline-baseline-inventory.md) for the two baselines, operation-by-operation changes and unresolved adapter work.
 
+## Follow-up: persistent Docker service and shared Moonlight wiring
+
+The Docker Provision command now continues past artifact installation through managed
+X11/XFCE/audio configuration, persistent Sunshine startup, authenticated QUIC relay
+startup, and the existing embedded Moonlight pairing and authenticated app-list core.
+It reuses `SunshineService::render_config` for the KVM encoder/quality settings and the
+shared Moonlight manager rather than creating a separate identity/state repository.
+KVM orchestration is unchanged: VM driver replacement/reboot, udev and kernel
+WireGuard are not called inside a container.
+
+The container adapter creates a separate `noland-stream` desktop with cookie-authenticated
+X11 and its own Supervisor. It does not restart the template's existing desktop.
+The app holds a session-scoped relay; private certificates/PINs travel through pinned
+SSH stdin, and Sunshine management remains remote-loopback-only. Provision errors
+retain the installed service state for diagnosis rather than deleting it.
+
+Validation for this change (host only, no Docker execution or remote provisioning):
+- Focused Rust `cargo test ... docker_`: **34 passed**, including relay credentials,
+  lifecycle, pairing-state preservation and Vast mapping tests.
+- Python container-adapter fixtures: **55 passed**.
+- TypeScript checking and UI/control regressions: **19 passed**.
+- Native validation uses the existing staged host toolchain and
+  `TAURI_CONFIG='{"bundle":{"resources":[]}}'`; it does not validate release packaging.
+
+Still not established: live video/audio/input, stream reconnect, automatic service
+startup after container restart, Windows relay artifact/private-file handling, or
+container-confined storage/lifecycle/microphone adapters. The relay currently pins
+UDP source sockets for its session, so a new stream with different client UDP ports
+must replace the relay. Docker Play remains disabled; successful provisioning means
+services plus authenticated pairing/control access, not qualified streaming.
+The older evidence tables below describe their original validation milestones.
+
 ## Local results
 
 | Area | Command and result |
@@ -29,6 +61,11 @@ During validation the first offline standalone Rust run lacked a locked cached d
 - Linux host workspace tests: **363 passed** (346 desktop, 11 MCP, 6 network helper). Loopback fixtures verify the exact Vast create request and non-VM payload, retained paid ID after detail failure, and recovery by exact label without changing the active KVM rental. Quote checks cover price changes, machine/offer substitution, and disk capacity.
 - `npm run build`, `npm run i18n:check`, and the four desktop regression suites passed (**65 tests**). A UI fixture verifies that selection is free and explicit confirmation submits once.
 - The isolated v2 feedback service reports `available: true` and `collectionPaused: false`. Its notices and data are for development only. No real allocation was made by validation; provider acceptance, SSH and the container pipeline still need the user's live test.
+
+## Follow-up: country paging and per-rental storage
+
+- **378 native workspace tests and 65 UI/control regressions passed** on the Linux host. The desktop build and localization lint passed. Fixtures cover stable page slicing, country/template filters across requests, an understated provider response limit, a quote at the edited disk size, and rejection of stale or substituted approvals.
+- A read-only public Vast scan for the saved template observed **273 unique matching on-demand offers in seven requests**, with **64 at most in any single response**. It reached an empty tail for that scan; changing markets and account filters can produce different results. Separate requests for one unchanged offer at 100 GB and 150 GB returned different rates. No paid request was used to validate either behavior.
 
 ## Release evidence still missing
 

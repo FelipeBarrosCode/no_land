@@ -240,11 +240,61 @@ export interface InstanceNetworkState {
   } | null;
 }
 
+// Nested relay diagnostics retain the Rust supervisor's snake_case wire names.
+export interface DockerRelayMediaCounters {
+  local_udp_received: number;
+  quic_datagrams_queued: number;
+  quic_datagrams_received: number;
+  local_udp_sent: number;
+  oversize_drops: number;
+  invalid_media_drops: number;
+  unowned_peer_drops: number;
+  no_local_peer_drops: number;
+  local_send_timeout_drops: number;
+  local_send_error_drops: number;
+  local_receive_refused: number;
+  quic_too_large_drops: number;
+  quic_send_errors: number;
+  send_queue_pressure_events: number;
+}
+
+export interface DockerRelaySnapshot {
+  version: number;
+  sequence: number;
+  elapsed_ms: number;
+  state: "starting" | "active" | "stopped" | "failed";
+  failure: "session_failed" | "datagrams_unavailable" | "capacity_below_budget" | "lifetime_expired" | null;
+  rtt_us: number | null;
+  sampled_rtt_change_us: number | null;
+  max_datagram_bytes: number | null;
+  max_media_payload_bytes: number | null;
+  required_datagram_bytes: number;
+  gamestream_packet_ceiling: number;
+  quic_path_udp_payload_mtu: number | null;
+  quic_path_sent_packets: number;
+  // Cumulative desktop outbound packets declared lost by QUIC, not video loss.
+  quic_path_lost_packets: number;
+  quic_path_lost_bytes: number;
+  quic_path_congestion_events: number;
+  quic_path_sent_pmtud_probes: number;
+  quic_path_lost_pmtud_probes: number;
+  media: DockerRelayMediaCounters;
+}
+
+export interface DockerRelaySessionDiagnostics {
+  generation: string;
+  running: boolean;
+  sample_age_ms: number | null;
+  issue: "missing" | "invalid" | "unsupported_version" | "read_timed_out" | "stale" | "helper_exited" | "lease_closed" | null;
+  snapshot: DockerRelaySnapshot | null;
+}
+
 export interface InstanceConnectionStatusResponse {
   instanceId: number;
   network: InstanceNetworkState;
   manualTurnSwitchingEnabled: boolean;
   automaticSelectionEnabled: boolean;
+  dockerRelay?: DockerRelaySessionDiagnostics | null;
 }
 
 export interface CloudflareTurnSettingsState {
@@ -584,12 +634,34 @@ export interface NolandLatencyConfig {
   vsyncEnabled: boolean;
 }
 
+export interface MoonlightVideoPreferences {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  codecPreference: Array<"h264" | "hevc" | "av1">;
+  decoderPreference: "hardware" | "software";
+  hdr: boolean;
+  yuv444: boolean;
+}
+
+export interface MoonlightAudioPreferences {
+  configuration: "stereo" | "surround51" | "surround71";
+  playOnHost: boolean;
+  targetBufferMs: number;
+  maximumBufferMs: number;
+}
+
 export interface MoonlightHostLatencyPreferencesResponse {
   hostId: string;
   effective: {
+    video: MoonlightVideoPreferences;
+    audio: MoonlightAudioPreferences;
     latency: NolandLatencyConfig;
   };
   overrides: {
+    video?: Partial<MoonlightVideoPreferences> | null;
+    audio?: Partial<MoonlightAudioPreferences> | null;
     latency?: Partial<NolandLatencyConfig> | null;
   } | null;
 }
@@ -654,7 +726,9 @@ export interface LaunchLibraryItem {
 export interface LaunchLibraryResponse {
   instanceId: number;
   launchPcAvailable: boolean;
-  cloudCatalogState: "available" | "empty" | "failed";
+  cloudCatalogState: "notChecked" | "available" | "empty" | "failed";
+  catalogUnavailableReason?: string;
+  catalogReadOnly?: boolean;
   items: LaunchLibraryItem[];
 }
 
@@ -756,6 +830,7 @@ export interface PersistedAppState {
   sunshine: SunshineState;
   moonlight: MoonlightState;
   moonlightPreferences: MoonlightPreferences;
+  moonlightPreferencesApplyToEmbedded?: boolean;
   sharedStorage: SharedStorageState;
   sharedStorageProfiles?: ProfileReference[];
   autoShutdown: AutoShutdownState;

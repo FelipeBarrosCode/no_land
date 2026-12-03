@@ -512,6 +512,7 @@ impl InstanceLifecycleService {
     }
 
     pub(crate) fn ensure_actions_idle() -> AppResult<()> {
+        super::docker_play::ensure_play_idle()?;
         let actions = get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?;
@@ -941,6 +942,7 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<crate::models::app_state::BackupStatusResponse> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage backup").await?;
         let api_key = {
             let state = context.state.read().await;
@@ -988,6 +990,8 @@ impl InstanceLifecycleService {
             instance_id = instance_id,
             "instance lifecycle list_shared_storage_objects start"
         );
+        // Catalog reads can install the VM state-agent, so admit the backend first.
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let api_key = {
             let state = context.state.read().await;
             state.credentials.vast_api_key.clone()
@@ -1024,6 +1028,7 @@ impl InstanceLifecycleService {
         instance_id: u64,
         selected_paths: Vec<String>,
     ) -> AppResult<String> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage restore").await?;
         info!(
             instance_id = instance_id,
@@ -1070,6 +1075,7 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<Vec<crate::models::app_state::SharedStorageObjectEntry>> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let api_key = {
             let state = context.state.read().await;
             state.credentials.vast_api_key.clone()
@@ -1097,6 +1103,7 @@ impl InstanceLifecycleService {
         selected_paths: Vec<String>,
         performance_mode: BackupPerformanceMode,
     ) -> AppResult<String> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage backup").await?;
         let api_key = {
             let state = context.state.read().await;
@@ -1131,6 +1138,7 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<String> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let operation = context
             .active_agent_operation
             .read()

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "../../components/ui/Button";
-import { useLocalization, translate } from "../../lib/i18n";
+import { useLocalization, translate, translateSource } from "../../lib/i18n";
 import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import {
   applyInstanceDisplayMode,
@@ -35,6 +35,7 @@ function errorMessage(error: unknown) {
 
 export function InstanceDisplayModal({ instance, onClose }: Props) {
   const { t } = useLocalization();
+  const isDocker = instance.executionBackend === "docker";
   const [status, setStatus] = useState<InstanceDisplayStatus | null>(null);
   const [selectedKey, setSelectedKey] = useState("");
   const [loading, setLoading] = useState(true);
@@ -91,9 +92,11 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
       );
       setStatus(result.status);
       setResultMessage(
-        result.xorgRestarted
-          ? "The EDID profile changed, so Xorg and Sunshine were restarted and verified."
-          : "The resolution was switched and Sunshine was verified.",
+        isDocker
+          ? translateSource("The managed display mode was switched, verified, and saved. Xorg and the container were not restarted.")
+          : result.xorgRestarted
+            ? "The EDID profile changed, so Xorg and Sunshine were restarted and verified."
+            : "The resolution was switched and Sunshine was verified.",
       );
     } catch (nextError) {
       setError(errorMessage(nextError));
@@ -149,11 +152,15 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
 
             {status.profileUpdateRequired ? (
               <div className="rounded border border-amber-400/40 bg-amber-400/10 p-3 text-sm text-amber-100">
-                {translate("generated.d213c409bc224bf7")}
+                {isDocker
+                  ? translateSource("The installed container EDID differs from your desired profile. Apply can switch only modes already available in X11; it does not replace EDID. Re-provision explicitly if the requested mode is unavailable.")
+                  : translate("generated.d213c409bc224bf7")}
               </div>
             ) : (
               <div className="rounded border border-emerald-400/30 bg-emerald-400/10 p-3 text-sm text-emerald-100">
-                {translate("generated.d74d1f866fe42955")}
+                {isDocker
+                  ? translateSource("The managed container display uses this EDID profile. Available modes can be switched without restarting Xorg.")
+                  : translate("generated.d74d1f866fe42955")}
               </div>
             )}
 
@@ -178,7 +185,9 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
             </label>
 
             <p className="text-sm text-[#91a9c4]">
-              {translate("generated.eaca5d6c30e4ed7c")}
+              {isDocker
+                ? translateSource("Stop Play before applying a display mode. The selection is saved and restored on managed starts/restarts, not guaranteed after an independent Xorg crash. Only No Land's private display is changed; the provider desktop is untouched.")
+                : translate("generated.eaca5d6c30e4ed7c")}
             </p>
 
             <Button

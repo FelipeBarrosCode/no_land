@@ -30,6 +30,9 @@ pub struct PersistedAppState {
     pub sunshine: SunshineState,
     pub moonlight: MoonlightState,
     pub moonlight_preferences: MoonlightPreferences,
+    /// Only an explicit Settings save opts embedded streams into shared defaults.
+    #[serde(default)]
+    pub moonlight_preferences_apply_to_embedded: bool,
     pub shared_storage: SharedStorageState,
     #[serde(default)]
     pub shared_storage_profiles: Vec<crate::models::application_bundle::ProfileReference>,
@@ -73,6 +76,7 @@ impl Default for PersistedAppState {
             sunshine: SunshineState::default(),
             moonlight: MoonlightState::default(),
             moonlight_preferences: MoonlightPreferences::default(),
+            moonlight_preferences_apply_to_embedded: false,
             shared_storage: SharedStorageState::default(),
             shared_storage_profiles: Vec::new(),
             shared_storage_credentials: SharedStorageCredentialState::default(),
@@ -680,7 +684,7 @@ impl Default for MoonlightPreferences {
             framepacing: 1,
             vsync: 1,
             hdr: 0,
-            videocfg: 2,
+            videocfg: 0,
             videodec: 1,
             yuv444: 0,
             gameopts: 1,

@@ -281,12 +281,56 @@ export async function instanceRuntimeAction(instanceId: number, action: string, 
   return invokeSafe<unknown>("instance_runtime_action", { instanceId, action, file, appId, artifactSha256 });
 }
 
+const catalogReads = new Map<string, {
+  registration: Promise<void>;
+  result: Promise<LaunchLibraryResponse>;
+  cancel: () => void;
+}>();
+const MAX_CATALOG_READS = 128;
+
 export async function getInstanceLaunchLibrary(
   instanceId: number,
+  requestId?: string,
 ): Promise<LaunchLibraryResponse> {
-  return invokeSafe<LaunchLibraryResponse>("get_instance_launch_library", {
-    instanceId,
+  if (!requestId) {
+    return invokeSafe<LaunchLibraryResponse>("get_instance_launch_library", { instanceId });
+  }
+  if (catalogReads.has(requestId) || catalogReads.size >= MAX_CATALOG_READS) {
+    throw new Error("Too many or duplicate catalog requests.");
+  }
+  let cancelled = false;
+  const registration = invokeSafe<void>("register_instance_launch_library_read", { requestId });
+  const result = registration.then(() => {
+    if (cancelled) throw new Error("Catalog request cancelled.");
+    return invokeSafe<LaunchLibraryResponse>(
+      "get_instance_launch_library_for_request", { instanceId, requestId },
+    );
   });
+  const request = { registration, result, cancel: () => { cancelled = true; } };
+  catalogReads.set(requestId, request);
+  try {
+    return await result;
+  } finally {
+    if (catalogReads.get(requestId) === request) {
+      catalogReads.delete(requestId);
+    }
+  }
+}
+
+export async function cancelInstanceLaunchLibraryRead(requestId: string): Promise<void> {
+  const request = catalogReads.get(requestId);
+  if (!request) return;
+  request.cancel();
+  // Never let cancel overtake registration. An early cancel skips the read;
+  // after dispatch, native claim and cancel are serialized against the same ID.
+  try {
+    await request.registration;
+    await invokeSafe<void>("cancel_instance_launch_library_read", { requestId });
+  } finally {
+    // Even if cancellation IPC fails, wait for the bounded read's cleanup before
+    // a superseding read competes for its worker slot.
+    await request.result.then(() => undefined, () => undefined);
+  }
 }
 
 export async function launchInstanceSoftware(
@@ -676,7 +720,7 @@ export async function moonlightGetHostLatencyPreferences(
 
 export async function moonlightUpdateHostLatencyPreferences(
   hostId: string,
-  latency: NolandLatencyConfig,
+  latency: Partial<NolandLatencyConfig>,
 ): Promise<MoonlightHostLatencyPreferencesResponse> {
   return invokeSafe<MoonlightHostLatencyPreferencesResponse>(
     "moonlight_update_host_latency_preferences",

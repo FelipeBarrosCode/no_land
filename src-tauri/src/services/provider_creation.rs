@@ -1,14 +1,17 @@
 //! Recover a possibly accepted paid request before another is allowed. This is
 //! provider safety state, independent of feedback enrollment or journal health.
 use super::{
-    app_context::AppContext, feedback::native_task, runtime_backend, vast_api::VastApiClient,
+    app_context::AppContext,
+    feedback::native_task,
+    runtime_backend,
+    vast_api::{VastApiClient, DOCKER_STORAGE_MAX_GB, DOCKER_STORAGE_MIN_GB},
 };
 use crate::{
     errors::{AppError, AppResult},
     models::{
         app_state::{
-            ExecutionBackend, OfferCandidate, ProviderCreationAttempt, ProviderLaunchIntent,
-            ProvisionedServerState, ServerPreferences,
+            normalize_docker_template_hash, ExecutionBackend, OfferCandidate, ProviderCreationAttempt,
+            ProviderLaunchIntent, ProvisionedServerState, ServerPreferences,
         },
         vast::VastInstance,
     },
@@ -505,12 +508,20 @@ fn settings_match(
     intent: &ProviderLaunchIntent,
     quoted: Option<&ServerPreferences>,
 ) -> bool {
-    let current_template = match intent.execution_backend {
-        ExecutionBackend::Kvm => &current.template_hash,
-        ExecutionBackend::Docker => &current.docker_template_hash,
-    };
-    current_template == &intent.template_hash && current.storage_gb == intent.storage_gb
-        && quoted.is_none_or(|expected| current == expected)
+    match intent.execution_backend {
+        ExecutionBackend::Kvm => {
+            current.template_hash == intent.template_hash
+                && current.storage_gb == intent.storage_gb
+                && quoted.is_none_or(|expected| current == expected)
+        }
+        ExecutionBackend::Docker => {
+            // Docker's approved disk size belongs to this intent, not to the saved defaults.
+            quoted == Some(current)
+                && normalize_docker_template_hash(&current.docker_template_hash)
+                    .is_some_and(|hash| !hash.is_empty() && hash == intent.template_hash)
+                && (DOCKER_STORAGE_MIN_GB..=DOCKER_STORAGE_MAX_GB).contains(&intent.storage_gb)
+        }
+    }
 }
 
 pub(crate) fn is_docker_test(attempt: &ProviderCreationAttempt) -> bool {
@@ -552,6 +563,42 @@ fn ambiguous() -> AppError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_docker_can_use_quoted_storage_and_every_saved_preference_is_bound() {
+        let saved = ServerPreferences::default();
+        let mut intent = ProviderLaunchIntent {
+            execution_backend: ExecutionBackend::Docker,
+            template_hash: saved.docker_template_hash.clone(),
+            storage_gb: 175,
+            candidate_key: "vast:docker:23:on-demand".into(),
+            docker_test: Some(crate::models::app_state::DockerTestLaunch {
+                launch_mode: "jupyter".into(),
+                template_config_hash: "fixture".into(),
+                approved_hourly_microusd: 125_000,
+            }),
+        };
+        assert!(settings_match(&saved, &intent, Some(&saved)));
+        assert!(!settings_match(&saved, &intent, None));
+        for changed in [
+            ServerPreferences { storage_gb: 175, ..saved.clone() },
+            ServerPreferences { template_hash: "changed KVM template".into(), ..saved.clone() },
+            ServerPreferences { require_static_ip: true, ..saved.clone() },
+        ] {
+            assert!(!settings_match(&changed, &intent, Some(&saved)));
+        }
+        intent.storage_gb = DOCKER_STORAGE_MAX_GB + 1;
+        assert!(!settings_match(&saved, &intent, Some(&saved)));
+
+        intent.execution_backend = ExecutionBackend::Kvm;
+        intent.docker_test = None;
+        intent.template_hash.clone_from(&saved.template_hash);
+        intent.storage_gb = 175;
+        assert!(!settings_match(&saved, &intent, Some(&saved)));
+        assert!(!settings_match(&saved, &intent, None));
+        intent.storage_gb = saved.storage_gb;
+        assert!(settings_match(&saved, &intent, None));
+    }
 
     #[tokio::test]
     async fn reconcile_docker_test_persists_allocation_without_replacing_active_kvm() {

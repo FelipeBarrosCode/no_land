@@ -62,6 +62,7 @@ pub struct PacketSizeControllerSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathKind {
+    DockerQuic,
     Tunnel,
     LocalDirect,
     PrivateUnverified,
@@ -72,6 +73,7 @@ enum PathKind {
 impl PathKind {
     fn label(self) -> &'static str {
         match self {
+            Self::DockerQuic => "docker-quic-conservative",
             Self::Tunnel => "tunnel",
             Self::LocalDirect => "local-direct",
             Self::PrivateUnverified => "private-unverified",
@@ -231,6 +233,30 @@ pub struct AdaptivePacketSizeController {
 }
 
 impl AdaptivePacketSizeController {
+    /// The loopback listener is not the network path. Until the relay reports
+    /// negotiated capacity and route identity, do not probe it, consult a LAN
+    /// cache, or adapt upward. The caller has already capped the packet size.
+    pub fn prepare_docker_quic(
+        app_data_dir: &Path,
+        host_id: &str,
+        relay_generation: &str,
+        packet_size: u16,
+    ) -> Self {
+        let mut controller = Self::prepare(
+            app_data_dir,
+            host_id,
+            relay_generation,
+            RemoteStreamMode::ForceRemote,
+            packet_size,
+            false,
+        );
+        let mut path = PathInfo::unknown(relay_generation);
+        path.kind = PathKind::DockerQuic;
+        controller.path_kind = path.kind;
+        controller.fingerprint = path_fingerprint(host_id, &path);
+        controller
+    }
+
     pub fn prepare(
         app_data_dir: &Path,
         host_id: &str,
@@ -693,7 +719,7 @@ fn resolve_remote_mode(configured: RemoteStreamMode, path_kind: PathKind) -> Rem
     }
 
     match path_kind {
-        PathKind::Tunnel | PathKind::PrivateUnverified | PathKind::RemoteDirect => {
+        PathKind::DockerQuic | PathKind::Tunnel | PathKind::PrivateUnverified | PathKind::RemoteDirect => {
             RemoteStreamMode::ForceRemote
         }
         PathKind::LocalDirect => RemoteStreamMode::ForceLocal,
@@ -703,6 +729,7 @@ fn resolve_remote_mode(configured: RemoteStreamMode, path_kind: PathKind) -> Rem
 
 fn initial_candidate(path_kind: PathKind, mtu_hint: Option<u32>) -> u16 {
     match path_kind {
+        PathKind::DockerQuic => noland_network_contracts::docker_stream::DOCKER_GAMESTREAM_PACKET_CEILING,
         PathKind::LocalDirect => match mtu_hint {
             Some(mtu) if mtu >= 1500 => 1392,
             Some(mtu) if mtu >= 1400 => 1280,

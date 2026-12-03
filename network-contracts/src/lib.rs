@@ -1,6 +1,7 @@
 //! Shared, versioned contracts used by the desktop client and host network agent.
 
 pub mod control;
+pub mod docker_stream;
 pub mod errors;
 pub mod evaluation;
 pub mod events;

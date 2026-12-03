@@ -21,12 +21,14 @@ use crate::{
         app_context::AppContext,
         instance_lifecycle::{InstanceActionGuard, InstanceLifecycleService},
         launch_library::{
-            check_launch_target, launch_remote_software, load_launch_entries, load_launch_library,
-            LaunchLibraryEntry,
+            check_launch_target, docker_launch_library, launch_remote_software, load_launch_entries,
+            load_launch_library, LaunchLibraryEntry,
         },
         remote_exec::RemoteExec,
         shared_storage::{
-            agent_runtime::call_agent_raw, shared_storage_manager::SharedStorageManager,
+            agent_runtime::call_agent_raw,
+            local_catalog::{self, CatalogReadRequest},
+            shared_storage_manager::SharedStorageManager,
         },
         software_artwork::SoftwareArtworkService,
     },
@@ -44,17 +46,70 @@ pub async fn get_instance_launch_library(
     instance_id: u64,
     context: State<'_, AppContext>,
 ) -> Result<LaunchLibraryResponse, FrontendError> {
-    let remote = super::build_remote_exec_for_instance(context.inner(), instance_id).await?;
-    let target_user = context.config.audio_target_user.clone();
-    let launch_pc_available = launch_pc_available(context.inner(), instance_id).await;
-    Ok(load_launch_library(
-        context.inner(),
-        &remote,
-        &target_user,
-        instance_id,
-        launch_pc_available,
-    )
-    .await?)
+    // Keep this entry point source-compatible with MCP and older callers.
+    read_instance_launch_library(instance_id, context.inner(), CatalogReadRequest::untracked()).await
+}
+
+#[tauri::command]
+pub fn register_instance_launch_library_read(request_id: String) -> Result<(), FrontendError> {
+    Ok(local_catalog::register_read(&request_id)?)
+}
+
+#[tauri::command]
+pub fn cancel_instance_launch_library_read(request_id: String) -> Result<(), FrontendError> {
+    Ok(local_catalog::cancel_read(&request_id)?)
+}
+
+#[tauri::command]
+pub async fn get_instance_launch_library_for_request(
+    instance_id: u64,
+    request_id: String,
+    context: State<'_, AppContext>,
+) -> Result<LaunchLibraryResponse, FrontendError> {
+    let request = CatalogReadRequest::claim(&request_id)?;
+    read_instance_launch_library(instance_id, context.inner(), request).await
+}
+
+async fn read_instance_launch_library(
+    instance_id: u64,
+    context: &AppContext,
+    request: CatalogReadRequest,
+) -> Result<LaunchLibraryResponse, FrontendError> {
+    use std::sync::atomic::Ordering;
+
+    request.check()?;
+    let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
+    let check = || -> Result<(), FrontendError> {
+        request.check()?;
+        if context.quit_rental_cleanup.load(Ordering::SeqCst)
+            || context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(AppError::Cancelled.into());
+        }
+        Ok(())
+    };
+    check()?;
+    // The backend lookup is read-only, but its shared helper observes a cancel
+    // flag. Bind that lookup to this read, not a previous provisioning stop.
+    let mut routing_context = context.clone();
+    routing_context.cancel_requested = request.cancellation_flag();
+    let is_docker = tokio::select! {
+        result = super::docker_play_instance(&routing_context, instance_id) => result?,
+        _ = request.cancelled() => return Err(AppError::Cancelled.into()),
+    };
+    check()?;
+    let response = if is_docker {
+        docker_launch_library(context, instance_id, &request).await?
+    } else {
+        crate::services::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        check()?;
+        let remote = super::build_remote_exec_for_instance(context, instance_id).await?;
+        let target_user = context.config.audio_target_user.clone();
+        let launch_pc_available = launch_pc_available(context, instance_id).await;
+        check()?;
+        load_launch_library(context, &remote, &target_user, instance_id, launch_pc_available).await?
+    };
+    check()?;
+    Ok(response)
 }
 
 #[tauri::command]
@@ -70,6 +125,12 @@ pub async fn launch_instance_software(
     if app_id.is_empty() {
         return Err(AppError::InvalidInput("Choose an application to launch.".into()).into());
     }
+    if super::docker_play_instance(context.inner(), instance_id).await? {
+        return Err(AppError::InvalidInput(
+            "Automatic game launch and Shared Storage restore are not yet supported for Docker. Use Launch PC and launch the game from the desktop.".into(),
+        ).into());
+    }
+    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id).await?;
     let action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "library launch")
             .await?;
@@ -296,7 +357,7 @@ async fn run_launch(
     }
 
     set_launch_phase(job, "starting_stream", "Starting the PC stream").await;
-    super::start_launch_pc_for_instance(app, instance_id, context, moonlight)
+    Box::pin(super::start_launch_pc_for_instance(app, instance_id, context, moonlight))
         .await
         .map_err(frontend_error_message)?;
     job.stream_started = true;

@@ -6,7 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { appQuitDialogReady, cancelAppQuit, confirmAppExit as exitApp, takeAppQuitRequest } from "../lib/backend";
 import { mcpStatus } from "../lib/mcp";
 import { BlockingLoaderOverlay } from "../components/ui/BlockingLoaderOverlay";
-import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
+import { HashRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ModalBody, ModalFrame } from "../components/ui/ModalFrame";
@@ -253,6 +253,11 @@ function RootRoute() {
 }
 
 function ProvisioningRoute() {
+  const location = useLocation();
+  const docker = location.state?.backend === "docker" ? {
+    instanceId: typeof location.state.instanceId === "string" ? location.state.instanceId : undefined,
+    checkViaSsh: location.state.checkViaSsh === true,
+  } : undefined;
   const appState = useAppStore((state) => state.appState);
   const logs = useAppStore((state) => state.logs);
   const busy = useAppStore((state) => state.busy);
@@ -307,6 +312,7 @@ function ProvisioningRoute() {
 
   return (
     <ProvisioningScreen
+      docker={docker}
       appState={appState}
       logs={logs}
       busy={busy}

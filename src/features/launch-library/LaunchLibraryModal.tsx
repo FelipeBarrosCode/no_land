@@ -19,6 +19,7 @@ const CLOUD_CATALOG_EMPTY = "Connected shared storage contains no software backu
 interface Props {
   instanceId: number;
   instanceLabel: string;
+  launchPcAvailable?: boolean;
   library: LaunchLibraryResponse | null;
   loading: boolean;
   job: LaunchSoftwareJob | null;
@@ -34,11 +35,13 @@ interface Props {
   onPollJob: (jobId: string) => Promise<LaunchSoftwareJob | null>;
   onLoadArtwork: (name: string) => Promise<SoftwareArtworkResult | null>;
   onClose: () => void;
+  onCancelLibraryRead?: () => void;
 }
 
 export function LaunchLibraryModal({
   instanceId,
   instanceLabel,
+  launchPcAvailable,
   library,
   loading,
   job,
@@ -51,12 +54,17 @@ export function LaunchLibraryModal({
   onPollJob,
   onLoadArtwork,
   onClose,
+  onCancelLibraryRead,
 }: Props) {
   const { t } = useLocalization();
   const [loadRequested, setLoadRequested] = useState(false);
   const [search, setSearch] = useState("");
   const navigate = useNavigate();
   const instanceLibrary = library?.instanceId === instanceId ? library : null;
+  const catalogNotChecked = instanceLibrary?.cloudCatalogState === "notChecked";
+  const catalogReadOnly = instanceLibrary?.catalogReadOnly === true;
+  const pcAvailable = (launchPcAvailable ?? true) &&
+    (instanceLibrary?.launchPcAvailable ?? true);
   const instanceJob = job?.instanceId === instanceId ? job : null;
   const activeJobId = instanceJob && !isTerminalLaunchJob(instanceJob) ? instanceJob.jobId : null;
   const trackedAppId = instanceJob?.appId ?? launchingAppId;
@@ -65,7 +73,8 @@ export function LaunchLibraryModal({
   useEffect(() => {
     setLoadRequested(true);
     void onLoadLibrary(instanceId);
-  }, [instanceId, onLoadLibrary]);
+    return () => onCancelLibraryRead?.();
+  }, [instanceId, onLoadLibrary, onCancelLibraryRead]);
 
   useEffect(() => {
     if (!activeJobId) {
@@ -88,7 +97,7 @@ export function LaunchLibraryModal({
 
   const filteredItems = useMemo(() => {
     const term = search.trim().toLowerCase();
-    const items = instanceLibrary?.items ?? [];
+    const items = catalogNotChecked ? [] : instanceLibrary?.items ?? [];
     if (!term) {
       return items;
     }
@@ -98,7 +107,7 @@ export function LaunchLibraryModal({
         value.toLowerCase().includes(term),
       ),
     );
-  }, [instanceLibrary?.items, search, trackedAppId]);
+  }, [catalogNotChecked, instanceLibrary?.items, search, trackedAppId]);
 
   async function launchPc() {
     onClose();
@@ -137,13 +146,13 @@ export function LaunchLibraryModal({
       <ModalBody className="p-5">
         <div className="mb-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <LaunchPcCard
-            available={instanceLibrary?.launchPcAvailable ?? true}
+            available={pcAvailable}
             disabled={launchInProgress}
             onLaunch={() => void launchPc()}
           />
         </div>
 
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-y border-[#283252] py-3">
+        {!catalogNotChecked && <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-y border-[#283252] py-3">
           <input
             type="search"
             value={search}
@@ -152,13 +161,13 @@ export function LaunchLibraryModal({
             aria-label={t("library.search")}
             className="min-w-0 flex-1 border border-[#3f476c] bg-[#0b0f23] px-3 py-2 text-sm text-[#dff8ff] outline-none placeholder:text-[#5e7396] focus:border-neon-cyan"
           />
-          <div className="flex items-center gap-2">
+          {!catalogReadOnly && <div className="flex items-center gap-2">
             <p className="text-xs text-[#7890ae]">{t("library.artwork")}</p>
             <Button variant="ghost" className="px-3 py-1 text-[11px]" onClick={openIgdbSettings}>
               {translate("generated.306a2cd87b6e0cdf")}
             </Button>
-          </div>
-        </div>
+          </div>}
+        </div>}
 
         {loading || !loadRequested ? (
           <div role="status" className="flex min-h-40 flex-col items-center justify-center gap-4 text-[#a8bed6]">
@@ -169,15 +178,30 @@ export function LaunchLibraryModal({
           </div>
         ) : instanceLibrary ? (
           <>
-            {instanceLibrary.cloudCatalogState === "failed" ? (
+            {catalogReadOnly ? (
+              <p role="status" className="mb-4 border border-[#283252] bg-[#0d132b] p-4 text-sm text-[#a8bed6]">
+                {"Metadata-only catalog from Shared Storage. Software has not been checked on this rental; game restore and launch are unavailable here. Use Launch PC to access the desktop. Automatic artwork lookup is disabled for this catalog."}
+              </p>
+            ) : null}
+            {catalogNotChecked ? (
               <p role="status" className="mb-4 border border-amber-400/40 bg-[#0d132b] p-4 text-sm text-amber-200">
-                {"Shared storage could not be checked. Only software detected on this PC can be listed."}
+                {instanceLibrary.catalogUnavailableReason?.trim() ||
+                  "The game catalog and Shared Storage have not been checked. Use Launch PC to inspect the desktop."}
+              </p>
+            ) : instanceLibrary.cloudCatalogState === "failed" ? (
+              <p role="status" className="mb-4 border border-amber-400/40 bg-[#0d132b] p-4 text-sm text-amber-200">
+                {instanceLibrary.catalogUnavailableReason?.trim() ||
+                  (catalogReadOnly
+                    ? "The Shared Storage catalog could not be read. Software has not been checked on this rental. Use Launch PC to inspect the desktop."
+                    : "Shared storage could not be checked. Only software detected on this PC can be listed.")}
               </p>
             ) : instanceLibrary.cloudCatalogState === "empty" ? (
               <p role="status" className="mb-4 border border-[#283252] bg-[#0d132b] p-4 text-sm text-[#a8bed6]">
-                {instanceLibrary.items.length === 0
-                  ? translate("generated.9592be79a0699345")
-                  : CLOUD_CATALOG_EMPTY}
+                {catalogReadOnly
+                  ? "No software entries were found in the authenticated Shared Storage catalog."
+                  : instanceLibrary.items.length === 0
+                    ? translate("generated.9592be79a0699345")
+                    : CLOUD_CATALOG_EMPTY}
               </p>
             ) : null}
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -188,6 +212,7 @@ export function LaunchLibraryModal({
                   <SoftwareLaunchCard
                     key={item.appId}
                     item={item}
+                    catalogReadOnly={catalogReadOnly}
                     artwork={artwork[artworkName]}
                     artworkLoading={Boolean(artworkLoading[artworkName])}
                     job={itemJob}
@@ -200,7 +225,7 @@ export function LaunchLibraryModal({
               })}
             </div>
 
-            {instanceLibrary.items.length > 0 && filteredItems.length === 0 ? (
+            {!catalogNotChecked && instanceLibrary.items.length > 0 && filteredItems.length === 0 ? (
               <div className="border border-[#283252] bg-[#0d132b] p-4 text-sm text-[#a8bed6]">
                 {translate("generated.318dc6997872935f")}{search.trim()}”.
               </div>

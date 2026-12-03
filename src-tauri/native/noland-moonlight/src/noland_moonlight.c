@@ -971,6 +971,29 @@ nl_result_t nl_runtime_detach_surface(nl_runtime_t* runtime) {
   return NL_RESULT_OK;
 }
 
+#if defined(__linux__)
+nl_result_t nl_runtime_resize_surface(nl_runtime_t* runtime, const nl_surface_descriptor_t* surface) {
+  if (runtime == NULL || surface == NULL || surface->width == 0 || surface->height == 0 ||
+      surface->width > INT32_MAX || surface->height > INT32_MAX) {
+    return NL_RESULT_INVALID_ARGUMENT;
+  }
+  nl_runtime_lock(runtime);
+  /* The actor checks the attachment epoch; also enforce identity at the ABI boundary. */
+  if (runtime->has_surface && runtime->renderer.surface_attached &&
+      runtime->surface.surface_type == surface->surface_type &&
+      runtime->surface.window_handle == surface->window_handle &&
+      runtime->surface.display_handle == surface->display_handle) {
+    runtime->surface.width = surface->width;
+    runtime->surface.height = surface->height;
+    runtime->surface.scale_factor = surface->scale_factor;
+    runtime->renderer.surface = runtime->surface;
+    nl_video_renderer_platform_resize_surface(&runtime->renderer, surface->width, surface->height);
+  }
+  nl_runtime_unlock(runtime);
+  return NL_RESULT_OK;
+}
+#endif
+
 nl_result_t nl_runtime_poll_event(nl_runtime_t* runtime, nl_event_t* output) {
   if (runtime == NULL || output == NULL) {
     return NL_RESULT_INVALID_ARGUMENT;

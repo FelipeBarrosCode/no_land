@@ -6,12 +6,17 @@ pub struct LaunchLibraryResponse {
     pub instance_id: u64,
     pub launch_pc_available: bool,
     pub cloud_catalog_state: LaunchCloudCatalogState,
+    #[serde(default)]
+    pub catalog_read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_unavailable_reason: Option<String>,
     pub items: Vec<LaunchLibraryItem>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum LaunchCloudCatalogState {
+    NotChecked,
     Available,
     Empty,
     Failed,

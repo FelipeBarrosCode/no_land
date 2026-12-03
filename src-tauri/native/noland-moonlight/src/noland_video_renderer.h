@@ -62,6 +62,9 @@ bool nl_video_renderer_is_session_active(const nl_video_renderer_t* renderer);
 
 void nl_video_renderer_platform_attach_surface(nl_video_renderer_t* renderer, const nl_surface_descriptor_t* surface);
 void nl_video_renderer_platform_detach_surface(nl_video_renderer_t* renderer);
+#if defined(__linux__)
+void nl_video_renderer_platform_resize_surface(nl_video_renderer_t* renderer, uint32_t width, uint32_t height);
+#endif
 int nl_video_renderer_platform_setup(nl_video_renderer_t* renderer, int video_format, int width, int height, int redraw_rate);
 void nl_video_renderer_platform_start(nl_video_renderer_t* renderer);
 void nl_video_renderer_platform_stop(nl_video_renderer_t* renderer);

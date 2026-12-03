@@ -472,35 +472,46 @@ fn main() {
             }
 
             if let WindowEvent::Focused(focused) = event {
-                let moonlight = window.state::<moonlight::composition::MoonlightManager>();
-                if *focused {
-                    let capture_mode = moonlight
-                        .active_session_preferences
-                        .lock()
-                        .ok()
-                        .and_then(|preferences| {
-                            preferences.as_ref().map(|value| value.input.mouse_mode)
-                        })
-                        .map(|mode| match mode {
-                            moonlight::domain::MouseMode::Relative => {
-                                crate::input::state::MouseMode::Relative
-                            }
-                            moonlight::domain::MouseMode::Absolute => {
-                                crate::input::state::MouseMode::Absolute
-                            }
-                        });
-                    if let Some(capture_mode) = capture_mode {
-                        if let Err(error) =
-                            moonlight::platform::activate_native_stream_input(window, capture_mode)
-                        {
-                            warn!("Failed to restore native stream input after focus: {error}");
-                        }
-                    }
-                } else {
-                    moonlight.input.set_focus(false);
-                    if let Err(error) = moonlight::platform::deactivate_native_stream_input(window)
+                #[cfg(target_os = "linux")]
+                {
+                    if let Err(error) =
+                        moonlight::platform::notify_native_stream_input_focus(window, *focused)
                     {
-                        warn!("Failed to release native stream input after focus loss: {error}");
+                        warn!("Failed to reconcile Linux native input focus: {error}");
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let moonlight = window.state::<moonlight::composition::MoonlightManager>();
+                    if *focused {
+                        let capture_mode = moonlight
+                            .active_session_preferences
+                            .lock()
+                            .ok()
+                            .and_then(|preferences| {
+                                preferences.as_ref().map(|value| value.input.mouse_mode)
+                            })
+                            .map(|mode| match mode {
+                                moonlight::domain::MouseMode::Relative => {
+                                    crate::input::state::MouseMode::Relative
+                                }
+                                moonlight::domain::MouseMode::Absolute => {
+                                    crate::input::state::MouseMode::Absolute
+                                }
+                            });
+                        if let Some(capture_mode) = capture_mode {
+                            if let Err(error) =
+                                moonlight::platform::activate_native_stream_input(window, capture_mode)
+                            {
+                                warn!("Failed to restore native stream input after focus: {error}");
+                            }
+                        }
+                    } else {
+                        moonlight.input.set_focus(false);
+                        if let Err(error) = moonlight::platform::deactivate_native_stream_input(window)
+                        {
+                            warn!("Failed to release native stream input after focus loss: {error}");
+                        }
                     }
                 }
                 return;
@@ -521,38 +532,7 @@ fn main() {
                 return;
             }
 
-            let app = window.app_handle().clone();
-            let moonlight = app.state::<moonlight::composition::MoonlightManager>();
-            let runtime = moonlight.runtime.clone();
-            let input = moonlight.input.clone();
-            let active_session_preferences = moonlight.active_session_preferences.clone();
-            let active_stream_instance_id = moonlight.active_stream_instance_id.clone();
-            let mic_context = app.state::<AppContext>().inner().clone();
-            let network_monitor = app.state::<network_monitor::NetworkMonitor>().inner().clone();
-
-            tauri::async_runtime::spawn(async move {
-                services::feedback::before_teardown(&app, &mic_context).await;
-                network_monitor.stop().await;
-                mic_context.set_stream_network_active(false);
-                let _ = runtime.stop().await;
-                let _ = runtime.detach_surface().await;
-                input.end_capture();
-                if let Ok(mut active_preferences) = active_session_preferences.lock() {
-                    *active_preferences = None;
-                }
-                let mic_instance_id = active_stream_instance_id
-                    .lock()
-                    .ok()
-                    .and_then(|mut instance| instance.take());
-                let _ = moonlight::platform::close_stream_window(&app);
-                if let Some(instance_id) = mic_instance_id {
-                    if let Err(error) =
-                        MicPassthroughService::stop_for_game_stream(&mic_context, instance_id).await
-                    {
-                        warn!(instance_id, %error, "Microphone stop failed while closing the stream window");
-                    }
-                }
-            });
+            commands::request_stream_window_close(window.app_handle().clone());
         })
         .invoke_handler(tauri::generate_handler![
             mcp::mcp_status,
@@ -596,7 +576,10 @@ fn main() {
             set_os_location,
             search_offers,
             search_docker_test_offers,
+            quote_docker_test_offer,
             rent_docker_test_offer,
+            prepare_docker_container,
+            list_market_country_codes,
             list_available_offer_countries,
             select_offer,
             start_play_flow,
@@ -604,6 +587,9 @@ fn main() {
             resume_provisioning_existing_instance,
             start_play_existing_instance,
             get_instance_launch_library,
+            commands::launch_library::register_instance_launch_library_read,
+            commands::launch_library::get_instance_launch_library_for_request,
+            commands::launch_library::cancel_instance_launch_library_read,
             get_instance_runtime_status,
             instance_runtime_action,
             launch_instance_software,

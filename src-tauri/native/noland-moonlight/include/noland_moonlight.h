@@ -239,6 +239,10 @@ nl_result_t nl_runtime_start(nl_runtime_t* runtime, const nl_start_request_t* re
 nl_result_t nl_runtime_request_stop(nl_runtime_t* runtime);
 nl_result_t nl_runtime_attach_surface(nl_runtime_t* runtime, const nl_surface_descriptor_t* surface);
 nl_result_t nl_runtime_detach_surface(nl_runtime_t* runtime);
+#if defined(__linux__)
+/* Updates geometry only; never attaches a missing or different surface. */
+nl_result_t nl_runtime_resize_surface(nl_runtime_t* runtime, const nl_surface_descriptor_t* surface);
+#endif
 nl_result_t nl_runtime_poll_event(nl_runtime_t* runtime, nl_event_t* output);
 nl_result_t nl_runtime_read_stats(nl_runtime_t* runtime, nl_stats_t* output);
 void nl_runtime_read_performance(nl_runtime_t* runtime, nl_performance_stats_t* output);
@@ -248,6 +252,13 @@ void nl_runtime_record_reconnect_result(nl_runtime_t* runtime, bool attempt_star
 int nl_desktop_input_install(const nl_surface_descriptor_t* surface);
 void nl_desktop_input_uninstall(void);
 int nl_desktop_input_set_capture_active(bool active, int mode);
+#if defined(__linux__)
+/* All Linux input calls belong to the installing UI/video thread. Focus
+ * notifications suspend without disarming; pump is bounded and never waits
+ * for an SDL event. Capture returns 0 when applied, 1 when deferred, <0 on error. */
+void nl_desktop_input_notify_focus(bool focused);
+void nl_desktop_input_pump(void);
+#endif
 
 nl_result_t nl_send_relative_mouse(nl_runtime_t* runtime, int16_t delta_x, int16_t delta_y);
 nl_result_t nl_send_absolute_mouse(nl_runtime_t* runtime, int16_t x, int16_t y, int16_t reference_width, int16_t reference_height);

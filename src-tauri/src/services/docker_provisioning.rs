@@ -1,0 +1,568 @@
+//! Package and streaming artifact installation for an owned Docker rental.
+use std::{path::Path, process::Stdio, time::Duration};
+
+use serde::{Deserialize, Serialize};
+
+#[path = "docker_provisioning_artifacts.rs"]
+pub(super) mod artifacts;
+#[path = "docker_provisioning_jobs.rs"]
+pub(crate) mod jobs;
+use artifacts::Artifact;
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::{
+    provisioning::measure, remote_exec::RemoteExec, vast_api::VastApiClient,
+};
+use crate::{
+    errors::{AppError, AppResult},
+    models::{app_state::ExecutionBackend, vast::VastInstance},
+    moonlight::composition::MoonlightManager,
+};
+
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
+// The remote Apt update and install have independent deadlines totaling at most 175 seconds.
+const SSH_TIMEOUT: Duration = Duration::from_secs(220);
+const MAX_OUTPUT: u64 = 4096;
+const PREPARE_TOOLS: &str =
+    include_str!("../../../streaming-images/vast-docker/prepare-native-tools.sh");
+const INSTALL_ARTIFACT: &str =
+    include_str!("../../../streaming-images/vast-docker/install-streaming-artifact.sh");
+const SUNSHINE_STARTUP: &str =
+    include_str!("../../../streaming-images/vast-docker/startup-sunshine-x11.py");
+const INSTALL_DEFAULT_APPS: &str =
+    include_str!("../../../streaming-images/vast-docker/install-default-apps.py");
+const DEFAULT_APPS_TIMEOUT: Duration = Duration::from_secs(1530);
+
+const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(370);
+const SCRIPT: &str = r#"
+set -f
+export LC_ALL=C
+if [ ! -f /.dockerenv ] && [ ! -f /run/.containerenv ]; then
+    printf 'NOLAND_DOCKER_SETUP_V1 %s not_container\n' "$1"
+    exit 0
+fi
+printf 'NOLAND_DOCKER_SETUP_V1 %s %s\n' "$1" "$(prepare_native_tools)"
+"#;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProvisionStage {
+    VerifyRental,
+    WaitForSsh,
+    PrepareContainer,
+    PrepareNvidia,
+    InstallSunshine,
+    InstallRelay,
+    ConfigureDesktop,
+    StartSunshine,
+    StartRelay,
+    PairMoonlight,
+    Complete,
+    InstallDefaultApps,
+}
+
+async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
+    let context = &job.context;
+    let snapshot = &job.initial;
+    let instance_id = job.instance_id;
+    let instance = job.stage(ProvisionStage::VerifyRental, wait_for_rental(job)).await?;
+    let key = &snapshot.ssh.private_key_path;
+    let data_dir = context
+        .state_store
+        .path()
+        .parent()
+        .ok_or_else(|| AppError::State("App data is unavailable".into()))?;
+    let known_hosts = data_dir.join(format!("docker-preflight-{instance_id}.known-hosts"));
+    let remote = RemoteExec {
+        ssh_user: context.config.ssh_user.clone(),
+        ssh_host: instance.ssh_host.clone(),
+        ssh_port: instance.ssh_port,
+        private_key_path: key.clone(),
+        ssh_password: String::new(),
+    };
+    job.stage(ProvisionStage::WaitForSsh, wait_for_ssh(job, &remote, &known_hosts)).await?;
+    job.stage(ProvisionStage::PrepareContainer, async {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let script = format!("{PREPARE_TOOLS}\n{SCRIPT}");
+    let command_line = format!(
+        "sh -c '{}' noland-setup {nonce}",
+        script.replace('\'', "'\\''")
+    );
+    let mut command = remote.automation_command(&command_line, &known_hosts)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tokio::time::timeout(SSH_TIMEOUT, async {
+        let mut child = command
+            .spawn()
+            .map_err(|_| AppError::Command("Could not start managed SSH".into()))?;
+        let stdout = child.stdout.take().ok_or_else(invalid_report)?;
+        let stderr = child.stderr.take().ok_or_else(invalid_report)?;
+        let (buffer, diagnostics) =
+            tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+        let status = child.wait().await.map_err(|_| invalid_report())?;
+        if !status.success() {
+            return Err(AppError::Provisioning(
+                ssh_failure_hint(&diagnostics).into(),
+            ));
+        }
+        parse_setup_result(&buffer, &nonce)
+    })
+    .await
+    .map_err(|_| AppError::Timeout("Docker package setup timed out".into()))??;
+    Ok(())
+    }).await?;
+    job.stage(ProvisionStage::PrepareNvidia, async {
+    // Vast, not the container, owns the driver. Do not run the VM repair/reboot path.
+    run_scoped_step(&remote, &known_hosts, instance_id, "NOLAND_NVIDIA_RUNTIME_V1", r#"
+        if timeout 7s nvidia-smi --query-gpu=driver_version --format=csv,noheader >/dev/null 2>&1; then
+            printf 'NOLAND_NVIDIA_RUNTIME_V1 %s started\n' "$1"
+        else
+            printf 'NOLAND_NVIDIA_RUNTIME_V1 %s unavailable\n' "$1"
+        fi
+    "#, Duration::from_secs(22)).await
+    }).await?;
+    // Provision authorization permits uploading verified local artifacts. The
+    // package step above establishes the per-rental SSH host pin.
+    job.stage(ProvisionStage::InstallSunshine, async {
+    let sunshine = read_artifact(artifacts::Kind::Sunshine).await?;
+    job.check_authorization().await?;
+    measure(
+        "docker_install_sunshine",
+        install_artifact(&remote, &known_hosts, instance_id, "sunshine", sunshine),
+    )
+    .await
+    }).await?;
+    job.stage(ProvisionStage::InstallRelay, async {
+    let relay = read_artifact(artifacts::Kind::Relay).await?;
+    job.check_authorization().await?;
+    measure(
+        "docker_install_relay",
+        install_artifact(&remote, &known_hosts, instance_id, "relay", relay),
+    )
+    .await
+    }).await?;
+    let (configuration, edid) = job.stage(ProvisionStage::ConfigureDesktop, async {
+    // Reuse the KVM encoder/quality policy, but the container adapter enforces
+    // loopback-only services, allocation-scoped NVIDIA Xorg and XTEST input.
+    let sunshine = super::sunshine::SunshineService {
+        defaults: context.config.sunshine.clone(),
+    };
+    let configuration = STANDARD.encode(sunshine.render_config("nvfbc", ""));
+    // Normalize to base64 before putting EDID into the fixed SSH command; the
+    // remote adapter also validates every EDID block and checksum before use.
+    let edid = STANDARD.decode(snapshot.sunshine.headless_edid_base64.trim())
+        .map_err(|_| AppError::InvalidInput("The saved display EDID is invalid. Regenerate it in Settings.".into()))?;
+    if edid.is_empty() {
+        return Err(AppError::InvalidInput("Save a display EDID in Settings before provisioning the NVIDIA desktop.".into()));
+    }
+    let edid = STANDARD.encode(edid);
+    job.check_authorization().await?;
+    run_scoped_step(&remote, &known_hosts, instance_id, "NOLAND_SUNSHINE_STARTUP_V1", &desktop_command(&configuration, &edid, "replace-configure"), Duration::from_secs(115)).await?;
+    Ok((configuration, edid))
+    }).await?;
+    job.stage(ProvisionStage::StartSunshine, async {
+    let startup = desktop_command(&configuration, &edid, "start");
+    run_scoped_step(
+        &remote,
+        &known_hosts,
+        instance_id,
+        "NOLAND_SUNSHINE_STARTUP_V1",
+        &startup,
+        Duration::from_secs(115),
+    )
+    .await
+    }).await?;
+    job.stage(ProvisionStage::InstallDefaultApps, async {
+        job.check_authorization().await?;
+        let script = format!("timeout --kill-after=5s 1500s python3 -I -B - \"$1\" <<'NOLAND_DEFAULT_APPS_PY'\n{INSTALL_DEFAULT_APPS}\nNOLAND_DEFAULT_APPS_PY");
+        run_scoped_step(
+            &remote, &known_hosts, instance_id, "NOLAND_DEFAULT_APPS_V1",
+            &script, DEFAULT_APPS_TIMEOUT,
+        ).await.map_err(|error| match error {
+            AppError::Timeout(message) => AppError::Timeout(format!("Installing default apps (Steam and Bottles) timed out: {message}")),
+            other => AppError::Provisioning(format!("Installing default apps (Steam and Bottles) failed: {other}")),
+        })
+    }).await?;
+    let mut cleanup = job.stage(ProvisionStage::StartRelay, async {
+    let mapped_port = instance.docker_relay_udp_port.ok_or_else(|| AppError::Provisioning(
+        "Vast has no explicit mapping for 6240/UDP. Sunshine is installed and running; the relay cannot connect until that port is mapped.".into()
+    ))?;
+    measure("docker_relay", super::docker_stream_transport::start(
+        context, &remote, &known_hosts, instance_id, &instance.public_ip, mapped_port,
+    )).await.map(|relay| RelayCleanup(Some(relay)))
+    }).await?;
+    let relay = cleanup.0.as_ref().expect("new provisioning relay");
+    let paired = job.stage(ProvisionStage::PairMoonlight, async {
+        measure("moonlight_pairing", super::docker_pairing::pair(
+            context, moonlight, &remote, &known_hosts, instance_id, relay.loopback,
+            &snapshot.credentials,
+        )).await?;
+        if !relay.is_running() {
+            return Err(AppError::Provisioning("The Docker relay stopped before provisioning completed.".into()));
+        }
+        Ok(())
+    }).await;
+    // Provisioning only needs a temporary control session. Play creates a fresh relay.
+    let stopped = relay.stop().await;
+    if stopped.is_ok() { cleanup.0 = None; }
+    paired?;
+    stopped?;
+    // Pairing/control access is not evidence of decoded video or delivered input.
+    Ok(())
+}
+
+fn desktop_command(configuration: &str, edid: &str, phase: &str) -> String {
+    format!("timeout --kill-after=3s 100s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
+}
+
+struct RelayCleanup(Option<super::docker_stream_transport::RelaySession>);
+impl Drop for RelayCleanup {
+    fn drop(&mut self) {
+        if let Some(relay) = self.0.take() {
+            tauri::async_runtime::spawn(async move { let _ = relay.stop().await; });
+        }
+    }
+}
+
+async fn wait_for_rental(job: &jobs::Run) -> AppResult<VastInstance> {
+    let context = &job.context;
+    let vast = VastApiClient::new(context.http_client.clone(), context.config.vast_base_url.clone(), job.initial.credentials.vast_api_key.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        job.check_boundary().await?;
+        let result = tokio::time::timeout(PROVIDER_TIMEOUT, vast.list_instances()).await;
+        job.check_boundary().await?;
+        match result {
+            Ok(Ok(rows)) => {
+                let mut owned = rows.into_iter().filter(|row| row.id == job.instance_id);
+                let instance = owned.next();
+                if owned.next().is_some() {
+                    return Err(AppError::InvalidInput("Vast returned ambiguous rental ownership data".into()));
+                }
+                if let Some(instance) = instance {
+                    if instance.execution_backend().is_some_and(|backend| backend != ExecutionBackend::Docker) {
+                        return Err(AppError::InvalidInput("This owned rental is not a Docker container".into()));
+                    }
+                    if matches!(instance.status.trim().to_ascii_lowercase().as_str(), "inactive" | "stopped" | "exited" | "destroyed" | "deleted" | "failed" | "error") {
+                        return Err(AppError::Provisioning("The Docker rental stopped before startup completed. It was not restarted or replaced.".into()));
+                    }
+                    if instance.execution_backend() == Some(ExecutionBackend::Docker) && instance.status.eq_ignore_ascii_case("running")
+                        && instance.ssh_port > 0 && valid_ssh_host(&instance.ssh_host) {
+                        return Ok(instance);
+                    }
+                }
+            }
+            Ok(Err(AppError::Authentication)) => return Err(AppError::Authentication),
+            _ => {},
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::Timeout("Vast did not confirm an owned, running Docker rental with SSH metadata within five minutes. Resume this rental; no replacement was requested.".into()));
+        }
+        wait_between_probes(job).await?;
+    }
+}
+
+async fn wait_between_probes(job: &jobs::Run) -> AppResult<()> {
+    for _ in 0..16 {
+        job.check_boundary().await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
+async fn wait_for_ssh(job: &jobs::Run, remote: &RemoteExec, known_hosts: &Path) -> AppResult<()> {
+    if remote.private_key_path.trim().is_empty() || !Path::new(&remote.private_key_path).is_file() {
+        return Err(AppError::InvalidInput("The managed SSH private key is unavailable".into()));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        job.check_boundary().await?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let id = job.instance_id;
+        let line = format!("if {{ [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }} && {{ [ -z \"${{CONTAINER_ID:-}}\" ] || [ \"$CONTAINER_ID\" = '{id}' ]; }}; then printf 'NOLAND_SSH_READY {nonce}\\n'; fi");
+        let mut command = remote.automation_command(&line, known_hosts)?;
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut child = command.spawn().map_err(|_| AppError::Command("Could not start managed SSH".into()))?;
+            let stdout = child.stdout.take().ok_or_else(invalid_report)?;
+            let stderr = child.stderr.take().ok_or_else(invalid_report)?;
+            let (output, diagnostics) = tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+            let status = child.wait().await.map_err(|_| invalid_report())?;
+            if status.success() {
+                if String::from_utf8_lossy(&output).trim() == format!("NOLAND_SSH_READY {nonce}") { return Ok(true); }
+                return Err(AppError::Provisioning("SSH answered but did not confirm this container's scope".into()));
+            }
+            let text = String::from_utf8_lossy(&diagnostics).to_ascii_lowercase();
+            if text.contains("permission denied") || text.contains("host key verification failed") || text.contains("remote host identification has changed") {
+                return Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into()));
+            }
+            Ok(false)
+        }).await;
+        job.check_boundary().await?;
+        match result { Ok(Ok(true)) => return Ok(()), Ok(Err(error)) => return Err(error), _ => {} }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::Timeout("The owned Docker rental did not accept managed SSH within three minutes".into()));
+        }
+        wait_between_probes(job).await?;
+    }
+}
+
+async fn run_scoped_step(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    marker: &str,
+    script: &str,
+    deadline: Duration,
+) -> AppResult<()> {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let script = format!(
+        r#"
+        if {{ [ ! -f /.dockerenv ] && [ ! -f /run/.containerenv ]; }} ||
+           {{ [ -n "${{CONTAINER_ID:-}}" ] && [ "$CONTAINER_ID" != "$2" ]; }}; then
+            printf '{marker} %s invalid_scope\n' "$1"
+            exit 0
+        fi
+        {script}
+    "#
+    );
+    let command = format!(
+        "sh -c '{}' noland-stage {nonce} {instance_id}",
+        script.replace('\'', "'\\''")
+    );
+    let mut command = remote.pinned_automation_command(&command, known_hosts)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tokio::time::timeout(deadline, async {
+        let mut child = command.spawn().map_err(|_| AppError::Command("Could not start managed SSH for the Docker setup stage".into()))?;
+        let stdout = child.stdout.take().ok_or_else(invalid_report)?;
+        let stderr = child.stderr.take().ok_or_else(invalid_report)?;
+        let (buffer, diagnostics) = tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+        let status = child.wait().await.map_err(|_| invalid_report())?;
+        let text = std::str::from_utf8(&buffer).map_err(|_| invalid_report())?;
+        let prefix = format!("{marker} {nonce} ");
+        let mut rows = text.lines().filter_map(|line| line.strip_prefix(&prefix));
+        let result = rows.next().filter(|_| rows.next().is_none());
+        if marker == "NOLAND_DEFAULT_APPS_V1" {
+            return match result {
+                Some("started") if status.success() => Ok(()),
+                Some("invalid_scope") => Err(AppError::Provisioning("The installer could not confirm the container scope. Verify the rental's SSH endpoint before resuming.".into())),
+                Some("partial_failure") => Err(AppError::Provisioning("Only one default app completed installation. Partial downloads and installed apps were retained. Check the fixed status records in /opt/noland/runtime/default-apps/last-status.log, then Resume to retry.".into())),
+                Some("namespace_blocked") => Err(AppError::Provisioning("The rental denied a namespace operation needed by Flatpak during installation. Ask the provider about sandbox support; sandbox protections were not disabled. Existing desktop and Sunshine services were retained.".into())),
+                Some("install_failed") => Err(AppError::Provisioning("Neither default app completed installation. Check available disk space, access to Flathub, and the fixed status records in /opt/noland/runtime/default-apps/last-status.log, then Resume. Partial downloads were retained.".into())),
+                Some("root_required") => Err(AppError::Provisioning("The default-app installer requires root SSH access before dropping privileges to the managed desktop user. Check the rental's SSH user, then Resume.".into())),
+                Some("managed_runtime_required") => Err(AppError::Provisioning("The expected managed NVIDIA Xorg desktop manifest was not found or did not match. Resume to revalidate desktop configuration before installing apps.".into())),
+                Some("account_changed") => Err(AppError::Provisioning("The managed desktop account no longer matches its manifest. Review the noland-stream UID, GID, home and nologin shell before resuming; the installer did not replace the account.".into())),
+                Some("unsafe_path") => Err(AppError::Provisioning("A managed runtime or app path failed ownership, permissions or file-safety checks. Review /opt/noland/runtime before resuming; do not bypass these checks.".into())),
+                Some("busy") => Err(AppError::Provisioning("Another managed desktop or default-app operation holds the startup lock. Wait for it to finish, then Resume.".into())),
+                Some("flatpak_missing") => Err(AppError::Provisioning("The Flatpak prerequisite is missing at /usr/bin/flatpak. Resume to rerun container preparation; if it remains missing, check the prerequisite installation.".into())),
+                Some("gpg_missing") => Err(AppError::Provisioning("The GPG prerequisite is missing. Resume to rerun container preparation; signing-key validation was not bypassed.".into())),
+                Some("trust_verification_failed") => Err(AppError::Provisioning("Flathub signing-key fingerprints could not be verified. Review the managed Flatpak trust configuration before resuming.".into())),
+                Some("desktop_config_invalid") => Err(AppError::Provisioning("The managed user's desktop-directory setting is unsupported or outside the managed home. Existing settings were retained.".into())),
+                Some("menu_refresh_failed") => Err(AppError::Provisioning("Steam and Bottles were installed, but the KDE application-menu cache could not be refreshed. Resume to retry without removing installed apps.".into())),
+                Some("unsupported_arch") => Err(AppError::Provisioning("The default-app installer does not support this container architecture. Use a supported rental architecture; retrying this allocation unchanged will not resolve it.".into())),
+                Some("remote_download_failed") => Err(AppError::Provisioning("The official Flathub repository description could not be downloaded or validated. Check HTTPS access to flathub.org and dl.flathub.org, then Resume. No alternate repository was trusted.".into())),
+                Some("remote_conflict") => Err(AppError::Provisioning("The managed user's Flatpak remote configuration or signing key conflicts with the official Flathub definition. Review the existing remotes and trust keys before resuming; they were not overwritten.".into())),
+                Some("remote_add_failed") => Err(AppError::Provisioning("Flatpak could not add the official Flathub user remote. Check network access, disk space and managed-user directory permissions, then Resume.".into())),
+                Some("command_timeout" | "total_timeout") => Err(AppError::Timeout("The default-app installer reached its command or overall deadline. Check network access and the fixed status records in /opt/noland/runtime/default-apps/last-status.log, then Resume. Partial downloads were retained.".into())),
+                Some("output_limit") => Err(AppError::Provisioning("A Flatpak setup command exceeded the bounded output limit. Raw output was discarded. Review the rental's Flatpak setup before resuming.".into())),
+                Some("invalid_nonce" | "invalid_arguments") => Err(AppError::Provisioning("The default-app installer rejected the invocation protocol. Update or repair the app's installer integration before retrying.".into())),
+                Some("installer_error") => Err(AppError::Provisioning("The default-app installer encountered an internal error. Check the managed runtime and Flatpak prerequisites, then Resume. Exception text and raw command output were not exposed.".into())),
+                None if matches!(status.code(), Some(124 | 137)) => Err(AppError::Timeout("The remote default-app installer was terminated at its timeout boundary. Resume to revalidate the installation.".into())),
+                None if !status.success() => Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into())),
+                _ => Err(AppError::Provisioning("The installer did not return a verified successful result. Steam and Bottles installation is not confirmed.".into())),
+            };
+        }
+        match result {
+            Some("started") if status.success() => Ok(()),
+            Some("session_not_ready") => Err(AppError::Provisioning("The managed desktop, audio, or Sunshine service failed to start. Bounded service logs are retained under /opt/noland/runtime/control/ on the rental.".into())),
+            Some("configuration_changed") => Err(AppError::Provisioning("The installed managed desktop has a different configuration. It was retained without restarting or overwriting the existing session.".into())),
+            Some("missing_tools") => Err(AppError::Provisioning("The container desktop dependencies were not installed completely.".into())),
+            Some("invalid_edid" | "edid_required") => Err(AppError::Provisioning("A valid saved display EDID is required for the NVIDIA Xorg desktop. Regenerate it in Settings.".into())),
+            Some("missing_nvidia_xorg") => Err(AppError::Provisioning("The assigned NVIDIA driver's Xorg modules are missing from the container. The host driver was not changed.".into())),
+            Some("invalid_gpu_bus_id" | "gpu_not_assigned" | "gpu_selection_required" | "invalid_driver_version") => Err(AppError::Provisioning("The NVIDIA desktop could not select one assigned GPU and matching driver.".into())),
+            Some("replacement_required" | "incomplete_replacement" | "supervisor_shutdown_timeout") => Err(AppError::Provisioning("Replacing the previous managed display did not complete safely. Its configuration and pairing data are retained.".into())),
+            Some("unsafe_runtime_path" | "incomplete_runtime" | "account_changed" | "account_exists" | "invalid_account") => Err(AppError::Provisioning("The managed desktop directory or account conflicts with existing state. Existing files and services were retained.".into())),
+            Some("supervisor_unreachable" | "startup_busy" | "no_free_display") => Err(AppError::Provisioning("The managed desktop supervisor or display is unavailable. No existing desktop was stopped.".into())),
+            Some("invalid_config" | "invalid_arguments" | "invalid_nonce") => Err(AppError::Provisioning("The shared Sunshine configuration could not be applied to the container.".into())),
+            Some("invalid_scope") => Err(AppError::Provisioning("Docker setup could not confirm the container scope.".into())),
+            Some("unavailable") => Err(AppError::Provisioning("Vast's NVIDIA runtime is not usable in this container. No VM driver repair or reboot was attempted.".into())),
+            Some("no_desktop_session") => Err(AppError::Provisioning("Sunshine needs one non-root local X11 session with an owned Xauthority file and runtime directory. No matching desktop session was found.".into())),
+            Some("missing_sunshine") => Err(AppError::Provisioning("The patched Sunshine executable is missing.".into())),
+            Some("sunshine_exited") => Err(AppError::Provisioning("Patched Sunshine exited before serving GameStream on loopback.".into())),
+            Some("serverinfo_timeout") => Err(AppError::Provisioning("Sunshine started but did not answer its loopback GameStream endpoint in time.".into())),
+            Some("port_unavailable" | "startup_error") => Err(AppError::Provisioning("Could not start the managed private desktop and Sunshine service. Existing services were not replaced.".into())),
+            None if !status.success() => Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into())),
+            _ => Err(AppError::Provisioning("Docker setup did not return a valid stage result.".into())),
+        }
+    }).await.map_err(|_| AppError::Timeout("Docker setup stage timed out".into()))?
+}
+
+async fn read_artifact(kind: artifacts::Kind) -> AppResult<Artifact> {
+    artifacts::read(kind).await
+}
+
+async fn install_artifact(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    kind: &'static str,
+    artifact: Artifact,
+) -> AppResult<()> {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let line = format!(
+        "sh -c '{}' noland-install {nonce} {instance_id} {kind} {} {}",
+        INSTALL_ARTIFACT.replace('\'', "'\\''"),
+        artifact.bytes.len(),
+        artifact.digest
+    );
+    let mut command = remote.pinned_automation_command(&line, known_hosts)?;
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tokio::time::timeout(ARTIFACT_TIMEOUT, async {
+        let mut child = command.spawn().map_err(|_| {
+            AppError::Command("Could not start managed SSH for artifact installation".into())
+        })?;
+        let mut stdin = child.stdin.take().ok_or_else(invalid_report)?;
+        let stdout = child.stdout.take().ok_or_else(invalid_report)?;
+        let stderr = child.stderr.take().ok_or_else(invalid_report)?;
+        let transmit = async move {
+            let result = stdin.write_all(&artifact.bytes).await;
+            let closed = stdin.shutdown().await;
+            Ok::<_, AppError>(result.and(closed))
+        };
+        let (sent, buffer, diagnostics) =
+            tokio::try_join!(transmit, read_ssh_output(stdout), read_ssh_output(stderr))?;
+        if !child.wait().await.map_err(|_| invalid_report())?.success() {
+            return Err(AppError::Provisioning(
+                ssh_failure_hint(&diagnostics).into(),
+            ));
+        }
+        parse_install_result(&buffer, &nonce, kind, sent.is_ok())
+    })
+    .await
+    .map_err(|_| AppError::Timeout(format!("Docker {kind} installation timed out")))?
+}
+
+fn parse_install_result(
+    output: &[u8],
+    nonce: &str,
+    kind: &str,
+    transmitted: bool,
+) -> AppResult<()> {
+    let output = std::str::from_utf8(output).map_err(|_| invalid_report())?;
+    let marker = format!("NOLAND_DOCKER_INSTALL_V1 {nonce} ");
+    let mut rows = output.lines().filter_map(|line| line.strip_prefix(&marker));
+    let reason = match rows.next().filter(|_| rows.next().is_none()) {
+        Some("installed") if transmitted => return Ok(()),
+        Some("not_container" | "wrong_rental" | "needs_root") => "the remote container identity or install permissions could not be confirmed",
+        Some("transfer_failed") => "SSH did not finish receiving the artifact within the transfer deadline; the installed artifact was not replaced",
+        Some("invalid_size") => "SSH delivered a different byte count than the selected artifact; the installed artifact was not replaced",
+        Some("invalid_digest") => "the received or installed artifact did not match the pinned package contents",
+        Some("wrong_package" | "package_hooks") => "expected the hook-free No Land X11 package for the pinned Sunshine version and container architecture",
+        Some("apt_update") => "Apt could not refresh the container repositories",
+        Some("apt_install") => "Apt could not install Sunshine and resolve its dependencies",
+        Some("missing_binary") => "the installed package did not provide /opt/noland/sunshine-x11/bin/sunshine",
+        Some("temp_failed" | "relay_install") => "could not write the container installation files",
+        _ => "no verified installation result was returned",
+    };
+    Err(AppError::Provisioning(format!(
+        "Docker {kind} installation failed: {reason}."
+    )))
+}
+
+async fn read_ssh_output(stream: impl tokio::io::AsyncRead + Unpin) -> AppResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    stream
+        .take(MAX_OUTPUT + 1)
+        .read_to_end(&mut buffer)
+        .await
+        .map_err(|_| invalid_report())?;
+    if buffer.len() as u64 > MAX_OUTPUT {
+        return Err(invalid_report());
+    }
+    Ok(buffer)
+}
+
+fn ssh_failure_hint(diagnostics: &[u8]) -> &'static str {
+    // SSH diagnostics can include provider output or local paths; don't expose them.
+    let text = String::from_utf8_lossy(diagnostics).to_ascii_lowercase();
+    if text.contains("permission denied (publickey") {
+        "The rental's SSH server rejected the managed public key. Check the public key attached to this instance in Vast."
+    } else if text.contains("remote host identification has changed")
+        || text.contains("host key verification failed")
+    {
+        "The SSH host key could not be verified. Check the current endpoint in Vast before retrying."
+    } else if text.contains("banner exchange") || text.contains("kex_exchange_identification") {
+        "Vast's SSH endpoint did not complete the handshake. No managed key was authenticated. Check the instance's SSH connection in Vast."
+    } else if text.contains("timed out")
+        || text.contains("connection refused")
+        || text.contains("could not resolve hostname")
+    {
+        "The Vast SSH endpoint is unreachable or timed out. The managed key could not be tested."
+    } else {
+        "SSH to the rented container did not complete. Check the instance's SSH connection in Vast."
+    }
+}
+
+fn valid_ssh_host(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>().is_ok()
+        || (!host.is_empty()
+            && !host.starts_with('-')
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.'))
+}
+
+fn invalid_report() -> AppError {
+    AppError::Provisioning("Docker package setup did not return a valid result".into())
+}
+
+fn parse_setup_result(output: &[u8], nonce: &str) -> AppResult<()> {
+    let output = std::str::from_utf8(output).map_err(|_| invalid_report())?;
+    let marker = format!("NOLAND_DOCKER_SETUP_V1 {nonce} ");
+    let mut rows = output.lines().filter_map(|line| line.strip_prefix(&marker));
+    match rows.next().filter(|_| rows.next().is_none()) {
+        Some("pass") => Ok(()),
+        Some("not_container") => Err(AppError::Provisioning("Package setup refused to run without a container marker.".into())),
+        Some("not_detected") => Err(AppError::Provisioning("Could not install the required packages in the container. Check root SSH access and the configured Apt repositories.".into())),
+        _ => Err(invalid_report()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_banner_timeout_is_not_reported_as_key_rejection() {
+        let hint = ssh_failure_hint(
+            b"Connection timed out during banner exchange\nfixture private detail",
+        );
+        assert!(hint.contains("handshake"));
+        assert!(!hint.contains("fixture"));
+        assert!(
+            ssh_failure_hint(b"root@host: Permission denied (publickey).")
+                .contains("rejected the managed public key")
+        );
+    }
+
+    #[test]
+    fn setup_requires_a_single_success_for_this_run() {
+        let line = "NOLAND_DOCKER_SETUP_V1 run pass";
+        assert!(parse_setup_result(format!("banner\n{line}\n").as_bytes(), "run").is_ok());
+        assert!(parse_setup_result(line.as_bytes(), "other").is_err());
+        assert!(parse_setup_result(format!("{line}\n{line}").as_bytes(), "run").is_err());
+        assert!(parse_setup_result(b"NOLAND_DOCKER_SETUP_V1 run not_container", "run").is_err());
+        assert!(parse_setup_result(b"NOLAND_DOCKER_SETUP_V1 run not_detected", "run").is_err());
+    }
+}

@@ -91,7 +91,7 @@ pub fn start(app: AppHandle, enabled: Arc<Mutex<Option<(String, bool)>>>) {
         loop {
             tick.tick().await;
             let Some(window) = app.get_window(super::STREAM_WINDOW_LABEL) else {
-                clear_composited_text(&app);
+                clear_composited_text(&app).await;
                 continue;
             };
             let visible = enabled
@@ -123,7 +123,7 @@ pub fn start(app: AppHandle, enabled: Arc<Mutex<Option<(String, bool)>>>) {
                 let _ = app
                     .state::<crate::moonlight::composition::MoonlightManager>()
                     .runtime
-                    .set_overlay_text(content);
+                    .set_overlay_text(content).await;
                 continue;
             }
 
@@ -150,15 +150,15 @@ pub fn start(app: AppHandle, enabled: Arc<Mutex<Option<(String, bool)>>>) {
 }
 
 #[cfg(target_os = "linux")]
-fn clear_composited_text(app: &AppHandle) {
+async fn clear_composited_text(app: &AppHandle) {
     let _ = app
         .state::<crate::moonlight::composition::MoonlightManager>()
         .runtime
-        .set_overlay_text(String::new());
+        .set_overlay_text(String::new()).await;
 }
 
 #[cfg(not(target_os = "linux"))]
-fn clear_composited_text(_app: &AppHandle) {}
+async fn clear_composited_text(_app: &AppHandle) {}
 
 #[cfg(not(target_os = "linux"))]
 fn update(window: &tauri::Window, text: &str) {

@@ -317,12 +317,14 @@ PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI
 SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR
 TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
 
+pub(crate) fn market_country_codes() -> impl Iterator<Item = &'static str> {
+    COUNTRY_CODES.split_ascii_whitespace()
+}
+
 pub(super) fn canonical_country(value: &str) -> Option<&'static str> {
     let value = value.trim();
     if value.len() == 2 && !value.eq_ignore_ascii_case("UK") {
-        return COUNTRY_CODES
-            .split_ascii_whitespace()
-            .find(|code| value.eq_ignore_ascii_case(code));
+        return market_country_codes().find(|code| value.eq_ignore_ascii_case(code));
     }
     // Prefer ISO codes when a source provides them; names are aliases for
     // common manual/stored locations and provider labels, not an adjacency heuristic.

@@ -52,6 +52,15 @@ enum LaunchPlan {
     Executable(String),
 }
 
+pub(crate) async fn docker_launch_library(
+    context: &AppContext,
+    instance_id: u64,
+    request: &super::shared_storage::local_catalog::CatalogReadRequest,
+) -> AppResult<LaunchLibraryResponse> {
+    super::runtime_backend::require_docker_test_build()?;
+    super::shared_storage::local_catalog::docker_catalog(context, instance_id, request).await
+}
+
 pub(crate) async fn load_launch_library(
     context: &AppContext,
     remote: &RemoteExec,
@@ -68,6 +77,8 @@ pub(crate) async fn load_launch_library(
         instance_id,
         launch_pc_available,
         cloud_catalog_state,
+        catalog_read_only: false,
+        catalog_unavailable_reason: None,
         items: entries.into_iter().map(|entry| entry.item).collect(),
     })
 }
@@ -78,6 +89,9 @@ pub(crate) async fn load_launch_entries(
     target_user: &str,
     instance_id: u64,
 ) -> AppResult<(LaunchCloudCatalogState, Vec<LaunchLibraryEntry>)> {
+    // Keep direct/shared callers (including MCP) outside VM bootstrap unless
+    // this instance has an admitted KVM backend. Catalog reads can install agents.
+    super::runtime_backend::require_streaming_backend(context, instance_id).await?;
     let mut local = SharedStorageManager::list_agent_app_records(remote, target_user).await?;
     // Optional companion failures must not make the normal library unavailable.
     match super::runtime_manager::apps(remote, target_user).await {

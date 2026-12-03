@@ -629,6 +629,8 @@ unsafe extern "C" {
     pub fn nl_runtime_request_stop(runtime: *mut nl_runtime_t) -> nl_result_t;
     pub fn nl_runtime_attach_surface(runtime: *mut nl_runtime_t, surface: *const nl_surface_descriptor_t) -> nl_result_t;
     pub fn nl_runtime_detach_surface(runtime: *mut nl_runtime_t) -> nl_result_t;
+    #[cfg(target_os = "linux")]
+    pub fn nl_runtime_resize_surface(runtime: *mut nl_runtime_t, surface: *const nl_surface_descriptor_t) -> nl_result_t;
     pub fn nl_runtime_poll_event(runtime: *mut nl_runtime_t, output: *mut nl_event_t) -> nl_result_t;
     pub fn nl_runtime_read_stats(runtime: *mut nl_runtime_t, output: *mut nl_stats_t) -> nl_result_t;
     pub fn nl_runtime_read_performance(runtime: *mut nl_runtime_t, output: *mut nl_performance_stats_t);

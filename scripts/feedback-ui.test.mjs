@@ -793,7 +793,7 @@ test('actual server picker keeps Vast sort/filter and selection separate from co
     'src/components/ui/AIPromptHelper.tsx': { AIPromptHelper: () => null },
     'src/prompts/appPrompts.ts': { APP_PROMPTS: {} },
     'src/features/feedback/MachineReviewsModal.tsx': { MachineReviewsModal: () => null },
-    'src/features/feedback/feedbackStore.ts': { useFeedbackStore: (selector) => selector({ retryReads: () => {} }) },
+    'src/features/feedback/feedbackStore.ts': { useFeedbackStore: (selector) => selector({ status: { rentalEnrollment: 'ready' }, retryReads: () => {} }) },
     'src/features/feedback/useFeedbackSummaries.ts': { useFeedbackSummaries: () => feedback },
   }, { window: { addEventListener() {}, removeEventListener() {} } });
   const cards = () => picker.nodes().filter((node) => node.props.offer && node.props.onReviews);

@@ -1,5 +1,6 @@
 import { translate, translateSource } from "../../lib/i18n";
 import { useMemo, useState } from "react";
+import { trackDockerAllocation, useDockerProvisioning } from "../provisioning/dockerProvisioning";
 import { AIPromptHelper } from "../../components/ui/AIPromptHelper";
 import { APP_PROMPTS } from "../../prompts/appPrompts";
 import { useNavigate } from "react-router-dom";
@@ -219,7 +220,7 @@ export function DashboardScreen({
   onUploadPathsToInstance,
 }: Props) {
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [dockerTestRental, setDockerTestRental] = useState<string | null>(null);
+  const dockerAllocating = useDockerProvisioning((state) => state.allocation?.phase === "allocating");
   const [availableOfferCountries, setAvailableOfferCountries] = useState<
     OfferCountryAvailability[]
   >([]);
@@ -254,6 +255,7 @@ export function DashboardScreen({
     }
   };
   const showDashboardGuidance = !appState.hasCompletedGuidedSetup;
+
   const displayInstance = rentedInstances.find(
     (instance) => instance.instanceId === displayInstanceId,
   );
@@ -333,6 +335,10 @@ export function DashboardScreen({
   }
 
   async function handleResumeProvisioning(instanceId: number) {
+    if (rentedInstances.some((instance) => instance.instanceId === instanceId && instance.executionBackend === "docker")) {
+      navigate("/provisioning", { state: { backend: "docker", instanceId: String(instanceId), checkViaSsh: true } });
+      return;
+    }
     const mode = await onResumeProvisioningExisting(instanceId);
     if (mode === "provisioning") {
       navigate("/provisioning");
@@ -341,6 +347,13 @@ export function DashboardScreen({
 
 
   async function handlePlayEmbedded(instanceId: number) {
+    const instance = rentedInstances.find((rental) => rental.instanceId === instanceId);
+    if (instance?.executionBackend === "docker") {
+      if (instance.status.trim().toLowerCase() === "running" && instance.embeddedMoonlightPaired === true) {
+        await onStartPlayExisting(instanceId);
+      }
+      return;
+    }
     await onSetEmbeddedMoonlightPipelineEnabled(instanceId, true);
     await onLoadEmbeddedMoonlightStatus(instanceId);
     const mode = await onStartPlayExisting(instanceId);
@@ -688,11 +701,7 @@ export function DashboardScreen({
             </div>
 
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {dockerTestRental && (
-                <p role="status" className="col-span-full text-[#9ad9ff]">
-                  {translate("offers.docker.created", { instanceId: dockerTestRental })}
-                </p>
-              )}
+
               {rentedInstances.map((instance) => (
                 (() => {
                   const rawStatus = instance.status.toLowerCase();
@@ -704,9 +713,14 @@ export function DashboardScreen({
                   className={`border-2 ${isInactive ? "border-[#9a6536] bg-[#211a1a]" : "border-[#3a4068]"}`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <h4 className="font-display text-[11px] text-white">
-                      {instance.label}
-                    </h4>
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <h4 className="break-all font-display text-[11px] text-white">{instance.label}</h4>
+                      {instance.executionBackend && (
+                        <span className="border border-neon-cyan/50 bg-neon-cyan/10 px-1.5 py-0.5 text-[10px] text-neon-cyan">
+                          {instance.executionBackend === "docker" ? translate("runtime.docker") : translate("runtime.kvm")}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-2">
                       {!(isActive && instance.executionBackend === "docker") && (
                         <StatusPill state={isInactive ? "Inactive" : isActive && instance.executionBackend === "kvm" ? "Ready" : "Waiting for instance"} />
@@ -753,11 +767,9 @@ export function DashboardScreen({
                     <p>{translate("generated.4728386bbdc046f4")} {instance.gpuName}</p>
                     <p>{translate("generated.2057beebaff849ee")} {instance.sshHost || "pending"}</p>
                   </div>
-                  <p className="mt-2 text-sm text-[#bfd3ee]">
-                    {instance.executionBackend === "kvm" ? translate("runtime.kvm")
-                      : instance.executionBackend === "docker" ? translate("runtime.docker.unqualified")
-                        : translate("runtime.backend.unconfirmed")}
-                  </p>
+                  {instance.executionBackend !== "kvm" && !(instance.executionBackend === "docker" && instance.embeddedMoonlightPaired === true) && <p className="mt-2 text-sm text-[#bfd3ee]">
+                    {instance.executionBackend === "docker" ? translate("runtime.docker.unqualified") : translate("runtime.backend.unconfirmed")}
+                  </p>}
                   {isInactive && (
                     <div className="mt-3 border border-[#9a6536]/70 bg-[#3a2518]/70 px-3 py-2 text-sm text-[#ffd3a3]">
                       <strong className="uppercase tracking-wide">{translate("generated.25d176847e116da8")}</strong>
@@ -1048,7 +1060,7 @@ export function DashboardScreen({
         searchingOffers={searchingOffers}
         offersPage={offersPage}
         offersHasNextPage={offersHasNextPage}
-        busy={busy}
+        busy={busy || dockerAllocating}
         onSearchOffers={onSearchOffers}
         onNextPage={onNextOffersPage}
         onPreviousPage={onPreviousOffersPage}
@@ -1063,12 +1075,11 @@ export function DashboardScreen({
           await onStartPlay();
           navigate("/provisioning");
         }}
-        onDockerTestRented={(instanceId) => {
-          setDockerTestRental(instanceId);
+        onDockerTestRent={(request) => {
+          trackDockerAllocation(request);
           setPickerOpen(false);
-          void onLoadRentedInstances({ background: true });
+          navigate("/provisioning", { state: { backend: "docker", checkViaSsh: true } });
         }}
-        onRefreshRentals={() => onLoadRentedInstances({ background: true })}
         onUpdateServerPreferences={onSaveServerPreferences}
       />
 
@@ -1155,6 +1166,10 @@ export function DashboardScreen({
         <LaunchLibraryModal
           instanceId={launchLibraryInstance.instanceId}
           instanceLabel={launchLibraryInstance.label}
+          launchPcAvailable={launchLibraryInstance.executionBackend === "kvm" ? undefined :
+            launchLibraryInstance.executionBackend === "docker" &&
+            launchLibraryInstance.status.trim().toLowerCase() === "running" &&
+            launchLibraryInstance.embeddedMoonlightPaired === true}
           library={launchLibrary}
           loading={launchLibraryLoading}
           job={launchSoftwareJob}
@@ -1167,6 +1182,7 @@ export function DashboardScreen({
           onPollJob={onPollLaunchSoftwareJob}
           onLoadArtwork={onLoadSoftwareArtwork}
           onClose={handleCloseLaunchLibrary}
+          onCancelLibraryRead={onClearLaunchLibrary}
         />
       ) : null}
 

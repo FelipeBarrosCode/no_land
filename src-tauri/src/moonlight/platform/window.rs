@@ -79,9 +79,11 @@ pub fn create_or_reuse_stream_window<R: Runtime>(
         app.state::<StreamWindowCloseState>().reset();
         let _ = window.set_fullscreen(false);
         let _ = window.set_title(title);
-        window
-            .hide()
-            .map_err(|error| MoonlightError::Native(error.to_string()))?;
+        // GTK must map the window before Wayland exposes its native surface.
+        #[cfg(target_os = "linux")]
+        window.show().map_err(|error| MoonlightError::Native(error.to_string()))?;
+        #[cfg(not(target_os = "linux"))]
+        window.hide().map_err(|error| MoonlightError::Native(error.to_string()))?;
         return Ok(window);
     }
 
@@ -91,7 +93,9 @@ pub fn create_or_reuse_stream_window<R: Runtime>(
         .inner_size(width as f64, height as f64)
         .resizable(true)
         .decorations(cfg!(target_os = "macos"))
-        .visible(false);
+        // A hidden GTK window may not have a GdkWindow/wl_surface yet. Input
+        // installation and renderer attachment both need it before stream start.
+        .visible(cfg!(target_os = "linux"));
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::utils::TitleBarStyle::Overlay)
@@ -101,7 +105,82 @@ pub fn create_or_reuse_stream_window<R: Runtime>(
     let window = builder
         .build()
         .map_err(|error| MoonlightError::Native(error.to_string()))?;
+    #[cfg(target_os = "linux")]
+    track_linux_surface_size(&window);
     Ok(window)
+}
+
+// Fullscreen is requested after the initial surface attachment. Keep the native
+// render rectangle in sync with GTK's actual allocation, not the stream size.
+#[cfg(target_os = "linux")]
+fn track_linux_surface_size<R: Runtime>(window: &Window<R>) {
+    let (updates, mut pending) = tokio::sync::watch::channel(None);
+    // Bind to this window instance, never a later window with the same label.
+    let event_window = window.clone();
+    let alive = std::sync::Arc::new(AtomicBool::new(true));
+    let event_alive = alive.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            if !event_alive.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(manager) =
+                event_window.try_state::<crate::moonlight::composition::MoonlightManager>()
+            else {
+                return;
+            };
+            // Capture the lease before resolving geometry, not later in the worker.
+            let Some(attachment) = manager.runtime.surface_attachment() else {
+                return;
+            };
+            match stream_window_surface_descriptor(&event_window) {
+                Ok(mut surface) if attachment.matches(&surface) => {
+                    // The event carries the new physical allocation; querying
+                    // inner_size during dispatch may still return the old one.
+                    let size = match event {
+                        tauri::WindowEvent::Resized(size) => size,
+                        tauri::WindowEvent::ScaleFactorChanged { new_inner_size, .. } => new_inner_size,
+                        _ => unreachable!(),
+                    };
+                    surface.width = size.width;
+                    surface.height = size.height;
+                    if surface.width == 0 || surface.height == 0 {
+                        return;
+                    }
+                    updates.send_replace(Some((attachment.epoch, surface)));
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("[moonlight-window] resize surface unavailable: {error}"),
+            }
+        }
+        tauri::WindowEvent::Destroyed => {
+            event_alive.store(false, Ordering::SeqCst);
+            updates.send_replace(None);
+        }
+        _ => {}
+    });
+
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        // Coalesce geometry updates; only the actor may validate the attachment
+        // lease and resize. A resize must never establish an attachment.
+        while pending.changed().await.is_ok() {
+            let Some((epoch, surface)) = pending.borrow_and_update().clone() else {
+                break;
+            };
+            let Some(manager) = app.try_state::<crate::moonlight::composition::MoonlightManager>()
+            else {
+                continue;
+            };
+            if let Err(error) = manager
+                .runtime
+                .resize_surface(epoch, surface, alive.clone())
+                .await
+            {
+                eprintln!("[moonlight-window] failed to resize stream surface: {error}");
+            }
+        }
+    });
 }
 
 pub fn close_stream_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), MoonlightError> {
@@ -128,11 +207,11 @@ pub fn stream_window_surface_descriptor<R: Runtime>(
         .map_err(|error| MoonlightError::Native(error.to_string()))? as f32;
     let raw_window = window
         .window_handle()
-        .map_err(|error| MoonlightError::Native(error.to_string()))?
+        .map_err(|error| MoonlightError::Native(format!("stream window surface unavailable: {error}")))?
         .as_raw();
     let raw_display = window
         .display_handle()
-        .map_err(|error| MoonlightError::Native(error.to_string()))?
+        .map_err(|error| MoonlightError::Native(format!("stream display handle unavailable: {error}")))?
         .as_raw();
 
     surface_descriptor_from_raw_handles(

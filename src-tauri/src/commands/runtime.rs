@@ -7,11 +7,30 @@ use crate::{
 };
 use tauri::State;
 
+async fn require_portable_runtime_backend(
+    context: &AppContext,
+    instance_id: u64,
+) -> Result<(), AppError> {
+    let state = context.load_state().await;
+    // Match SSH target resolution: a tracked server takes precedence even if
+    // its backend is unknown. Never replace unknown metadata with active KVM.
+    let backend = state.provisioned_servers.iter()
+        .find(|server| server.instance_id == instance_id)
+        .map(|server| server.execution_backend)
+        .unwrap_or_else(|| {
+            (state.instance.instance_id == Some(instance_id))
+                .then_some(state.instance.execution_backend)
+                .flatten()
+        });
+    super::connection::require_kvm_backend(backend, instance_id, "Portable runtime operations")
+}
+
 #[tauri::command]
 pub async fn get_instance_runtime_status(
     instance_id: u64,
     context: State<'_, AppContext>,
 ) -> Result<RuntimeStatus, FrontendError> {
+    require_portable_runtime_backend(context.inner(), instance_id).await?;
     let remote = super::build_remote_exec_for_instance(context.inner(), instance_id).await?;
     Ok(runtime_manager::status(&remote, &context.config.audio_target_user).await?)
 }
@@ -25,12 +44,14 @@ pub async fn instance_runtime_action(
     artifact_sha256: Option<String>,
     context: State<'_, AppContext>,
 ) -> Result<serde_json::Value, FrontendError> {
+    require_portable_runtime_backend(context.inner(), instance_id).await?;
     let _action = crate::services::instance_lifecycle::InstanceLifecycleService::begin_action(
         context.inner(),
         instance_id,
         "runtime action",
     )
     .await?;
+    require_portable_runtime_backend(context.inner(), instance_id).await?;
     let remote = super::build_remote_exec_for_instance(context.inner(), instance_id).await?;
     let user = &context.config.audio_target_user;
     // Retained as a wire-compatible argument for older preview clients. Standard

@@ -16,6 +16,7 @@ interface LaunchPcCardProps {
 
 interface SoftwareLaunchCardProps {
   item: LaunchLibraryItem;
+  catalogReadOnly?: boolean;
   artwork: SoftwareArtworkResult | undefined;
   artworkLoading: boolean;
   job: LaunchSoftwareJob | null;
@@ -127,6 +128,7 @@ export function LaunchPcCard({ available, disabled, onLaunch }: LaunchPcCardProp
 
 export function SoftwareLaunchCard({
   item,
+  catalogReadOnly = false,
   artwork,
   artworkLoading,
   job,
@@ -141,26 +143,28 @@ export function SoftwareLaunchCard({
 
   useEffect(() => {
     setImageFailed(false);
-    if (!artwork && !artworkLoading && requestedArtwork !== artworkName) {
+    if (!catalogReadOnly && !artwork && !artworkLoading && requestedArtwork !== artworkName) {
       setRequestedArtwork(artworkName);
       void onLoadArtwork(artworkName);
     }
-  }, [artwork, artworkLoading, artworkName, onLoadArtwork, requestedArtwork]);
+  }, [catalogReadOnly, artwork, artworkLoading, artworkName, onLoadArtwork, requestedArtwork]);
 
-  const active = launching || job !== null;
-  const failed = job ? isFailedLaunchJob(job) : false;
+  const active = !catalogReadOnly && (launching || job !== null);
+  const failed = !catalogReadOnly && job ? isFailedLaunchJob(job) : false;
   const progress = job ? jobProgress(job) : 0;
-  const statusText = launching
-    ? "Starting launch…"
-    : job
-      ? job.error || job.message || job.status
-      : targetStatus(item);
+  const statusText = catalogReadOnly
+    ? "Not checked on this rental"
+    : launching
+      ? "Starting launch…"
+      : job
+        ? job.error || job.message || job.status
+        : targetStatus(item);
 
   return (
     <button
       type="button"
       className={cardClassName}
-      disabled={disabled || !item.launchable}
+      disabled={catalogReadOnly || disabled || !item.launchable}
       onClick={onLaunch}
     >
       <div className="relative h-32 shrink-0 overflow-hidden border-b border-[#354269] bg-[linear-gradient(135deg,_#111a38,_#1b2948_48%,_#0a0e1f)]">
@@ -185,14 +189,14 @@ export function SoftwareLaunchCard({
 
       <div className="flex flex-1 flex-col p-4">
         <div className="flex flex-wrap gap-2">
-          {item.installed ? <Badge>{"Detected on this PC"}</Badge> : null}
+          {!catalogReadOnly && item.installed ? <Badge>{"Detected on this PC"}</Badge> : null}
           {item.inSharedStorage ? <Badge>{translate("generated.7d6d3b3158b0ee5f")}</Badge> : null}
-          {item.restoreRequired ? <Badge tone="amber">{translate("generated.0d020c02b73983d3")}</Badge> : null}
+          {!catalogReadOnly && item.restoreRequired ? <Badge tone="amber">{translate("generated.0d020c02b73983d3")}</Badge> : null}
         </div>
 
         <h3 className="mt-4 font-display text-base text-white">{item.displayName}</h3>
         <p className="mt-2 text-xs uppercase tracking-wider text-[#7890ae]">
-          {item.launchMethod || "Detected software"}
+          {catalogReadOnly ? "Catalog metadata" : item.launchMethod || "Detected software"}
         </p>
 
         {item.sourceLabels.length > 0 ? (
@@ -211,12 +215,12 @@ export function SoftwareLaunchCard({
               role="status"
               className={clsx(
                 "break-words font-display text-[10px] uppercase tracking-[0.1em]",
-                failed ? "text-red-300" : active ? "text-neon-cyan" : item.launchable ? "text-neon-lime" : "text-[#7890ae]",
+                failed ? "text-red-300" : active ? "text-neon-cyan" : !catalogReadOnly && item.launchable ? "text-neon-lime" : "text-[#7890ae]",
               )}
             >
               {statusText}
             </p>
-            {job?.streamStarted ? <span className="text-xs text-neon-lime">{translate("generated.a951c5945635e2d3")}</span> : null}
+            {!catalogReadOnly && job?.streamStarted ? <span className="text-xs text-neon-lime">{translate("generated.a951c5945635e2d3")}</span> : null}
           </div>
 
           {active ? (

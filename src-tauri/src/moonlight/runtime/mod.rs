@@ -38,10 +38,44 @@ pub struct NativeStartRequest {
     pub session_generation: u64,
 }
 
+/// Native-only transport metadata; never inferred from the GameStream address
+/// or persisted as a user preference. Default preserves the existing KVM path.
+#[derive(Debug, Clone, Default)]
+pub enum StreamTransportProfile {
+    #[default]
+    Default,
+    DockerQuic(DockerQuicTransportProfile),
+}
+
+#[derive(Debug, Clone)]
+pub struct DockerQuicTransportProfile {
+    relay_generation: uuid::Uuid,
+    loopback: std::net::Ipv4Addr,
+    start_claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+const DOCKER_FRESH_TRANSPORT_REQUIRED: &str =
+    "Docker streaming requires a fresh authenticated relay for another connection. Native auto-reconnect is disabled because the existing relay pins UDP source ports. Start Play again.";
+
+impl StreamTransportProfile {
+    pub(crate) fn docker_quic(relay_generation: uuid::Uuid, loopback: std::net::Ipv4Addr) -> Self {
+        Self::DockerQuic(DockerQuicTransportProfile {
+            relay_generation,
+            loopback,
+            start_claimed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    fn requires_fresh_transport(&self) -> bool {
+        matches!(self, Self::DockerQuic(_))
+    }
+}
+
 #[derive(Debug)]
 pub enum RuntimeCommand {
     Start {
         request: NativeStartRequest,
+        transport_profile: StreamTransportProfile,
         response: oneshot::Sender<Result<(), MoonlightError>>,
     },
     Stop {
@@ -55,6 +89,13 @@ pub enum RuntimeCommand {
         response: oneshot::Sender<Result<(), MoonlightError>>,
     },
     DetachSurface {
+        response: oneshot::Sender<Result<(), MoonlightError>>,
+    },
+    #[cfg(target_os = "linux")]
+    ResizeSurface {
+        epoch: u64,
+        surface: NativeSurfaceDescriptor,
+        window_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
         response: oneshot::Sender<Result<(), MoonlightError>>,
     },
     SendRelativeMouse {
@@ -223,21 +264,53 @@ pub struct RuntimeEventMessage {
     pub message: String,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub struct SurfaceAttachment {
+    pub epoch: u64,
+    surface: NativeSurfaceDescriptor,
+}
+
+#[cfg(target_os = "linux")]
+impl SurfaceAttachment {
+    pub fn matches(&self, surface: &NativeSurfaceDescriptor) -> bool {
+        self.surface.surface_type == surface.surface_type
+            && self.surface.window_handle == surface.window_handle
+            && self.surface.display_handle == surface.display_handle
+    }
+}
+
 #[derive(Clone)]
 pub struct MoonlightRuntimeHandle {
     commands: mpsc::Sender<RuntimeCommand>,
+    #[cfg(target_os = "linux")]
+    surface_attachment: watch::Receiver<Option<SurfaceAttachment>>,
     state: watch::Receiver<SessionState>,
     statistics: watch::Receiver<RuntimeStatistics>,
     latest_event: watch::Receiver<Option<RuntimeEventMessage>>,
     events: broadcast::Sender<RuntimeEventMessage>,
+    // Intent metadata: an explicit stop must cancel command-level reconnect even
+    // when the actor is already Idle and emits no new native event.
+    stop_requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MoonlightRuntimeHandle {
     pub async fn start(&self, request: NativeStartRequest) -> Result<(), MoonlightError> {
+        self.start_with_transport(request, StreamTransportProfile::Default).await
+    }
+
+    /// Docker callers must pass the profile returned with their freshly prepared
+    /// relay. Clones share a one-start claim, including after a failed start.
+    pub async fn start_with_transport(
+        &self,
+        request: NativeStartRequest,
+        transport_profile: StreamTransportProfile,
+    ) -> Result<(), MoonlightError> {
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(RuntimeCommand::Start {
                 request,
+                transport_profile,
                 response: tx,
             })
             .await
@@ -247,7 +320,12 @@ impl MoonlightRuntimeHandle {
         })?
     }
 
+    pub fn stop_request_generation(&self) -> u64 {
+        self.stop_requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub async fn stop(&self) -> Result<(), MoonlightError> {
+        self.stop_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(RuntimeCommand::Stop { response: tx })
@@ -272,6 +350,33 @@ impl MoonlightRuntimeHandle {
             .map_err(|_| MoonlightError::Persistence("runtime actor is unavailable".to_string()))?;
         rx.await.map_err(|_| {
             MoonlightError::Persistence("runtime actor dropped attach surface response".to_string())
+        })?
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn surface_attachment(&self) -> Option<SurfaceAttachment> {
+        self.surface_attachment.borrow().clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn resize_surface(
+        &self,
+        epoch: u64,
+        surface: NativeSurfaceDescriptor,
+        window_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), MoonlightError> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(RuntimeCommand::ResizeSurface {
+                epoch,
+                surface,
+                window_alive,
+                response: tx,
+            })
+            .await
+            .map_err(|_| MoonlightError::Persistence("runtime actor is unavailable".to_string()))?;
+        rx.await.map_err(|_| {
+            MoonlightError::Persistence("runtime actor dropped resize response".to_string())
         })?
     }
 
@@ -735,6 +840,13 @@ impl NativeRuntime {
         let native_surface = surface.to_native();
         let result = unsafe { native::nl_runtime_attach_surface(self.raw, &native_surface) };
         map_native_result(result, "nl_runtime_attach_surface")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resize_surface(&mut self, surface: &NativeSurfaceDescriptor) -> Result<(), MoonlightError> {
+        let native_surface = surface.to_native();
+        let result = unsafe { native::nl_runtime_resize_surface(self.raw, &native_surface) };
+        map_native_result(result, "nl_runtime_resize_surface")
     }
 
     fn detach_surface(&mut self) -> Result<(), MoonlightError> {
@@ -1251,6 +1363,59 @@ fn prepare_packet_size_controller(
         );
     }
     controller
+}
+
+fn prepare_transport_packet_size_controller(
+    app_data_dir: &std::path::Path,
+    request: &mut NativeStartRequest,
+    transport_profile: &StreamTransportProfile,
+) -> Result<AdaptivePacketSizeController, MoonlightError> {
+    let StreamTransportProfile::DockerQuic(profile) = transport_profile else {
+        return Ok(prepare_packet_size_controller(app_data_dir, request));
+    };
+    if !profile.loopback.is_loopback()
+        || request.host_address.parse::<std::net::Ipv4Addr>().ok() != Some(profile.loopback)
+    {
+        return Err(MoonlightError::Validation(
+            "Docker transport profile does not match the prepared relay loopback address".into(),
+        ));
+    }
+
+    // Force remote semantics without raising either of the user's packet-size
+    // settings. Alignment rounds down, never up; unsupported tiny values fail.
+    let configured = resolve_remote_stream_config(&request.preferences);
+    let ceiling = noland_network_contracts::docker_stream::DOCKER_GAMESTREAM_PACKET_CEILING;
+    let packet_size = configured.packet_size
+        .min(request.preferences.network.packet_size)
+        .min(request.preferences.latency.remote_packet_size)
+        .min(ceiling);
+    let packet_size = packet_size - packet_size % 16;
+    if packet_size < crate::moonlight::adaptive_packet_size::MIN_PACKET_SIZE {
+        return Err(MoonlightError::Validation(
+            "Docker remote packet size must be at least 960 bytes; the transport will not increase a lower user setting".into(),
+        ));
+    }
+    if profile.start_claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(MoonlightError::Validation(DOCKER_FRESH_TRANSPORT_REQUIRED.into()));
+    }
+
+    apply_packet_size(request, RemoteStreamMode::ForceRemote, packet_size);
+    request.preferences.network.packet_size = packet_size;
+    request.preferences.latency.adaptive_packet_size_enabled = false;
+    request.preferences.latency.auto_reconnect_on_unexpected_termination = false;
+    request.preferences.reconnection.enabled = false;
+    tracing::info!(
+        relay_generation = %profile.relay_generation,
+        packet_size,
+        packet_ceiling = ceiling,
+        "Docker conservative transport profile: forced remote, no loopback MTU inference or adaptive sizing; native reconnect requires fresh Play"
+    );
+    Ok(AdaptivePacketSizeController::prepare_docker_quic(
+        app_data_dir,
+        &request.host_id,
+        &profile.relay_generation.to_string(),
+        packet_size,
+    ))
 }
 
 fn packet_size_observation(stats: &NativeStats) -> PacketSizeObservation {
@@ -1785,12 +1950,17 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
     });
     let (latest_event_tx, latest_event_rx) = watch::channel::<Option<RuntimeEventMessage>>(None);
     let (event_tx, _) = broadcast::channel::<RuntimeEventMessage>(128);
+    #[cfg(target_os = "linux")]
+    let (surface_tx, surface_rx) = watch::channel::<Option<SurfaceAttachment>>(None);
     let handle = MoonlightRuntimeHandle {
         commands: command_tx.clone(),
+        #[cfg(target_os = "linux")]
+        surface_attachment: surface_rx,
         state: state_rx,
         statistics: stats_rx,
         latest_event: latest_event_rx,
         events: event_tx.clone(),
+        stop_requests: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
 
     tauri::async_runtime::spawn(async move {
@@ -1807,11 +1977,14 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
             NativeRuntime::version_string()
         );
 
+        #[cfg(target_os = "linux")]
+        let mut surface_epoch = 0_u64;
         let mut state = SessionState::Idle;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut last_video_frame_count = 0_u64;
         let mut last_video_progress_at = Instant::now();
         let mut active_request: Option<NativeStartRequest> = None;
+        let mut active_transport_profile = StreamTransportProfile::Default;
         let mut desired_running = false;
         let mut active_generation = 0_u64;
         let mut unexpected_reconnect_attempted = false;
@@ -1827,7 +2000,7 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                     let mut failure_reconnect_requested = false;
                     let mut terminal_cleanup_requested = false;
                     if let Ok(native_events) = native_runtime.drain_events() {
-                        for event in native_events {
+                        for mut event in native_events {
                             if event.session_generation != 0
                                 && event.session_generation != active_generation
                             {
@@ -1856,7 +2029,15 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                                 continue;
                             }
 
-                            let should_reconnect = should_auto_reconnect(
+                            if active_transport_profile.requires_fresh_transport()
+                                && desired_running
+                                && ((event.kind == native::nl_event_kind_NL_EVENT_TERMINATED && event.code != 0)
+                                    || event.kind == native::nl_event_kind_NL_EVENT_STAGE_FAILED)
+                            {
+                                event.message = format!("{}; {DOCKER_FRESH_TRANSPORT_REQUIRED}", event.message);
+                            }
+                            let should_reconnect = !active_transport_profile.requires_fresh_transport()
+                                && should_auto_reconnect(
                                 &state,
                                 &event,
                                 desired_running,
@@ -1967,8 +2148,11 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                                 kind: "error".to_string(),
                                 code: -4100,
                                 session_generation: active_generation,
-                                message: "Video frames stopped arriving for 10 seconds. Ending stream."
-                                    .to_string(),
+                                message: if active_transport_profile.requires_fresh_transport() {
+                                    format!("Video frames stopped arriving for 10 seconds. Ending stream. {DOCKER_FRESH_TRANSPORT_REQUIRED}")
+                                } else {
+                                    "Video frames stopped arriving for 10 seconds. Ending stream.".to_string()
+                                },
                             };
                             let _ = latest_event_tx.send(Some(payload.clone()));
                             let _ = event_tx.send(payload);
@@ -2049,13 +2233,15 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                 maybe_command = command_rx.recv() => {
                     let Some(command) = maybe_command else { break; };
                     match command {
-                        RuntimeCommand::Start { mut request, response } => {
+                        RuntimeCommand::Start { mut request, transport_profile, response } => {
                             let result = (|| -> Result<(), MoonlightError> {
                                 let (preparing_state, next_generation) =
                                     next_external_generation(&state, active_generation)?;
-                                let controller =
-                                    prepare_packet_size_controller(&app_data_dir, &mut request);
+                                let controller = prepare_transport_packet_size_controller(
+                                    &app_data_dir, &mut request, &transport_profile,
+                                )?;
 
+                                active_transport_profile = transport_profile;
                                 state = preparing_state;
                                 active_generation = next_generation;
                                 request.session_generation = active_generation;
@@ -2174,11 +2360,38 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                             let _ = response.send(result);
                         }
                         RuntimeCommand::AttachSurface { surface, response } => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                // Every attachment is a new lease, even for the same native window.
+                                surface_tx.send_replace(None);
+                                surface_epoch = surface_epoch.checked_add(1).expect("surface epoch exhausted");
+                            }
                             let result = native_runtime.attach_surface(&surface);
+                            #[cfg(target_os = "linux")]
+                            if result.is_ok() {
+                                surface_tx.send_replace(Some(SurfaceAttachment { epoch: surface_epoch, surface }));
+                            }
                             let _ = response.send(result);
                         }
                         RuntimeCommand::DetachSurface { response } => {
+                            #[cfg(target_os = "linux")]
+                            surface_tx.send_replace(None);
                             let result = native_runtime.detach_surface();
+                            let _ = response.send(result);
+                        }
+                        #[cfg(target_os = "linux")]
+                        RuntimeCommand::ResizeSurface { epoch, surface, window_alive, response } => {
+                            // Validate at consumption, not just before enqueueing: a detach or
+                            // replacement may have overtaken this coalesced window event.
+                            let valid = window_alive.load(std::sync::atomic::Ordering::SeqCst)
+                                && surface_tx.borrow().as_ref().is_some_and(|attachment| {
+                                    attachment.epoch == epoch && attachment.matches(&surface)
+                                });
+                            let result = if valid {
+                                native_runtime.resize_surface(&surface)
+                            } else {
+                                Ok(())
+                            };
                             let _ = response.send(result);
                         }
                         RuntimeCommand::SendRelativeMouse { delta_x, delta_y, response } => {

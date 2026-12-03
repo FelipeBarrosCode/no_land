@@ -93,56 +93,142 @@ test('storage allocation uses the selected card capacity without rounding above 
   }
   for (const input of ['30', '50', '80']) assert.equal(storage.isValidStorageAllocation(input, 80), true);
   assert.equal(storage.isValidStorageAllocation('30', 29), false);
+  assert.equal(storage.isValidStorageAllocation('31', 80, 32), false);
+  assert.equal(storage.isValidStorageAllocation('32', 80, 32), true);
 });
 
-test('Docker preview only requests a paid allocation after explicit confirmation, once', async () => {
+test('Docker and KVM share the card and confirmation but only submit to their own backend', async () => {
   const calls = [];
   const hooks = [];
   const renderedRentals = [];
-  const quotes = {
-    quoteId: 'quote', templateHash: 'template', launchMode: 'jupyter', storageGb: 100,
-    coverage: { partitions: [] }, offers: [{ hourlyMicrousd: 185_000, offer: { candidateKey: 'vast:docker:42:on-demand', gpuName: 'GPU 42' } }],
-  };
+  let openedProvisioning = false;
+  const candidate = (executionBackend, id = 42) => ({ executionBackend, candidateKey: `vast:${executionBackend}:${id}:on-demand`,
+    gpuName: `GPU ${id}`, hourlyPrice: 0.185, gpuRamMb: 8192, reliability: 0.98, availableStorageGb: 200 });
+  const market = { marketId: 'market', storageGb: 100, minimumStorageGb: 32, totalOffers: 25, coverage: { partitions: [] } };
+  const quote = (storageGb) => ({ quoteId: `quote-${storageGb}`, storageGb, hourlyMicrousd: 185_000 + storageGb,
+    templateHash: 'template', launchMode: 'jupyter' });
+  const selectedCountries = [];
   let cursor = 0;
   let resolveRental;
+  let enrollment = 'required';
+  let dockerPage = 1;
+  let pricedStorage = 100;
+  let quoteRequest;
+  let preferredCountry = 'GLOBAL';
   function useState(initial) {
     const i = cursor++;
     if (!(i in hooks)) hooks[i] = initial;
     return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
   }
-  const { DockerOfferPreview } = compile(read('src/features/servers/DockerOfferPreview.tsx'), {
-    react: { useState, useRef: (current) => useState({ current })[0], useEffect: (run) => {
-      if (!hooks[cursor++]) { hooks[cursor - 1] = true; run(); }
+  const { ServerPickerModal } = compile(read('src/features/servers/ServerPickerModal.tsx'), {
+    react: { useState, useRef: (current) => useState({ current })[0], useMemo: (run) => run(), useEffect(run, deps) {
+      const i = cursor++;
+      if (!hooks[i] || deps.some((value, j) => !Object.is(value, hooks[i].deps[j]))) {
+        hooks[i]?.cleanup?.();
+        hooks[i] = { deps, cleanup: run() };
+      }
     } },
-    '../../components/ui/Button': { Button: 'button' }, '../../components/ui/Card': { Card: 'section' },
-    '../../lib/i18n': { translate: (key) => key },
+    '../../components/ui/Button': { Button: 'button' }, '../../components/ui/Card': { Card: 'article' },
+    '../../components/ui/ModalFrame': { ModalFrame: 'div', ModalBody: 'div' },
+    '../../components/ui/AIPromptHelper': { AIPromptHelper: 'span' },
+    '../../components/ui/Dropdown': { Dropdown: 'dropdown', DropdownOption: 'country-option' },
+    '../../prompts/appPrompts': { APP_PROMPTS: {} },
+    '../../lib/i18n': { translate: (key) => key, translateSource: (text) => text },
+    '../../lib/feedbackModel': { feedbackMachineId: () => null },
+    '../../lib/storageAllocation': storage,
+    '../feedback/MachineFeedback': { MachineFeedback: 'span' },
+    '../feedback/MachineReviewsModal': { MachineReviewsModal: 'div' },
+    '../feedback/FeedbackProgramModal': { FeedbackProgramModal: 'feedback-dialog' },
+    '../feedback/feedbackStore': { useFeedbackStore: (select) => select({ status: { rentalEnrollment: enrollment } }) },
+    '../feedback/useFeedbackSummaries': { useFeedbackSummaries: () => ({ summaries: {} }) },
+    './useDockerTestOffers': {
+      useDockerTestOffers: () => ({ available: true, page: dockerPage, setPage: (next) => { dockerPage = next; }, refresh() {},
+        market: { ...market, page: dockerPage, hasNextPage: dockerPage === 1,
+          offers: [{ hourlyMicrousd: 185_000, offer: candidate('docker', 41 + dockerPage) }] } }),
+      useDockerStorageQuote: (request) => {
+        quoteRequest = request;
+        const matched = request?.storageGb === pricedStorage;
+        return { quote: matched ? quote(pricedStorage) : null, loading: !!request && !matched };
+      },
+    },
     '../../lib/tauri': { invokeSafe: (command, payload) => {
+      if (command === 'list_market_country_codes') return Promise.resolve(['GB', 'IS', 'US']);
       calls.push({ command, payload });
-      return command === 'search_docker_test_offers' ? Promise.resolve(quotes) : new Promise((resolve) => { resolveRental = resolve; });
+      return new Promise((resolve) => { resolveRental = resolve; });
     } },
-  }, { window: { location: { protocol: 'http:', hostname: '127.0.0.1' }, setTimeout: (run) => run(), clearTimeout() {} } });
+  }, { window: { addEventListener() {}, removeEventListener() {} } });
   const render = () => {
     cursor = 0;
-    return DockerOfferPreview({ preferences: { dockerTemplateHash: 'template' }, busy: false,
-      onRented: (id) => renderedRentals.push(id), onRefreshRentals: async () => {} });
+    return ServerPickerModal({ open: true, offers: [candidate('kvm')], availableCountries: [], offersPage: 1,
+      serverPreferences: { dockerTemplateHash: 'template', storageGb: 100, geolocationCountryCode: preferredCountry }, busy: false,
+      onManualLocationSave: async () => {}, onUpdateServerPreferences: async ({ geolocationCountryCode }) => { preferredCountry = geolocationCountryCode; selectedCountries.push(geolocationCountryCode); },
+      onSearchOffers: async (page) => { assert.equal(page, 1); }, onSelectOffer: async (key, disk) => { calls.push({ key, disk }); },
+      onDockerTestRent: (request) => {
+        openedProvisioning = true;
+        void request.then((id) => renderedRentals.push(id));
+      } });
   };
-  function action(node, label) {
-    if (Array.isArray(node)) return node.map((child) => action(child, label)).find(Boolean);
-    if (node?.type === 'button' && node.props.children === label) return node.props.onClick;
-    return node?.props && action(node.props.children, label);
+  function find(node, predicate) {
+    if (Array.isArray(node)) return node.map((child) => find(child, predicate)).find(Boolean);
+    return predicate(node) ? node : node?.props && find(node.props.children, predicate);
   }
-  render();
+  const button = (tree, label) => find(tree, (node) => node?.type === 'button' && node.props.children === label).props;
+  const badge = (tree, label) => find(tree, (node) => node?.type === 'article' &&
+    find(node.props.children, (child) => child?.type === 'span' && child.props.children === label));
+  const review = 'generated.8187bebd12c29bf6';
+  const approve = 'offers.rental.confirm';
+  assert.ok(badge(render(), 'runtime.kvm'));
   await new Promise(setImmediate);
-  action(render(), 'offers.docker.rent')();
+  const dropdown = (tree) => find(tree, (node) => node?.type === 'dropdown');
+  assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'IS'));
+  dropdown(render()).props.onValueChange('IS');
+  await new Promise(setImmediate);
+  assert.deepEqual(selectedCountries, ['IS']);
+  button(render(), review).onClick();
+  assert.equal(button(render(), approve).disabled, true);
+  button(render(), approve).onClick();
+  assert.equal(calls.length, 0);
+  button(render(), 'feedback.program.review').onClick();
+  find(render(), (node) => node?.type === 'feedback-dialog').props.onClose();
+  enrollment = 'ready';
+  button(render(), approve).onClick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [{ key: 'vast:kvm:42:on-demand', disk: 100 }]);
+
+  button(render(), 'runtime.docker').onClick();
+  assert.ok(badge(render(), 'runtime.docker'));
+  assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'IS'));
+  const next = 'generated.6ead5dfdc11ef7da';
+  const previous = 'generated.8af9987aebfb5adf';
+  assert.equal(button(render(), next).disabled, false);
+  button(render(), next).onClick();
+  assert.equal(dockerPage, 2);
+  assert.equal(button(render(), next).disabled, true);
+  assert.equal(button(render(), previous).disabled, false);
+  button(render(), review).onClick();
   assert.equal(calls.length, 1);
-  const confirm = action(render(), 'offers.docker.confirm');
-  assert.equal(typeof confirm, 'function');
-  confirm();
-  confirm();
+  const volume = (tree) => find(tree, (node) => node?.type === 'input' && node.props['aria-describedby'] === 'storage-allocation-range').props;
+  assert.equal(volume(render()).min, 32);
+  assert.notEqual(volume(render()).readOnly, true);
+  volume(render()).onChange({ target: { value: '31' } });
+  assert.equal(button(render(), approve).disabled, true);
+  assert.equal(quoteRequest, null);
+  volume(render()).onChange({ target: { value: '150' } });
+  assert.equal(button(render(), approve).disabled, true);
+  assert.equal(quoteRequest.storageGb, 150);
+  assert.equal(quoteRequest.candidateKey, 'vast:docker:43:on-demand');
+  pricedStorage = 150;
+  const confirm = button(render(), approve);
+  assert.equal(confirm.disabled, false);
+  confirm.onClick();
+  confirm.onClick();
   assert.equal(calls.length, 2);
   assert.equal(calls[1].command, 'rent_docker_test_offer');
-  assert.equal(calls[1].payload.quoteId, 'quote');
-  assert.equal(calls[1].payload.candidateKey, 'vast:docker:42:on-demand');
+  assert.equal(calls[1].payload.quoteId, 'quote-150');
+  assert.equal(calls[1].payload.candidateKey, 'vast:docker:43:on-demand');
+  assert.equal(calls[1].payload.storageGb, undefined); // Native approval, not a client-supplied paid override.
+  assert.equal(openedProvisioning, true, 'open provisioning before the paid request settles');
+  assert.deepEqual(renderedRentals, []);
   resolveRental('81');
   await new Promise(setImmediate);
   assert.deepEqual(renderedRentals, ['81']);
@@ -288,9 +374,76 @@ test('stopped and unqualified rentals keep safe management actions but cannot la
     }
     assert.equal(buttons.at(-1).props.disabled, false, 'Destroy remains available for the rental');
   }
-  const docker = InstanceCardActions({ instance: { instanceId: 2, status: 'running', executionBackend: 'docker' } });
+  const resumed = [];
+  const docker = InstanceCardActions({ instance: { instanceId: 2, status: 'running', executionBackend: 'docker' },
+    onProvisioning: (id) => resumed.push(id) });
   const dockerActions = docker.props.children.slice(0, 3).flatMap((group) => group.props.children);
-  assert.deepEqual(Array.from(dockerActions, (action) => action.props.disabled), [true, true, false, false, true, true, false]);
+  assert.deepEqual(Array.from(dockerActions, (action) => action.props.disabled), [false, true, false, false, true, true, false]);
+  dockerActions[0].props.onClick();
+  assert.deepEqual(resumed, [2]);
+});
+
+test('Docker startup waits for the owned container and provider SSH metadata', () => {
+  const { dockerStartupState } = compile(read('src/features/provisioning/DockerProvisioningStatus.tsx'), {
+    '../../components/ui/Card': {}, '../../lib/backend': {}, '../../lib/i18n': {}, '../../lib/tauri': {}, './dockerProvisioning': {},
+  });
+  const rental = { executionBackend: 'docker', status: 'running', sshHost: 'provider-host', sshPort: 2222 };
+  assert.equal(dockerStartupState(undefined), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, status: 'loading' }), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, sshPort: 0 }), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, executionBackend: null }), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, executionBackend: 'kvm' }), 'unconfirmed');
+  assert.equal(dockerStartupState({ ...rental, status: 'exited' }), 'stopped');
+  assert.equal(dockerStartupState(rental), 'available');
+});
+
+test('Docker provisioning renders the sequential service and pairing pipeline without qualification gates', () => {
+  const source = read('src/features/provisioning/DockerProvisioningStatus.tsx');
+  const names = ['verifyRental', 'prepareContainer', 'prepareNvidia', 'installSunshine', 'installRelay',
+    'configureDesktop', 'startSunshine', 'startRelay', 'pairMoonlight', 'complete'];
+  function render(stage, result, id = '42') {
+    const states = [
+      { id: '42', rental: { executionBackend: 'docker', status: 'running', sshHost: 'host', sshPort: 22 } },
+      result, stage && { id: '42', name: stage },
+    ];
+    const { DockerProvisioningStatus } = compile(source, {
+      react: { useEffect() {}, useState: () => [states.shift(), () => {}] },
+      '../../components/ui/Card': { Card: 'card' }, '../../lib/backend': {},
+      '../../lib/i18n': { translate: (key) => key }, '../../lib/tauri': {},
+      './dockerProvisioning': { useDockerProvisioning: (select) => select({ allocation: null }) },
+    });
+    const nodes = [];
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (node?.props) { nodes.push(node); visit(node.props.children); }
+    }
+    visit(DockerProvisioningStatus({ ownedInstanceId: id, checkViaSsh: true }));
+    return nodes;
+  }
+  for (const [index, name] of names.entries()) {
+    for (const failed of [false, true]) {
+      const nodes = render(name, failed ? { id: '42', error: 'fixture failure' } : null);
+      const rows = nodes.filter((node) => node.type === 'li');
+      assert.deepEqual(rows.map((row) => row.props['data-stage']), names);
+      assert.deepEqual(rows.map((row) => row.props['data-status']), names.map((_, i) =>
+        i < index ? 'completed' : i === index ? (failed ? 'failed' : 'current') : 'pending'));
+      assert.equal(nodes.some((node) => node.props.children === 'provisioning.docker.installComplete'), false);
+      assert.equal(nodes.some((node) => node.type === 'button'), false);
+    }
+  }
+  const success = render('complete', { id: '42' });
+  assert.ok(success.filter((node) => node.type === 'li').every((row) => row.props['data-status'] === 'completed'));
+  assert.ok(success.some((node) => node.props.children === 'provisioning.docker.installComplete'));
+  assert.equal(render('complete', { id: '42' }, '43').some((node) => node.type === 'li'), false);
+  assert.equal(render(null, { id: '42', error: 'early failure' }).find((node) => node.type === 'li').props['data-status'], 'failed');
+  assert.doesNotMatch(source, /runtime\.docker\.unqualified|readiness|<Button|<button/);
+  const keys = [...source.matchAll(/"(provisioning\.docker\.[^"]+)"/g)].map((match) => match[1]);
+  for (const locale of ['en-US', 'pt-BR', 'es', 'fr', 'de', 'it', 'ja', 'ko', 'zh-CN']) {
+    const labels = JSON.parse(read(`src/locales/${locale}.json`));
+    for (const key of keys) assert.ok(labels[key], `${locale}: ${key}`);
+    assert.doesNotMatch(labels['provisioning.docker.installComplete'], /video|stream|stopped|not wired|test/i);
+    assert.match(labels['provisioning.docker.installComplete'], /QUIC.*authenticated.*pairing completed.*app list/);
+  }
 });
 
 const appSource = ts.createSourceFile('App.tsx', read('src/app/App.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
