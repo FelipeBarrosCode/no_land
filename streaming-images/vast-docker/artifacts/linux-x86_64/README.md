@@ -1,4 +1,4 @@
-# Patched Sunshine package for No Land Docker provisioning
+# Pinned Sunshine and relay artifacts for No Land Docker provisioning
 
 - File: `noland-sunshine-x11-fixed.deb`
 - Package: `noland-sunshine-x11`
@@ -11,6 +11,27 @@
 This is a copy of the existing approved local build, not a newly compiled package.
 The compiled No Land artifact descriptor already pins these exact bytes. It contains
 XTEST input support and NvFBC markers, assets, and no package maintainer hooks.
+
+## No Land QUIC relay
+
+- File: `noland-docker-relay-diagnostics` (the existing pinned filename).
+- Target: Linux x86-64, dynamically linked ELF64 executable.
+- Size: 5,670,432 bytes.
+- SHA-256: `66ea89e10a7d1385e49aabca7833be711d32eb7ae0cf67a4c4a3f8f1e6d9143d`.
+- Highest required GLIBC symbol version: 2.34; requires the glibc loader,
+  `libc.so.6`, `libm.so.6` and `libgcc_s.so.1` (not an Alpine/musl binary).
+- Remote installation: `/opt/noland/docker-relay/noland-docker-relay`.
+
+This is the approved precompiled relay, not a new build. Provision uploads verified
+bytes and installs the executable without compiling Rust on the rental. Later
+stages configure/start the authenticated relay. The same artifact is also the
+native desktop relay default on Linux x86-64 only, not Windows, macOS or ARM.
+
+For another checkout, stage both files in the debug-resolver directory below,
+or set `NOLAND_DOCKER_RELAY_ARTIFACT` to this binary's absolute path and
+`NOLAND_DOCKER_RELAY_SHA256` to its pin. Release packaging still requires explicit
+resource mappings; placing files in this tracked directory alone does not enable
+resource discovery. No live relay/network test was performed for this handoff.
 
 ## Use in provisioning
 
@@ -34,11 +55,11 @@ The package depends on `libc6 >= 2.38`, Ubuntu's t64 library names, and `libicu7
 It is not a universal Linux package and is not compatible with stock Ubuntu 22.04
 or 32-bit x86. Rental GPU driver/runtime access and the managed X11 environment
 are still required. PRoot Next is installed separately by provisioning; it does
-not make incompatible system libraries compatible. The QUIC relay remains a
-separate artifact.
+not make incompatible system libraries compatible. The QUIC relay is provided
+alongside the package as a separate artifact.
 
 No live rental installation or GPU/streaming test was performed when preparing this
 copy. Release No Land installers do not yet automatically bundle these artifacts;
-this approved package, checksum and README are tracked here for distribution.
+these approved artifacts, checksums and README are tracked here for distribution.
 The optional `dist/sunshine/` handoff copy remains ignored. Source, patch and build instructions remain under
 `streaming-images/vast-docker/`.
