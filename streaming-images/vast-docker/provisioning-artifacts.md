@@ -43,6 +43,31 @@ release provisioning is supported.
 | Patched Sunshine | `noland-sunshine-x11-fixed.deb` | `NOLAND_DOCKER_SUNSHINE_DEB` | `NOLAND_DOCKER_SUNSHINE_SHA256` |
 | Rental relay / Linux x86-64 desktop relay | `noland-docker-relay-diagnostics` | `NOLAND_DOCKER_RELAY_ARTIFACT` | `NOLAND_DOCKER_RELAY_SHA256` |
 
+## Prepared Sunshine package
+
+The approved Sunshine snapshot is an `amd64` Debian package, version
+`2026.516.143833+noland.1` (12,485,170 bytes). It targets **Ubuntu 24.04-compatible
+userspace**, not every x86-64 distribution: dependencies include `libc6 >= 2.38`,
+Ubuntu t64 library names, and `libicu74`. Stock Ubuntu 22.04 and 32-bit x86 are not
+supported by these bytes. Rental NVIDIA driver/runtime access is still required.
+
+The approved package, `SHA256SUMS` and README are tracked under
+`streaming-images/vast-docker/artifacts/linux-x86_64/`. An optional local handoff
+copy is at `dist/sunshine/noland-sunshine-x11-fixed.deb`; that output stays ignored.
+The original debug-resolver copy stays in `target/host-dev-tools/streaming-artifacts`
+under `src-tauri`. Provisioning does not scan either handoff directory automatically:
+on a fresh checkout, stage the tracked package in the debug-resolver location or
+select it with the complete explicit path/pin override. These copies reuse the
+approved build rather than compiling a new one.
+
+Provision uploads the verified package, checks its length/SHA-256 and `amd64`
+metadata remotely, then uses APT to install it and its runtime dependencies.
+There are no package maintainer hooks; subsequent managed provisioning stages
+configure/start Sunshine. **The rental does not compile Sunshine** and does not
+need a C++ compiler, CUDA toolkit or npm for this install. PRoot Next and the QUIC
+relay remain separate provisioning artifacts/stages. Local archive validation is
+not proof of successful installation or GPU streaming on a new rental.
+
 The project-owned snapshot pins are:
 
 ```text
@@ -65,7 +90,8 @@ computed hash of arbitrary local contents.
 
 ## Packaging contract and limits
 
-No binaries are embedded in Rust or added to Git. The default Tauri bundle config
+The approved Sunshine `.deb` is tracked in Git; it is not embedded in Rust.
+The default Tauri bundle config
 **does not currently ship these snapshots**. A packaging pipeline that explicitly
 approves them must stage the exact files and add resource mappings to these
 relative destinations, preserving all other bundle resources:
@@ -80,8 +106,9 @@ Use Tauri `bundle.resources` source-to-destination mappings rather than bundling
 a packaged sidecar manifest cannot silently change it. Target paths refer to the
 **Linux x86-64 artifact target**. The relay also serves as the desktop default only
 on that matching OS/architecture. No ARM rental artifact is supplied here.
-A fresh checkout must obtain the approved bytes separately; the resolver neither
-fetches nor rebuilds them.
+A fresh checkout includes the Sunshine package but must stage/select it as above;
+the approved relay must still be obtained separately. The resolver neither fetches
+nor rebuilds either artifact.
 
 Both provisioning artifact reads and the native desktop relay loader now share
 resolution. Linux x86-64 no longer needs artifact env vars for Provision or Play
