@@ -20,12 +20,13 @@ export function dockerStartupState(instance: RentedInstanceSummary | undefined) 
 }
 
 const stages: DockerProvisionStage[] = [
-  "verifyRental", "waitForSsh", "prepareContainer", "prepareNvidia", "installSunshine", "installRelay",
+  "verifyRental", "waitForSsh", "prepareContainer", "installCompatibilityRuntime", "prepareNvidia", "installSunshine", "installRelay",
   "configureDesktop", "startSunshine", "installDefaultApps", "startRelay", "pairMoonlight", "complete",
 ];
 const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh">, string> = {
   verifyRental: "provisioning.docker.probing",
   prepareContainer: "provisioning.docker.preparingTools",
+  installCompatibilityRuntime: "provisioning.docker.installCompatibilityRuntime",
   prepareNvidia: "provisioning.docker.prepareNvidia",
   installSunshine: "provisioning.docker.installSunshine",
   installRelay: "provisioning.docker.installRelay",
@@ -69,7 +70,8 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
   const active = dockerJobActive(job);
   const stopped = job?.status === "cancelled" || job?.status === "interrupted";
   const defaultAppsUnverified = job?.status === "succeeded" && !job.completedStages.includes("installDefaultApps");
-  const resuming = stopped || job?.status === "failed" || defaultAppsUnverified;
+  const compatibilityRuntimeUnverified = job?.status === "succeeded" && !job.completedStages.includes("installCompatibilityRuntime");
+  const resuming = stopped || job?.status === "failed" || defaultAppsUnverified || compatibilityRuntimeUnverified;
   const completed = new Set(job?.completedStages ?? []);
   const progress = Math.round((stages.filter((stage) => completed.has(stage)).length / stages.length) * 100);
   const mutationDisabled = !!requesting || busy || (!!rental && destroyingInstanceId === rental.instanceId);
@@ -126,6 +128,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
           </Button>
         )}
         {job?.status === "stopRequested" && <p role="status">{translateSource("Stop requested. Finishing the current bounded stage before stopping. The rental will not be destroyed.")}</p>}
+        <p className="text-sm text-[#ffd78a]">{translate("provisioning.docker.compatibilityDisclosure")}</p>
         {job?.status === "notStarted" && (
           <>
             <p>{translateSource("No provisioning job has started for this rental. Opening this page does not change the container.")}</p>
@@ -134,6 +137,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
             </Button>}
           </>
         )}
+        {compatibilityRuntimeUnverified && <p role="status">{translate("provisioning.docker.compatibilityRuntimeUnverified")}</p>}
         {defaultAppsUnverified && <p role="status">{translate("provisioning.docker.defaultAppsUnverified")}</p>}
         {resuming && job && (
           <>

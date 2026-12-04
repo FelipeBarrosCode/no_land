@@ -4,7 +4,7 @@ import { invokeSafe } from "../../lib/tauri";
 import { useAppStore } from "../../store/appStore";
 import { dockerRentalError } from "../servers/useDockerTestOffers";
 
-export type DockerProvisionStage = "verifyRental" | "waitForSsh" | "prepareContainer" | "prepareNvidia" | "installSunshine" | "installRelay" | "configureDesktop" | "startSunshine" | "installDefaultApps" | "startRelay" | "pairMoonlight" | "complete";
+export type DockerProvisionStage = "verifyRental" | "waitForSsh" | "prepareContainer" | "installCompatibilityRuntime" | "prepareNvidia" | "installSunshine" | "installRelay" | "configureDesktop" | "startSunshine" | "installDefaultApps" | "startRelay" | "pairMoonlight" | "complete";
 export type DockerJobStatus = "notStarted" | "running" | "stopRequested" | "cancelled" | "failed" | "interrupted" | "succeeded";
 export interface DockerProvisioningSnapshot {
   version: number;

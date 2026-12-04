@@ -32,6 +32,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import signal
 import shutil
 import stat
 import subprocess
@@ -774,112 +775,558 @@ def session_env(user, meta):
             'DBUS_SYSTEM_BUS_ADDRESS': 'unix:path=' + str(state / 'no-system-bus')}
 
 
-# Literal for AST-only extraction: run with python3 -I -c as the session uid/gid,
-# using session_env(user, meta), cwd='/', no extra groups, umask=0o077, timeout=15.
-# This repairs launchers/cache only; it does not execute startup or hashed workers.
-# Overrides are create-only except for the byte-exact prior Konsole repair.
-DESKTOP_LAUNCHER_REPAIR = r'''import itertools
+# Embedded, not imported from a sibling: the existing include_str!/stdin delivery
+# carries this helper too. No privileged service/hashed worker is wrapped.
+MANAGED_APP_RUNTIME = r'''"""Managed apps only. PRoot compatibility is NOT a security sandbox."""
+import contextlib
+import fcntl
+import hashlib
+import itertools
+import json
 import os
 from pathlib import Path
+import pwd
 import re
+import signal
+import socket
 import stat
 import subprocess
-import tempfile
+import sys
+import time
 
-if os.geteuid() == 0:
-    raise SystemExit('launcher repair requires the session user')
-applications = Path(os.environ['XDG_DATA_HOME']) / 'applications'
-if not applications.is_absolute():
-    raise SystemExit('launcher repair requires absolute XDG_DATA_HOME')
-# Only top-level installed launchers, never recursive or unbounded reads.
-with os.scandir('/usr/share/applications') as directory:
-    sources = list(itertools.islice(directory, 4097))
-if len(sources) > 4096:
-    raise SystemExit('too many installed launchers')
-for source in sorted(sources, key=lambda entry: entry.name):
-    if not source.name.endswith('.desktop'):
-        continue
-    target = applications / source.name
-    konsole = source.name == 'org.kde.konsole.desktop'
-    # All other overrides remain create-only. Konsole's sole upgrade exception
-    # is validated immediately before replacement below, never by existence alone.
-    if not konsole and (target.exists() or target.is_symlink()):
-        continue
+ROOT = Path('/opt/noland/runtime')
+HOME = ROOT / 'session'
+SELF = str(ROOT / 'managed-app-runtime.py')
+PROOT = '/opt/noland/tools/proot-next/proot'
+BWRAP = str(ROOT / 'app-compat/bwrap')
+PIN = 'e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f'
+PREFIX = '/usr/bin/python3 -I -B ' + SELF
+MARKER = 'X-Noland-PRoot=1'
+
+
+@contextlib.contextmanager
+def directory(path, create=False):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('unsafe_path')
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    walked = Path('/')
     try:
-        fd = os.open(source.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as input_file:
-            info = os.fstat(input_file.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
-                    info.st_mode & 0o022 or info.st_size > 262144):
-                continue
-            original = input_file.read(262145)
-    except OSError:
-        continue
-    if len(original) > 262144:
-        continue
-    # Strip only a bare leading vglrun before a simple unquoted executable;
-    # option-bearing/quoted wrappers are intentionally left alone. Byte-level
-    # editing preserves all other fields, action sections, arguments and CRLFs.
+        for part in path.parts[1:]:
+            walked = walked / part
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            owner = os.getuid() if walked == HOME or HOME in walked.parents else 0
+            if info.st_uid != owner or info.st_mode & 0o022:
+                raise ValueError('unsafe_path')
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read(fd, name, owner, limit=262144):
+    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(source, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or
+                info.st_mode & 0o7022 or info.st_nlink != 1 or info.st_size > limit):
+            raise ValueError('unsafe_path')
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError('size_limit')
+        return data
+
+
+def publish(fd, name, data, previous=None):
+    # Create-only except for byte-exact HEAD native overrides supplied by the
+    # migration recognizer. Never truncate an existing inode or follow symlinks.
+    temporary = '.noland-' + os.urandom(16).hex()
+    out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                  0o700, dir_fd=fd)
+    try:
+        with os.fdopen(out, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            return True
+        except FileExistsError:
+            current = read(fd, name, os.getuid())
+            if current == data:
+                return False
+            if previous is None or current != previous:
+                raise ValueError('launcher_conflict')
+            source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(source, 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or
+                        before.st_mode & 0o7022 or before.st_nlink != 1 or
+                        before.st_size != len(previous) or stream.read(len(previous) + 1) != previous):
+                    raise ValueError('launcher_conflict')
+                backup = '.noland-native-' + hashlib.sha256(name.encode() + b'\0' + previous).hexdigest() + '.bak'
+                publish(fd, backup, previous)
+                after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid',
+                          'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+                if any(getattr(before, field) != getattr(after, field) for field in fields):
+                    raise ValueError('launcher_conflict')
+                # Like HEAD's Konsole repair: atomic replacement, not CAS against
+                # malicious same-UID edits after this final inode/metadata check.
+                os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+                temporary = None
+                os.fsync(fd)
+                return True
+    finally:
+        if temporary is not None:
+            os.unlink(temporary, dir_fd=fd)
+
+
+def previous_native_override(name, original):
+    # Exact byte transforms from HEAD's DESKTOP_LAUNCHER_REPAIR. A changed system
+    # source or a user-edited override is not recognized by similarity/markers.
     unwrapped = re.sub(rb'^(Exec[ \t]*=[ \t]*)vglrun[ \t]+(?=[A-Za-z0-9_/.])',
                        rb'\1', original, flags=re.M)
     patched = unwrapped
-    if konsole:
-        # The managed account stays nologin. Only Konsole needs an explicit
-        # interactive shell when Plasma has no SHELL; preserve all Exec arguments.
+    if name == 'org.kde.konsole.desktop':
         patched = re.sub(rb'^(Exec[ \t]*=[ \t]*)konsole(?=[ \t\r\n]|$)',
                          rb'\1/usr/bin/env SHELL=/bin/bash konsole',
                          unwrapped, flags=re.M)
-    if patched == original:
-        continue
-    applications.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.noland-launcher-', dir=applications)
-    try:
-        with os.fdopen(fd, 'wb') as output:
-            output.write(patched)
+    return patched if patched != original else None
+
+
+def environment():
+    user = pwd.getpwnam('noland-stream')
+    if (user.pw_uid <= 0 or user.pw_gid <= 0 or os.getuid() != user.pw_uid or
+            os.geteuid() != user.pw_uid or os.getgid() != user.pw_gid or
+            os.getegid() != user.pw_gid or any(g != user.pw_gid for g in os.getgroups()) or
+            user.pw_dir != str(HOME) or user.pw_shell not in ('/usr/sbin/nologin', '/sbin/nologin')):
+        raise ValueError('account_changed')
+    with directory(ROOT) as fd:
+        meta = json.loads(read(fd, 'manifest.json', 0))
+        read(fd, 'Xauthority', 0)
+    if (type(meta.get('uid')) is not int or type(meta.get('gid')) is not int or
+            meta['uid'] != user.pw_uid or meta['gid'] != user.pw_gid or
+            meta.get('backend') != 'nvidia-xorg-nvfbc' or meta.get('desktop') != 'plasma-x11' or
+            not re.fullmatch(r':(?:19[0-9]|2[0-8][0-9])', str(meta.get('display'))) or
+            any(not re.fullmatch(r'[0-9a-f]{64}', str(meta.get(k))) for k in ('token', 'digest'))):
+        raise ValueError('managed_runtime_required')
+    for name in ('', 'config', 'data', 'cache', 'run', 'run/pulse'):
+        with directory(HOME / name) as fd:
+            info = os.fstat(fd)
+            if info.st_uid != user.pw_uid or info.st_gid != user.pw_gid or info.st_mode & 0o077:
+                raise ValueError('unsafe_path')
+    with directory(Path(PROOT).parent) as fd:
+        owner = os.stat('manifest.json', dir_fd=fd, follow_symlinks=False)
+        instance_id = meta.get('instance_id')
+        if (not isinstance(instance_id, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', instance_id) or
+                int(instance_id) > 18446744073709551615 or
+                not stat.S_ISREG(owner.st_mode) or owner.st_uid != 0 or owner.st_gid != 0 or
+                stat.S_IMODE(owner.st_mode) != 0o600 or owner.st_nlink != 1 or
+                meta.get('proot_identity') != {key: getattr(owner, key) for key in
+                    ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}):
+            raise ValueError('proot_identity_changed')
+        data = read(fd, 'proot', 0, 7387560)
+        info = os.stat('proot', dir_fd=fd, follow_symlinks=False)
+        if (len(data) != 7387560 or hashlib.sha256(data).hexdigest() != PIN or
+                stat.S_IMODE(info.st_mode) != 0o555 or info.st_gid != 0):
+            raise ValueError('proot_unverified')
+    with directory(ROOT / 'app-compat') as fd:
+        info = os.stat('bwrap', dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or os.readlink('bwrap', dir_fd=fd) != PROOT:
+            raise ValueError('proot_unverified')
+    env = {'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/games:' + str(HOME / '.local/bin'),
+           'HOME': str(HOME), 'USER': user.pw_name, 'LOGNAME': user.pw_name,
+           'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'SHELL': '/bin/bash',
+           'DISPLAY': meta['display'], 'XAUTHORITY': str(ROOT / 'Xauthority'),
+           'XDG_CONFIG_HOME': str(HOME / 'config'), 'XDG_DATA_HOME': str(HOME / 'data'),
+           'XDG_CACHE_HOME': str(HOME / 'cache'), 'XDG_RUNTIME_DIR': str(HOME / 'run'),
+           'XDG_DATA_DIRS': '/usr/local/share:/usr/share',
+           'XDG_SESSION_TYPE': 'x11', 'XDG_CURRENT_DESKTOP': 'KDE',
+           'QT_QPA_PLATFORM': 'xcb', 'LD_LIBRARY_PATH': '/opt/nvidia-drivers/lib64',
+           'PULSE_SERVER': 'unix:' + str(HOME / 'run/pulse/native'),
+           'DBUS_SYSTEM_BUS_ADDRESS': 'unix:path=' + str(HOME / 'no-system-bus'),
+           'PROOT_NEST': '1', 'BWRAP': BWRAP, 'FLATPAK_BWRAP': BWRAP}
+    # Accept only the invoking session's Unix bus, after checking the server uid.
+    # Never copy a provider environment or discover a bus via another process.
+    bus = os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
+    match = re.fullmatch(r'unix:(path|abstract)=([/A-Za-z0-9_.-]+)(?:,guid=[0-9a-f]{32})?', bus)
+    if match:
+        address = ('\0' if match[1] == 'abstract' else '') + match[2]
         try:
-            os.link(temporary, target)
-        except FileExistsError:
-            if not konsole or unwrapped == original or patched == unwrapped:
-                continue
-            try:
-                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, 'rb') as existing:
-                    before = os.fstat(existing.fileno())
-                    if (not stat.S_ISREG(before.st_mode) or
-                            before.st_uid != os.geteuid() or
-                            before.st_size != len(unwrapped) or
-                            existing.read(len(unwrapped) + 1) != unwrapped):
-                        continue
-                    # Keep the validated inode open and recheck the directory
-                    # entry (without following symlinks) just before replacement.
-                    after = target.lstat()
-                    fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid',
-                              'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
-                    if any(getattr(before, field) != getattr(after, field)
-                           for field in fields):
-                        continue
-                    # Atomic publication, not compare-and-swap: a same-uid edit
-                    # after lstat can still race replace. No privilege boundary.
-                    os.replace(temporary, target)
-                    temporary = None
-            except OSError:
-                continue
+            import struct
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(1)
+                sock.connect(address)
+                _, uid, _ = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if uid == user.pw_uid:
+                env['DBUS_SESSION_BUS_ADDRESS'] = bus
+        except OSError:
+            pass
+    return env
+
+
+def bounded(args, env, seconds):
+    proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        return proc.wait(timeout=seconds) == 0
+    except subprocess.TimeoutExpired:
+        return False
     finally:
-        if temporary is not None:
-            os.unlink(temporary)
-# Rebuild even for unchanged overrides: earlier Chrome repairs may still have
-# stale KDE entries. This runs as the session user and never restarts Plasma.
-subprocess.run(['kbuildsycoca5', '--noincremental'], check=True, timeout=8,
-               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=2)
+
+
+def excluded(args):
+    # Only executable slots are policy inputs, never document names/URLs. The
+    # sole supported wrapper (bare vglrun) is removed by overlay before this
+    # check; other recognized wrappers/interpreters are themselves excluded.
+    if not args:
+        return True
+    executable = args[0]
+    name = Path(executable).name.lower()
+    return (name.startswith(('noland', 'proot', 'start-relay', 'startup-sunshine')) or
+            name in ('bwrap', 'sunshine', 'vglrun', 'env', 'sh', 'bash', 'dash',
+                     'zsh', 'fish', 'sudo', 'su', 'pkexec', 'flatpak', 'konsole',
+                     'dbus-run-session', 'supervisord', 'supervisorctl',
+                     'pulseaudio', 'startplasma-x11', 'plasmashell', 'kwin_x11') or
+            name.startswith(('python', 'perl', 'ruby', 'node')) or 'agent' in name or
+            (executable.startswith('/opt/noland/') and
+             not executable.startswith(str(HOME) + '/')))
+
+
+def exec_tokens(value):
+    # Conservative Desktop Entry Exec grammar, NOT shlex/shell syntax. Preserve
+    # accepted text verbatim so the desktop expands field codes exactly once.
+    # General string escapes/quoted escapes are intentionally unsupported.
+    if not value.isascii() or '\\' in value or any(ord(c) < 32 for c in value):
+        raise ValueError('unsupported_exec')
+    tokens = re.findall(r'"[^"\n]*"|[^ ]+', value)
+    if ' '.join(tokens) != value:
+        raise ValueError('unsupported_exec')
+    result = []
+    file_codes = 0
+    for token in tokens:
+        quoted = token.startswith('"') and token.endswith('"')
+        plain = token[1:-1] if quoted else token
+        if quoted:
+            if any(c in plain for c in '"`$\\%'):
+                raise ValueError('unsupported_exec')
+        elif any(c in plain for c in '\t\n"\'\\><~|&;$*?#()`'):
+            raise ValueError('unsupported_exec')
+        if '%' in plain:
+            if plain not in ('%f', '%F', '%u', '%U', '%i', '%c', '%k', '%%'):
+                raise ValueError('unsupported_field_code')
+            file_codes += plain in ('%f', '%F', '%u', '%U')
+        result.append(plain)
+    if (not result or not result[0] or result[0].startswith('-') or
+            '=' in result[0] or '%' in result[0] or file_codes > 1):
+        raise ValueError('unsupported_exec')
+    return result
+
+
+def overlay(data):
+    text = data.decode('utf-8')
+    if MARKER in text:
+        raise ValueError('already_managed')
+    lines = text.splitlines()
+    section = None
+    seen = set()
+    entries = {}
+    for index, line in enumerate(lines):
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1]
+            if section in entries:
+                raise ValueError('unsupported_entry')
+            entries[section] = {}
+        elif line and not line.startswith('#'):
+            if section is None or '=' not in line:
+                raise ValueError('unsupported_entry')
+            key, value = line.split('=', 1)
+            if (section, key) in seen:
+                raise ValueError('unsupported_entry')
+            seen.add((section, key))
+            entries[section][key] = (index, value)
+    main = entries.get('Desktop Entry', {})
+    if main.get('Type', (0, ''))[1] != 'Application' or 'Exec' not in main:
+        raise ValueError('unsupported_entry')
+    if (main.get('DBusActivatable', (0, 'false'))[1] != 'false' or
+            main.get('Terminal', (0, 'false'))[1] != 'false' or
+            main.get('Hidden', (0, 'false'))[1] != 'false' or
+            main.get('X-KDE-SubstituteUID', (0, 'false'))[1] != 'false' or
+            main.get('X-KDE-DBUS-StartupType', (0, 'none'))[1] != 'none'):
+        raise ValueError('unsupported_activation')
+    for group, keys in entries.items():
+        if 'Exec' not in keys:
+            continue
+        if group != 'Desktop Entry' and not group.startswith('Desktop Action '):
+            raise ValueError('unsupported_entry')
+        index, value = keys['Exec']
+        args = exec_tokens(value)
+        if args[0] in ('vglrun', '/usr/bin/vglrun', '/usr/local/bin/vglrun'):
+            if len(args) < 2 or args[1].startswith('-'):
+                raise ValueError('unsupported_wrapper')
+            value = value.split(' ', 1)[1]
+            args = exec_tokens(value)
+        if excluded(args):
+            raise ValueError('excluded_utility')
+        lines[index] = 'Exec=' + PREFIX + ' exec -- ' + value
+    # Visible distinction even for same-ID system overrides; this is not the
+    # original app's namespace sandbox. Localized names receive the notice too.
+    for key, (index, value) in main.items():
+        if key == 'Name' or key.startswith('Name['):
+            lines[index] = key + '=' + value + ' (PRoot compatibility)'
+    lines.insert(lines.index('[Desktop Entry]') + 1, MARKER)
+    return ('\n'.join(lines) + '\n').encode('utf-8')
+
+
+def refresh(lock_timeout=0):
+    counts = {'created': 0, 'current': 0, 'unsupported': 0, 'conflict': 0}
+    destination = HOME / 'data/applications'
+    with directory(destination, create=True) as output:
+        lock = os.open('.noland-refresh.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       0o600, dir_fd=output)
+        try:
+            info = os.fstat(lock)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError('unsafe_path')
+            deadline = time.monotonic() + lock_timeout
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    time.sleep(min(0.1, remaining))
+            # Lock waiting must not consume the scan's time budget.
+            signal.alarm(10)
+            # Migrate recognized native overrides at their existing IDs before
+            # scanning personal entries, preserving favorites/default desktop IDs.
+            for source, personal in ((Path('/usr/local/share/applications'), False),
+                                     (Path('/usr/share/applications'), False),
+                                     (HOME / 'data/applications', True),
+                                     (HOME / '.local/share/applications', True)):
+                try:
+                    with directory(source) as input_fd:
+                        with os.scandir(input_fd) as scan:
+                            names = [e.name for e in itertools.islice(scan, 4097)]
+                        if len(names) > 4096:
+                            raise ValueError('launcher_limit')
+                        for name in sorted(names):
+                            if not re.fullmatch(r'[A-Za-z0-9_.-]+\.desktop', name) or name.startswith('noland-proot-'):
+                                continue
+                            try:
+                                data = read(input_fd, name, os.getuid() if personal else 0)
+                                if MARKER.encode() in data:
+                                    continue
+                                patched = overlay(data)
+                                target = ('noland-proot-' + hashlib.sha256((str(source) + '/' + name).encode()).hexdigest()[:24] + '.desktop'
+                                          if personal else name)
+                                previous = (previous_native_override(name, data)
+                                            if source == Path('/usr/share/applications') else None)
+                                created = publish(output, target, patched, previous=previous)
+                                counts['created' if created else 'current'] += 1
+                            except (OSError, ValueError) as exc:
+                                counts['conflict' if str(exc) == 'launcher_conflict' else 'unsupported'] += 1
+                except FileNotFoundError:
+                    continue
+            # Preserve a usable terminal for the nologin account without wrapping
+            # the terminal, its shell or any storage/service commands in PRoot.
+            if os.access('/usr/bin/konsole', os.X_OK):
+                publish(output, 'noland-terminal.desktop', (
+                    '[Desktop Entry]\nType=Application\nName=Terminal (managed)\n'
+                    'Exec=/usr/bin/env SHELL=/bin/bash /usr/bin/konsole\n'
+                    'Icon=utilities-terminal\nTerminal=false\nCategories=System;TerminalEmulator;\n'
+                    + MARKER + '\n').encode())
+            # This is a direct utility invocation, never a PRoot app launcher.
+            with directory(HOME / 'config/autostart', create=True) as auto:
+                publish(auto, 'noland-app-overlays.desktop', (
+                    '[Desktop Entry]\nType=Application\nName=Noland managed app overlays\n'
+                    'Exec=' + PREFIX + ' watch\nNoDisplay=true\n' + MARKER + '\n').encode())
+        finally:
+            os.close(lock)
+    return counts
+
+
+def interrupted(signum, frame):
+    raise RuntimeError('interrupted')
+
+
+def main():
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, interrupted)
+    os.umask(0o077)
+    env = environment()
+    action, *args = sys.argv[1:]
+    if action == 'probe' and not args:
+        return 0 if bounded([PROOT, '-r', '/', '-w', str(HOME), '/usr/bin/true'], env, 8) else 1
+    if action == 'bottles-probe' and not args:
+        command = [PROOT, '-r', '/', '-w', str(HOME), '/usr/bin/flatpak', 'run', '--user',
+                   '--command=true', 'com.usebottles.bottles//stable']
+        if 'DBUS_SESSION_BUS_ADDRESS' not in env:
+            command = ['/usr/bin/dbus-run-session', '--'] + command
+        return 0 if bounded(command, env, 35) else 1
+    if action in ('refresh', 'watch') and not args:
+        previous = None
+        while True:
+            # Each scan has its own bound; this is not a recursive filesystem watcher.
+            signal.signal(signal.SIGALRM, interrupted)
+            lock_timeout = 3 if action == 'refresh' else 0
+            signal.alarm(10 + lock_timeout)
+            try:
+                counts = refresh(lock_timeout=lock_timeout)
+            finally:
+                signal.alarm(0)
+            if counts is None:
+                if action == 'refresh':
+                    print('NOLAND_APP_OVERLAYS_V1 busy', file=sys.stderr, flush=True)
+                    return 1
+                time.sleep(30)
+                continue
+            if counts != previous:
+                print('NOLAND_APP_OVERLAYS_V1 ' + json.dumps(counts, sort_keys=True), flush=True)
+                previous = counts
+            if action == 'refresh':
+                return 0
+            if counts['created'] and os.access('/usr/bin/kbuildsycoca5', os.X_OK):
+                utility_env = {k: v for k, v in env.items() if k not in ('BWRAP', 'FLATPAK_BWRAP', 'PROOT_NEST')}
+                bounded(['/usr/bin/kbuildsycoca5', '--noincremental'], utility_env, 8)
+            time.sleep(30)
+    if action == 'bottles-install' and not args:
+        # Fixed operation only: no arbitrary package, remote, architecture,
+        # --system, filesystem or sandbox options supplied by the caller.
+        command = ['/usr/bin/flatpak', 'install', '--user', '--noninteractive',
+                   '--assumeyes', 'flathub', 'app/com.usebottles.bottles/x86_64/stable']
+    elif action == 'steam':
+        with directory('/usr/games') as fd:
+            read(fd, 'steam', 0)
+        command = ['/usr/games/steam'] + args
+    elif action == 'bottles':
+        command = ['/usr/bin/flatpak', 'run', '--user', 'com.usebottles.bottles//stable'] + args
+    elif action == 'exec' and len(args) > 1 and args[0] == '--' and not excluded(args[1:]):
+        command = args[1:]
+    else:
+        raise ValueError('unsupported_command')
+    # Never allow a command name to be reinterpreted as a PRoot option.
+    if not command[0] or command[0].startswith('-'):
+        raise ValueError('unsupported_command')
+    # No inherited DISPLAY, VGL_*, LD_PRELOAD, proxy, Python or sandbox overrides.
+    # PRoot sees the container filesystem as this uid; it does NOT isolate it.
+    cwd = str(HOME) if action == 'bottles-install' else os.getcwd()
+    os.execve(PROOT, [PROOT, '-r', '/', '-w', cwd] + command, env)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception:
+        print('NOLAND_APP_RUNTIME_V1 failed', file=sys.stderr)
+        sys.exit(1)
 '''
 
 
+
+def proot_installation_identity():
+    # The tool manifest is root-only. Authenticate it here, before provisioning,
+    # rather than widening its permissions or executing the app helper as root.
+    expected = [os.environ[key] for key in ('NOLAND_INSTANCE_ID', 'CONTAINER_ID')
+                if os.environ.get(key)]
+    if (ROOT / 'manifest.json').exists() or (ROOT / 'manifest.json').is_symlink():
+        saved = json.loads(read_private(ROOT / 'manifest.json'))
+        if 'instance_id' in saved:
+            expected.append(saved['instance_id'])
+    if not expected:
+        raise Failure('allocation_identity_required')
+    if any(not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', value) or
+           int(value) > 18446744073709551615 for value in expected):
+        raise Failure('allocation_identity_invalid')
+    if len(set(expected)) != 1:
+        raise Failure('wrong_rental')
+    instance_id = expected[0]
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in ('opt', 'noland', 'tools', 'proot-next'):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise Failure('unsafe_runtime_path')
+        source = os.open('manifest.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(source, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0 or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size > 4096):
+                raise Failure('unsafe_runtime_path')
+            identity = json.loads(stream.read(4097))
+        if (identity != {'schema': 1, 'managed_by': 'noland-proot-next', 'instance_id': instance_id} or
+                type(identity.get('schema')) is not int):
+            raise Failure('wrong_rental')
+        # Unprivileged launches can stat, but cannot read, the 0600 ownership
+        # record. Bind this root-validated snapshot to its inode/change metadata.
+        snapshot = {key: getattr(info, key) for key in
+                    ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}
+        return instance_id, snapshot
+    finally:
+        os.close(fd)
+
+
 def install_chrome_launcher(user, meta):
-    # Compatibility name; repair all eligible launchers outside the hashed worker.
-    # Python starts isolated and unprivileged before touching any session data.
-    command(['/usr/bin/python3', '-I', '-c', DESKTOP_LAUNCHER_REPAIR],
-            env=session_env(user, meta), cwd='/', user=user.pw_uid,
-            group=user.pw_gid, extra_groups=[], umask=0o077)
+    # Keep the caller/hashed workers unchanged; only app launchers use PRoot.
+    path = ROOT / 'managed-app-runtime.py'
+    if path.exists() or path.is_symlink():
+        if read_private(path) != MANAGED_APP_RUNTIME:
+            raise Failure('app_runtime_conflict')
+    else:
+        write_private(path, MANAGED_APP_RUNTIME, user.pw_gid)
+    compat = ROOT / 'app-compat'
+    if not compat.exists():
+        compat.mkdir(mode=0o750)
+        os.chown(compat, 0, user.pw_gid)
+        compat.chmod(0o750)
+    info = compat.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise Failure('unsafe_runtime_path')
+    bwrap = compat / 'bwrap'
+    target = '/opt/noland/tools/proot-next/proot'
+    if bwrap.exists() or bwrap.is_symlink():
+        if not bwrap.is_symlink() or os.readlink(bwrap) != target or bwrap.lstat().st_uid != 0:
+            raise Failure('app_runtime_conflict')
+    else:
+        bwrap.symlink_to(target)
+    options = dict(env=session_env(user, meta), cwd='/', user=user.pw_uid,
+                   group=user.pw_gid, extra_groups=[], umask=0o077)
+    # Independent process group so a timed-out probe cannot leave tracees alive.
+    probe = subprocess.Popen(['/usr/bin/python3', '-I', '-B', str(path), 'probe'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True, **options)
+    try:
+        if probe.wait(timeout=12) != 0:
+            raise Failure('proot_probe_failed')
+    except subprocess.TimeoutExpired:
+        raise Failure('proot_probe_failed')
+    finally:
+        try:
+            os.killpg(probe.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        probe.wait(timeout=2)
+    command(['/usr/bin/python3', '-I', '-B', str(path), 'refresh'], **options)
 
 
 def validate_privileged_paths():
@@ -941,9 +1388,13 @@ def start(config, phase='start', encoded_edid='', requested_gpu=''):
                 if not previous.endswith(suffix):
                     raise Failure('configuration_changed')
                 config = shared_config(base64.b64encode(previous[:-len(suffix)].encode()).decode())
+        instance_id, proot_identity = proot_installation_identity()
         hw = hardware(encoded_edid, requested_gpu)
         user, meta = provision(config, hw, replacement=phase.startswith('replace-'),
                                plasma_migration=plasma_migration)
+        if meta.get('instance_id') != instance_id or meta.get('proot_identity') != proot_identity:
+            meta.update(instance_id=instance_id, proot_identity=proot_identity)
+            replace_private(ROOT / 'manifest.json', json.dumps(meta), user.pw_gid)
         validate_privileged_paths()
         install_chrome_launcher(user, meta)
         if phase in ('configure', 'replace-configure', 'migrate-plasma-configure'):

@@ -896,6 +896,7 @@ export function ServerPickerModal({
               {dockerSelection && <div className="mt-2 space-y-1 break-words text-sm text-[#ffd78a]">
                 {dockerQuote && <p>{dockerQuote.launchMode} · <code>{dockerQuote.templateHash}</code></p>}
                 <p>{translate("offers.docker.cost")}</p>
+                <p>{translate("provisioning.docker.compatibilityDisclosure")}</p>
               </div>}
               <label className="mt-4 flex flex-col gap-1.5">
                 <span className="font-display text-[11px] uppercase tracking-[0.1em] text-[#9ad9ff]">

@@ -1,182 +1,120 @@
-# Default Steam + Bottles stage
+# Managed Docker applications: PRoot Next compatibility
 
-`install-default-apps.py` is a separate, allocation-authorized provisioning stage.
-It installs the stable Flathub apps `com.valvesoftware.Steam` and
-`com.usebottles.bottles`. It does not configure or restart the desktop, change the
-account's nologin shell, alter Docker/host policy, or modify streaming readiness.
-The caller must already have explicit authorization for this managed allocation
-and these default downloads. Expect substantial network traffic and disk use for
-apps and runtimes; this is not a small bootstrap package operation.
+## Safety and validation scope
 
-## Integration contract
+This explicitly authorized rollout trades application isolation for compatibility.
+PRoot uses the container filesystem (`-r /`) with the real non-root managed UID;
+it is **not a security sandbox** or isolation from that UID's files, credentials,
+processes, X11, audio or network. The container/kernel remains the security boundary.
+Its bwrap emulation ignores namespace/UID/GID/capability and some synchronization
+options; caller-supplied seccomp filters remain. Third-party app fallbacks are not controlled.
+No fake-root, `--no-sandbox`, global bwrap replacement, host-policy relaxation,
+steamdeps stub, or fallback to root/native execution is introduced.
+Sunshine, Xorg, relay, agents, Plasma, audio, D-Bus and the terminal are not wrapped;
+only selected apps and their descendants are. Do not launch infrastructure from wrapped apps.
+**Rental runtime remains unverified.** Python syntax, TypeScript and whitespace checks passed.
+Rust checking is blocked by missing packaged agent resources. No test suites or remote deployment ran.
 
-The Docker provisioning backend embeds `install-default-apps.py` with
-`include_str!` and runs the tracked `InstallDefaultApps` stage immediately after
-`StartSunshine`, before `StartRelay` and `PairMoonlight`. Container preparation
-supplies `/usr/bin/flatpak`; desktop configuration and Sunshine startup must
-succeed first. The existing job authorization checks and pinned, container-scoped
-SSH apply. The backend passes the nonce as `$1` and delivers the embedded source
-through a quoted heredoc:
+## Artifact and integration contract
 
-```sh
-timeout --kill-after=5s 1500s python3 -I -B - "$1" <<'NOLAND_DEFAULT_APPS_PY'
-# Embedded install-default-apps.py source
-NOLAND_DEFAULT_APPS_PY
-```
+The early pipeline must run `install-proot-next.py` before desktop configure/start.
+Reviewed PRoot Next **0.3.11**, source commit `1a771365622d8596bc74406b793572ee8eeaee88`:
+- Executable: `/opt/noland/tools/proot-next/proot`; root-owned, `0555`, 7,387,560 bytes.
+- SHA256: `e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f`.
+- [Release](https://github.com/selkies-project/proot-next/releases/tag/0.3.11); pin/download safeguards: [proot-next.md](proot-next.md).
 
-Run as root in the authorized container, not on the host. `NONCE` must match
-`[A-Za-z0-9_-]{1,128}`. There are no other arguments or configurable remotes.
-The stage runs after the configure/start lock is released, not from inside that
-lock. A concurrent configure/start/install returns
-`busy` without waiting. The installer holds the existing `startup.lock` for its
-whole operation, so do not schedule desktop control/provisioning concurrently.
+`MANAGED_APP_RUNTIME` is embedded in `startup-sunshine-x11.py`; existing Rust
+`include_str!`/stdin delivery carries it. **No additional helper include is required.**
+Startup publishes root-owned `/opt/noland/runtime/managed-app-runtime.py` and the
+private, off-PATH `app-compat/bwrap` symlink to the pinned executable.
+Helper conflicts fail closed; future helper versions require explicit migration. Hashed workers are unchanged.
+Root provisioning cross-checks the PRoot ownership record against the runtime allocation ID.
+First/legacy configure needs `CONTAINER_ID` or caller-supplied `NOLAND_INSTANCE_ID`; without either,
+`allocation_identity_required` refuses adoption. The scoped Rust provisioning wrapper always supplies the authorized allocation ID.
+The ownership record stays `0600`; user launches verify its root-attested inode/change metadata.
 
-Exactly one stdout line is emitted on normal completion or handled failure:
+## Exact upstream dispatch evidence
 
-```text
-NOLAND_DEFAULT_APPS_V1 NONCE started
-NOLAND_DEFAULT_APPS_V1 NONCE REASON
-```
+All PRoot links below reference the pinned commit, not a moving branch:
+- [`src/main.rs:15–25,37`](https://github.com/selkies-project/proot-next/blob/1a771365622d8596bc74406b793572ee8eeaee88/src/main.rs#L15-L37): basename of `argv[0]` ending in `bwrap` selects `cli::bwrap::parse`; its configuration goes to `launch::run`.
+- [`src/exec/nested.rs:67–85`](https://github.com/selkies-project/proot-next/blob/1a771365622d8596bc74406b793572ee8eeaee88/src/exec/nested.rs#L67-L85): an ELF matching the supervisor inode or recognized name is intercepted; `argv[0]`/execution name ending in `bwrap` selects `FrontEnd::Bwrap`.
+- [`nested.rs:302–305,337–339`](https://github.com/selkies-project/proot-next/blob/1a771365622d8596bc74406b793572ee8eeaee88/src/exec/nested.rs#L302-L339): that branch calls `cli::bwrap::parse`, composes bindings and creates the nested view. This is real dispatch, not an assumed alias.
+- [`install-steam.sh:124,146–148`](https://github.com/selkies-project/proot-next/blob/1a771365622d8596bc74406b793572ee8eeaee88/install-steam.sh#L124-L148): upstream creates `bwrap -> proot`, exports `BWRAP` pointing there, then executes Steam. We do not execute its installer/diversions.
+- [Flatpak 1.14.6 `flatpak-utils.c:745–751`](https://github.com/flatpak/flatpak/blob/1.14.6/common/flatpak-utils.c#L745-L751): `flatpak_get_bwrap()` returns `FLATPAK_BWRAP` when set, otherwise `HELPER`.
 
-Exit code is 0 only for `started`, otherwise 1. The backend requires exactly one
-line matching the protocol version and current nonce, with the exact `started`
-status and exit code 0 for success. Duplicate matching records fail, even if both
-say `started`. Invalid nonces are replaced
-with literal `invalid` in the response. A missing line, transport failure, or
-external termination is failure, never implicit success.
+Thus the **`bwrap` basename matters**; setting either variable to a path named
+`proot` alone does not select this dialect. The managed symlink preserves that name.
+This proves source-level selection/dispatch, not successful execution on a rental.
+[Upstream bwrap limitations](https://github.com/selkies-project/proot-next/blob/1a771365622d8596bc74406b793572ee8eeaee88/docs/content/docs/bwrap.mdx) apply; overlay options are refused.
 
-`started` means both stable refs were installed successfully, subsequently
-verified using `flatpak info --user` (exact ref and `flathub` origin), and launcher
-publication completed or existing entries were preserved. **It does not mean
-that either app launched, that bwrap works, or that streaming is ready.** Existing
-user launchers may deliberately differ from the managed launch command.
+## Installation and managed environment
 
-Aggregate failure reasons:
+Steam supports Ubuntu **Jammy/Noble, native amd64**, enabling i386 with dpkg.
+APT uses isolated temporary indexes/sources for HTTPS `archive.ubuntu.com/ubuntu`
+and `security.ubuntu.com/ubuntu`, release/updates/security pockets, all four Ubuntu
+components, and `signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg`.
+Unauthenticated/insecure sources are disabled; provider source files are untouched.
+It installs `steam-installer` (also `steam:i386` on Jammy), fonts/tools and explicit
+amd64/i386 graphics/audio dependencies with `--no-install-recommends --no-remove --no-upgrade`.
+Dependency upgrades can still occur; reused dpkg metadata is not independent provenance proof.
+Root APT uses a deny-service-start policy; existing policies are never overwritten.
+The installer then permanently drops groups/GID/UID to `noland-stream`.
+Steam launches `/usr/games/steam`, not provider wrappers; package verification tolerates
+only modifications to `steam.desktop`, which is bypassed. No automatic license acceptance.
+Matching 32-bit NVIDIA libraries, Steam client downloads and GPU/game operation remain unverified.
 
-- `partial_failure`: one app completed and one did not.
-- `namespace_blocked`: no app completed and an install emitted a recognized bwrap
-  namespace-denial diagnostic. No broad inference from unrelated permission errors.
-- `install_failed`: neither completed, without a recognized namespace diagnostic.
-- Setup/protocol reasons: `invalid_nonce`, `invalid_arguments`, `root_required`,
-  `managed_runtime_required`, `account_changed`, `unsafe_path`, `busy`,
-  `flatpak_missing`, `unsupported_arch`, `remote_download_failed`, `remote_conflict`,
-  `remote_add_failed`, `command_timeout`, `output_limit`, `total_timeout`,
-  `installer_error`.
+Bottles uses fixed non-root `bottles-install` mode under PRoot/FLATPAK_BWRAP, including dependency extra-data.
+It accepts no extra arguments; only the stable Bottles ref from verified Flathub is selected. APT stays native.
+Signed remote/key checks remain. [Bottles' Flatpak sandbox claim](https://docs.usebottles.com/getting-started/installation)
+**does not apply here**; complete Bottles compatibility remains experimental and unverified.
 
-Root-owned, mode-0600 `/opt/noland/runtime/default-apps/last-status.log` contains
-only fixed status records for the latest attempt that reached log initialization.
-Earlier validation failures do not overwrite an older log; stdout is authoritative
-for the current attempt. Per-app records use `steam` / `bottles` and may report
-`installed`, `install_failed`, `namespace_blocked`, `verification_failed`,
-`command_timeout`, `output_limit`, `total_timeout`, `remote_conflict`, `unsafe_path`,
-or `app_error`. Preserved launchers get app-ID `launcher_preserved` records.
-The final `result` record matches stdout. There is no raw Flatpak output, nonce,
-manifest token, environment dump, or exception text in the log.
+The helper validates account/manifest/Xauthority/private directory ownership and the
+pinned binary. It rebuilds DISPLAY from the manifest (`:190`–`:289`), managed HOME/XDG,
+Xauthority and PulseAudio settings; inherited provider `:0`, VGL, loader/proxy hooks are discarded.
+Only a supported Unix session bus with matching peer UID is retained; no process environments
+are scraped. `BWRAP`/`FLATPAK_BWRAP` are scoped to managed apps, not global service settings.
 
-Both apps are attempted after remote setup, even if one package install fails.
-Partial installations/downloads are retained for a retry, not removed or rolled
-back. Global setup failure prevents both attempts. An installation failure is
-shown explicitly at `InstallDefaultApps` and pauses provisioning (the job becomes
-`failed`) before relay startup and pairing. Existing desktop and Sunshine services
-are retained; failure does not destroy the rental or roll back installed apps.
-Explicit Resume revalidates all stages, including default apps, before continuing.
-Older v1 journals remain readable, but prior completion is not treated as proof
-that the default apps were installed.
+## Launchers and supported subset
 
-This is a required provisioning step, not a streaming-qualification check: success
-does not establish app launchability, decoded video, or delivered input, and failure
-does not declare the existing streaming services unhealthy.
+Defaults publish `noland-proot-steam.desktop` and `noland-proot-bottles.desktop` in
+`session/data/applications` and the enabled, literal configured Desktop path under the managed home.
+Missing/conflicting/unsafe launchers are not installed-ready; existing different files are preserved.
+Generic scans cover top-level regular entries in `/usr/{local/share,share}/applications`
+and `session/{data,.local/share}/applications`, at most 4096 entries/directory and 256 KiB/file.
+Byte-exact legacy managed Steam/Bottles shortcuts and native system overrides are backed up and migrated at the same desktop ID;
+other entries stay create-only, with separate user companions. User edits/unsupported entries remain untouched.
+Exec uses a conservative Desktop Entry grammar, never shell parsing: simple arguments,
+whole double quotes without escapes, standalone `%f/%F/%u/%U/%i/%c/%k/%%`, at most one file/URL code.
+Only bare leading `vglrun` is stripped. Actions must pass too. Unsupported entries remain unchanged:
+DBus/KDE activation, terminal/UID substitution, complex wrappers/escapes/field codes,
+shell/interpreter/env wrappers, generic Flatpak exports, recursive directories and unsafe files.
+Executable slots—not document arguments—exclude utilities/agents. Publication uses no-follow descriptors;
+legacy replacement rechecks inode/bytes and preserves backups, but is not CAS against malicious same-UID races.
+Stale create-only overlays after package changes/removal require explicit review/retirement.
+Refresh runs at provisioning and every 30 seconds via native KDE autostart (next login for
+existing sessions); scans are bounded to 10 seconds, cache refresh to 8. Busy watchers retry; one-shot refresh waits up to 3 seconds.
+Immediate refresh, **from the managed desktop terminal, not root**:
+`/usr/bin/python3 -I -B /opt/noland/runtime/managed-app-runtime.py refresh`.
 
-## Time and output bounds
+## Readiness, bounds and recovery
 
-- Each app installation: at most **580 seconds**, including pipe draining.
-- Remote add: at most **60 seconds**; each verification command: **30 seconds**.
-- Official repository-description HTTPS request: **20-second socket timeout**,
-  additionally covered by the global deadline.
-- Installer: **1440-second deadline** with a real-time alarm; subprocess group
-  termination/reaping has up to 2 seconds of cleanup. Each subprocess is bounded
-  below 600 seconds.
-- Remote wrapper: **1500 seconds**, with `--kill-after=5s` escalation.
-- Backend SSH stage: **1530 seconds** (`DEFAULT_APPS_TIMEOUT`), allowing time beyond
-  the remote wrapper deadline. These are the actual wired values, not a suggested
-  transport timeout. As with any userspace deadline, a kernel-uninterruptible
-  process cannot be given an absolute wall-clock guarantee.
-- stdout and stderr are drained together into at most **64 KiB per command**;
-  excess output fails the command instead of allowing unbounded memory/disk use.
-  Raw output is inspected in memory only, then discarded. Child process groups are
-  killed on timeout/output overflow. No command uses a shell.
-
-No bwrap preflight blocks package installation. A rental may allow downloading and
-installing refs but prohibit launching their sandboxes. This stage does not test
-launchability and never uses sandbox-disabling flags or changes namespace policy.
-
-## Trust and filesystem boundaries
-
-The installer requires the existing root-owned managed manifest, checks its
-backend/desktop, display, token/digest format, UID/GID and home against passwd,
-and requires a non-root `noland-stream` with its nologin shell. This is a manifest
-ownership/identity check, not a duplicate of the desktop worker/hardware digest
-recomputation in startup control. It assumes successful desktop configuration.
-Root runtime ancestors, the existing lock, private session directories, and the
-root-only log are checked without following symlinks. The log is opened and
-validated before truncation; hard-linked files are rejected.
-
-After opening the log and taking the lock, the process permanently clears
-supplementary groups and drops GID/UID to `noland-stream`. All Flatpak commands,
-network access and session file writes occur without root privileges. The process
-environment is replaced with a small fixed allowlist: no inherited credentials,
-proxies, Python/loader hooks or session bus. No login shell, sudo or su is used.
-The custom paths match startup:
-
-| Setting | Path |
-| --- | --- |
-| `HOME` | `/opt/noland/runtime/session` |
-| `XDG_CONFIG_HOME` | `/opt/noland/runtime/session/config` |
-| `XDG_DATA_HOME` | `/opt/noland/runtime/session/data` |
-| `XDG_CACHE_HOME` | `/opt/noland/runtime/session/cache` |
-| `XDG_RUNTIME_DIR` | `/opt/noland/runtime/session/run` |
-
-All operations explicitly use Flatpak's user installation. The only configured
-remote permitted in that installation is `flathub`; additional remotes cause a
-closed failure rather than being deleted or silently used. The official HTTPS
-`https://flathub.org/repo/flathub.flatpakrepo` supplies the key and remote definition.
-Redirects are restricted to that URL and its official `dl.flathub.org` counterpart.
-The repository URL must be `https://dl.flathub.org/repo/`, both GPG verification
-settings must be true, and conflicting filters/authenticator/content URL settings
-are rejected. No GPG-disabling option is used.
-
-The existing remote's primary/subkey fingerprint set must match the official
-repository description, using isolated bounded `gpg --show-keys` calls. Preparation
-supplies GPG. This accepts serialization changes made by OSTree's key import but
-rejects extra keys. Key rotation, disabled remotes, alternate URLs, extra remotes,
-and custom filters require operator review. The installer never repairs
-or overwrites these conflicts. A new remote is created with `remote-add --from`
-using the official HTTPS URL, then checked against the independently fetched key
-before any package install. Existing apps are not forcibly reinstalled or upgraded.
-
-Managed launchers are create-only at:
-
-- `session/Desktop/<app-id>.desktop` (the managed default Desktop directory)
-- `session/data/applications/<app-id>.desktop`
-
-They explicitly set the custom HOME/XDG paths before `flatpak run --user`, while
-inheriting the interactive desktop's display, audio and session-bus environment.
-No application is launched during installation. Parent directories are opened
-component-by-component with no-follow directory descriptors; publication uses
-exclusive no-follow file creation. Existing files or symlinks at launcher names
-are left unchanged. A user-customized desktop-directory location is not rewritten
-or parsed as shell code; shortcuts go to the managed default `Desktop` directory.
-No desktop cache rebuild or restart is required by this stage.
-
-The session user is not a trust boundary from itself: it can change its own
-Flatpak configuration or launcher content. Flatpak's own internal file operations
-run as that UID, not root; this script does not claim to constrain a malicious
-same-UID process's concurrent edits to Flatpak internals. Do not run concurrent
-user package-management operations during provisioning.
-
-## Validation scope
-
-This change is intended for syntax-only local validation. No Docker, test suite,
-remote installer invocation, downloads, sandbox diagnostic, or app launch is part
-of local validation. End-to-end installation and app launchability must be checked
-separately on an explicitly authorized allocation.
+After `StartSunshine`, invoke `install-default-apps.py` through `python3 -I -B - NONCE`;
+outer wrapper: `timeout --kill-after=5s 1500s`. Nonce: `[A-Za-z0-9_-]{1,128}`.
+Require exit zero and exactly one `NOLAND_DEFAULT_APPS_V1 NONCE started` record;
+missing/duplicate records or termination are failure. Other results use a fixed reason token.
+Success requires packages/ref/origin/key checks, managed launchers, refresh and bounded probes:
+- Non-root pinned `proot -r / ... /usr/bin/true`: 8 seconds, outer wait 12.
+- Bottles `flatpak run --user --command=true com.usebottles.bottles//stable` through PRoot:
+  35 seconds, outer wait 40; temporary private D-Bus session if no validated bus exists.
+Failure is `proot_probe_failed`/`bottles_compatibility_failed`, not a sandbox-disabling retry.
+Passing probes does not establish Steam/Bottles UI, portals, Wine/Proton, GPU, games or streaming readiness.
+APT update/install: 120/450 seconds; Bottles install: 580; total installer: 1440; SSH: 1530.
+Captured child output is limited to 64 KiB/command; probes discard output; group cleanup allows 2 seconds.
+Kernel-uninterruptible processes cannot have a hard wall-clock guarantee.
+The installer holds `startup.lock`; root-only `default-apps/last-status.log` records fixed statuses.
+Stdout is authoritative if validation failed before log initialization. `packages_installed` is not ready.
+`partial_failure` means one app succeeded; inspect per-app reasons for APT, trust, launcher or probe failure.
+Failure pauses provisioning without destroying the rental or stopping existing streaming services.
+Resume revalidates; packages/i386/user data/old Flatpaks are retained. Interrupted dpkg/policy locks,
+helper conflicts and stale launchers need operator review, not forced deletion or weakened safeguards.
+Shared Storage backup/restore and the portable Runtime's Bubblewrap execution are not adapted by this change; their agents remain native.

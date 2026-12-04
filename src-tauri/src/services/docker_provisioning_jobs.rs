@@ -171,8 +171,9 @@ async fn start(app: AppHandle, context: AppContext, job: Arc<Job>, initial: Pers
     next.status = Status::Running;
     next.started_at = Some(now());
     // Keep v1 journals readable: stages are serialized names, not ordinal positions.
-    // A fresh attempt revalidates everything, including InstallDefaultApps for older
-    // journals. Old completion history cannot skip work or imply apps were installed.
+    // A fresh attempt revalidates everything, including InstallCompatibilityRuntime
+    // and InstallDefaultApps for older journals. Never seed completed_stages from
+    // history: even a previously succeeded job must run newly introduced stages.
     if let Err(error) = save(job.path.clone(), next.clone()).await {
         drop(snapshot);
         lease.release().await;
@@ -361,5 +362,32 @@ async fn release((app, context, job, id, epoch): (AppHandle, AppContext, Arc<Job
             OrchestrationStartRequest::ApprovedRental(rental) => OrchestrationService::start_approved_rental(app, context, rental).await,
         };
         if result.is_err() { tracing::warn!("Queued provisioning could not start after Docker stopped"); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_journal_without_compatibility_runtime_remains_readable() {
+        let old = serde_json::json!({
+            "version": 1, "instanceId": "42", "operationId": "old-operation", "revision": 30,
+            "status": "succeeded", "stage": "complete",
+            "completedStages": ["verifyRental", "waitForSsh", "prepareContainer", "prepareNvidia",
+                "installSunshine", "installRelay", "configureDesktop", "startSunshine",
+                "installDefaultApps", "startRelay", "pairMoonlight", "complete"],
+            "startedAt": null, "updatedAt": "2026-12-04T00:00:00Z",
+            "error": null, "persistenceError": false
+        });
+        let mut snapshot: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(snapshot.status == Status::Succeeded);
+        assert!(!snapshot.completed_stages.contains(&ProvisionStage::InstallCompatibilityRuntime));
+        snapshot.completed_stages.push(ProvisionStage::InstallCompatibilityRuntime);
+        let saved = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert_eq!(saved["completedStages"][12], "installCompatibilityRuntime");
+        let restored: Snapshot = serde_json::from_value(saved).unwrap();
+        assert!(restored.completed_stages.contains(&ProvisionStage::InstallCompatibilityRuntime));
     }
 }

@@ -27,6 +27,9 @@ const SSH_TIMEOUT: Duration = Duration::from_secs(220);
 const MAX_OUTPUT: u64 = 4096;
 const PREPARE_TOOLS: &str =
     include_str!("../../../streaming-images/vast-docker/prepare-native-tools.sh");
+const INSTALL_COMPATIBILITY_RUNTIME: &str =
+    include_str!("../../../streaming-images/vast-docker/install-proot-next.py");
+const COMPATIBILITY_RUNTIME_TIMEOUT: Duration = Duration::from_secs(150);
 const INSTALL_ARTIFACT: &str =
     include_str!("../../../streaming-images/vast-docker/install-streaming-artifact.sh");
 const SUNSHINE_STARTUP: &str =
@@ -52,6 +55,7 @@ pub(crate) enum ProvisionStage {
     VerifyRental,
     WaitForSsh,
     PrepareContainer,
+    InstallCompatibilityRuntime,
     PrepareNvidia,
     InstallSunshine,
     InstallRelay,
@@ -114,6 +118,10 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     .await
     .map_err(|_| AppError::Timeout("Docker package setup timed out".into()))??;
     Ok(())
+    }).await?;
+    job.stage(ProvisionStage::InstallCompatibilityRuntime, async {
+        job.check_boundary().await?;
+        install_compatibility_runtime(&remote, &known_hosts, instance_id).await
     }).await?;
     job.stage(ProvisionStage::PrepareNvidia, async {
     // Vast, not the container, owns the driver. Do not run the VM repair/reboot path.
@@ -327,6 +335,9 @@ async fn run_scoped_step(
             printf '{marker} %s invalid_scope\n' "$1"
             exit 0
         fi
+        # Bind Python setup to the authorized rental, not the report nonce or
+        # an optional provider environment variable.
+        export NOLAND_INSTANCE_ID="$2"
         {script}
     "#
     );
@@ -358,6 +369,8 @@ async fn run_scoped_step(
                 Some("install_failed") => Err(AppError::Provisioning("Neither default app completed installation. Check available disk space, access to Flathub, and the fixed status records in /opt/noland/runtime/default-apps/last-status.log, then Resume. Partial downloads were retained.".into())),
                 Some("root_required") => Err(AppError::Provisioning("The default-app installer requires root SSH access before dropping privileges to the managed desktop user. Check the rental's SSH user, then Resume.".into())),
                 Some("managed_runtime_required") => Err(AppError::Provisioning("The expected managed NVIDIA Xorg desktop manifest was not found or did not match. Resume to revalidate desktop configuration before installing apps.".into())),
+                Some("wrong_rental") => Err(AppError::Provisioning("The application runtime belongs to a different rental or its ownership record changed. Existing data was retained; review the allocation and runtime manifests before resuming.".into())),
+                Some("proot_probe_failed" | "bottles_compatibility_failed") => Err(AppError::Provisioning("The non-root PRoot application compatibility probe failed. Check /opt/noland/runtime/default-apps/last-status.log; no native or sandbox-disabling fallback was attempted.".into())),
                 Some("account_changed") => Err(AppError::Provisioning("The managed desktop account no longer matches its manifest. Review the noland-stream UID, GID, home and nologin shell before resuming; the installer did not replace the account.".into())),
                 Some("unsafe_path") => Err(AppError::Provisioning("A managed runtime or app path failed ownership, permissions or file-safety checks. Review /opt/noland/runtime before resuming; do not bypass these checks.".into())),
                 Some("busy") => Err(AppError::Provisioning("Another managed desktop or default-app operation holds the startup lock. Wait for it to finish, then Resume.".into())),
@@ -384,6 +397,9 @@ async fn run_scoped_step(
             Some("session_not_ready") => Err(AppError::Provisioning("The managed desktop, audio, or Sunshine service failed to start. Bounded service logs are retained under /opt/noland/runtime/control/ on the rental.".into())),
             Some("configuration_changed") => Err(AppError::Provisioning("The installed managed desktop has a different configuration. It was retained without restarting or overwriting the existing session.".into())),
             Some("missing_tools") => Err(AppError::Provisioning("The container desktop dependencies were not installed completely.".into())),
+            Some("wrong_rental" | "allocation_identity_required") => Err(AppError::Provisioning("The managed application runtime could not be bound to this authorized rental. Resume with this app build to revalidate the allocation; existing runtime data was retained.".into())),
+            Some("app_runtime_conflict") => Err(AppError::Provisioning("The installed application compatibility helper differs from this build. Existing files were preserved; review the managed helper before replacing it.".into())),
+            Some("proot_probe_failed") => Err(AppError::Provisioning("PRoot could not run as the managed desktop user. Check container ptrace permissions and the pinned runtime; no root or native fallback was attempted.".into())),
             Some("invalid_edid" | "edid_required") => Err(AppError::Provisioning("A valid saved display EDID is required for the NVIDIA Xorg desktop. Regenerate it in Settings.".into())),
             Some("missing_nvidia_xorg") => Err(AppError::Provisioning("The assigned NVIDIA driver's Xorg modules are missing from the container. The host driver was not changed.".into())),
             Some("invalid_gpu_bus_id" | "gpu_not_assigned" | "gpu_selection_required" | "invalid_driver_version") => Err(AppError::Provisioning("The NVIDIA desktop could not select one assigned GPU and matching driver.".into())),
@@ -402,6 +418,69 @@ async fn run_scoped_step(
             _ => Err(AppError::Provisioning("Docker setup did not return a valid stage result.".into())),
         }
     }).await.map_err(|_| AppError::Timeout("Docker setup stage timed out".into()))?
+}
+
+async fn install_compatibility_runtime(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+) -> AppResult<()> {
+    // Unlike nonce-based stages, this installer requires the allocation ID. Rental
+    // verification and pinned SSH supply authorization; the ID only checks scope.
+    let line = format!("python3 -I -B - {instance_id}");
+    let mut command = remote.pinned_automation_command(&line, known_hosts)?;
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    tokio::time::timeout(COMPATIBILITY_RUNTIME_TIMEOUT, async {
+        let mut child = command.spawn().map_err(|_| AppError::Command(
+            "Could not start managed SSH for PRoot Next installation".into(),
+        ))?;
+        let mut stdin = child.stdin.take().ok_or_else(invalid_report)?;
+        let stdout = child.stdout.take().ok_or_else(invalid_report)?;
+        let stderr = child.stderr.take().ok_or_else(invalid_report)?;
+        let transmit = async move {
+            let result = stdin.write_all(INSTALL_COMPATIBILITY_RUNTIME.as_bytes()).await;
+            let closed = stdin.shutdown().await;
+            Ok::<_, AppError>(result.and(closed))
+        };
+        let (sent, output, diagnostics) =
+            tokio::try_join!(transmit, read_ssh_output(stdout), read_ssh_output(stderr))?;
+        let status = child.wait().await.map_err(|_| invalid_report())?;
+        if status.code() == Some(255) {
+            return Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into()));
+        }
+        parse_compatibility_runtime_result(&output, instance_id, sent.is_ok(), status.success())
+    }).await.map_err(|_| AppError::Timeout(
+        "PRoot Next installation timed out. Resume to revalidate the pinned runtime; missing output is not installation readiness.".into(),
+    ))?
+}
+
+fn parse_compatibility_runtime_result(
+    output: &[u8],
+    instance_id: u64,
+    transmitted: bool,
+    success: bool,
+) -> AppResult<()> {
+    // Require exactly one protocol line, not a success substring among diagnostics.
+    let text = std::str::from_utf8(output).unwrap_or("");
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let prefix = format!("NOLAND_DOCKER_SETUP_V1 {instance_id} ");
+    let result = line.strip_prefix(&prefix);
+    let reason = match result {
+        Some("proot_next_ready") if transmitted && success => return Ok(()),
+        Some("total_timeout") => return Err(AppError::Timeout("PRoot Next reached its installation deadline. Check HTTPS access and disk space, then Resume to revalidate.".into())),
+        Some("invalid_scope" | "wrong_rental" | "root_required") => "the authorized container identity or root SSH account could not be confirmed",
+        Some("unsupported_arch") => "only Linux x86_64 has a reviewed PRoot Next artifact; use a supported rental",
+        Some("artifact_unverified" | "artifact_mismatch" | "size_limit") => "the artifact failed the pinned size, SHA256 or architecture checks; no alternate binary was trusted",
+        Some("download_failed") => "the pinned GitHub release could not be downloaded; check system CA trust and HTTPS access to GitHub and release-assets.githubusercontent.com",
+        Some("unsafe_path" | "manifest_invalid" | "managed_runtime_required" | "account_changed" | "existing_install_conflict") => "managed paths, ownership records or the desktop account conflict with existing state; review /opt/noland/tools/proot-next and /opt/noland/runtime without relaxing safeguards",
+        Some("backup_conflict") => "a retained PRoot Next backup conflicts with its expected contents; review it without overwriting recovery data",
+        Some("busy") => "another managed runtime operation holds a lock; wait for it to finish before resuming",
+        Some("invalid_arguments" | "isolated_python_required") => "the installer rejected the invocation protocol; update or repair the app integration",
+        Some("interrupted") => "the installer was interrupted; Resume to revalidate the installed bytes",
+        Some("install_failed" | "installer_error") => "the installer could not finish; check disk space and managed path permissions before resuming",
+        _ => "no single verified successful result was returned for this rental",
+    };
+    Err(AppError::Provisioning(format!("PRoot Next installation failed: {reason}.")))
 }
 
 async fn read_artifact(kind: artifacts::Kind) -> AppResult<Artifact> {
@@ -554,6 +633,20 @@ mod tests {
             ssh_failure_hint(b"root@host: Permission denied (publickey).")
                 .contains("rejected the managed public key")
         );
+    }
+
+    #[test]
+    fn compatibility_runtime_requires_exact_scoped_success_and_complete_transfer() {
+        let line = b"NOLAND_DOCKER_SETUP_V1 42 proot_next_ready\n";
+        assert!(parse_compatibility_runtime_result(line, 42, true, true).is_ok());
+        assert!(parse_compatibility_runtime_result(line, 43, true, true).is_err());
+        assert!(parse_compatibility_runtime_result(line, 42, false, true).is_err());
+        assert!(parse_compatibility_runtime_result(line, 42, true, false).is_err());
+        assert!(parse_compatibility_runtime_result(&[line.as_slice(), line.as_slice()].concat(), 42, true, true).is_err());
+        assert!(parse_compatibility_runtime_result(b"NOLAND_DOCKER_SETUP_V1 42 pass\n", 42, true, true).is_err());
+        assert!(parse_compatibility_runtime_result(b"NOLAND_DOCKER_SETUP_V1 42 artifact_mismatch\n", 42, true, false).is_err());
+        assert!(parse_compatibility_runtime_result(b"", 42, true, true).is_err());
+        assert!(parse_compatibility_runtime_result(&[b"banner\n".as_slice(), line.as_slice()].concat(), 42, true, true).is_err());
     }
 
     #[test]
