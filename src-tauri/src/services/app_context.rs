@@ -37,6 +37,10 @@ pub struct AppContext {
     pub offer_cache: Arc<RwLock<Vec<OfferCandidate>>>,
 
     pub orchestration_guard: Arc<Mutex<bool>>,
+    pub quit_rental_cleanup: Arc<AtomicBool>,
+    /// Native target of the current provisioning job; zero until Vast assigns one.
+    /// Target changes are serialized by `orchestration_guard`.
+    pub provisioning_instance_id: Arc<AtomicU64>,
     pub provisioning_epoch: Arc<AtomicU64>,
     pub cancel_requested: Arc<AtomicBool>,
     pub pending_start: Arc<Mutex<Option<OrchestrationStartRequest>>>,
@@ -125,6 +129,8 @@ impl AppContext {
             offer_cache: Arc::new(RwLock::new(Vec::new())),
 
             orchestration_guard: Arc::new(Mutex::new(false)),
+            quit_rental_cleanup: Arc::new(AtomicBool::new(false)),
+            provisioning_instance_id: Arc::new(AtomicU64::new(0)),
             provisioning_epoch: Arc::new(AtomicU64::new(0)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             pending_start: Arc::new(Mutex::new(None)),
@@ -232,7 +238,9 @@ impl AppContext {
         Ok(fresh_state)
     }
 
-    pub async fn emit_progress(&self, app: &AppHandle, event: ProvisioningEvent) {
+    pub async fn emit_progress(&self, app: &AppHandle, mut event: ProvisioningEvent) {
+        let target = self.provisioning_instance_id.load(Ordering::SeqCst);
+        event.instance_id = (target != 0).then_some(target);
         {
             let mut logs = self.provisioning_logs.write().await;
             logs.insert(0, event.clone());

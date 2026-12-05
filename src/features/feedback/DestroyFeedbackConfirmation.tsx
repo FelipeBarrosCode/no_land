@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../components/ui/Button";
-import { translate } from "../../lib/i18n";
+import { translate, translateSource } from "../../lib/i18n";
 import { feedbackReviewEligibility, feedbackStageReview } from "../../lib/feedbackBackend";
 import { feedbackInstanceId, feedbackViewerKey, normalizeFeedbackReview, stageFeedbackThenDestroy } from "../../lib/feedbackModel";
 import { useFeedbackStore } from "./feedbackStore";
@@ -8,7 +8,7 @@ import { useFeedbackStore } from "./feedbackStore";
 export function DestroyFeedbackConfirmation({ instanceId, disabled, onDestroy, onCancel }: {
   instanceId: number;
   disabled: boolean;
-  onDestroy: (instanceId: number) => Promise<void>;
+  onDestroy: (instanceId: number, skipBackup?: boolean) => Promise<void>;
   onCancel: () => void;
 }) {
   const status = useFeedbackStore((s) => s.status);
@@ -45,11 +45,11 @@ export function DestroyFeedbackConfirmation({ instanceId, disabled, onDestroy, o
 
   const showReview = status.enabled && reviewKey !== null && eligibilityKey === reviewKey;
   const draft = normalizeFeedbackReview(score, comment);
-  async function destroy(submit: boolean) {
+  async function destroy(submit: boolean, skipBackup = false) {
     if (started.current || disabled || (submit && (!showReview || !draft))) return;
     started.current = true;
     setRunning(true); setDestroyError(null);
-    const performDestroy = async () => { await onDestroy(instanceId); onCancel(); };
+    const performDestroy = async () => { await onDestroy(instanceId, skipBackup); onCancel(); };
     try {
       if (showReview && providerInstanceId && feedbackViewerKey(useFeedbackStore.getState().status) === viewer) {
         // Native defines both nulls as an independent revisioned tombstone.
@@ -65,9 +65,9 @@ export function DestroyFeedbackConfirmation({ instanceId, disabled, onDestroy, o
       } else {
         await performDestroy();
       }
-    } catch {
+    } catch (error) {
       invalidate();
-      setDestroyError(translate("feedback.destroy.error"));
+      setDestroyError(error instanceof Error ? error.message : translate("feedback.destroy.error"));
     } finally { started.current = false; setRunning(false); }
   }
 
@@ -76,6 +76,7 @@ export function DestroyFeedbackConfirmation({ instanceId, disabled, onDestroy, o
       className="min-w-0 space-y-3 rounded border border-red-500/40 bg-red-900/20 p-3 text-[1.05rem] leading-snug text-red-200 [overflow-wrap:anywhere] [&_button]:max-w-full [&_button>span]:min-w-0 [&_button>span]:flex-wrap"
       onKeyDown={(event) => { if (event.key === "Escape" && !started.current) { event.stopPropagation(); onCancel(); } }}>
       <p><strong>{translate("feedback.destroy.title", { instanceId })}</strong> {translate("instance.destroy.noBackup")}</p>
+      <p>{translateSource("Destroy without backup can interrupt active work. Unsaved files on the cloud PC will be lost.")}</p>
       {checking && <p role="status" className="text-[#9ec4df]">{translate("feedback.destroy.checking")}</p>}
       {showReview && <fieldset disabled={running || disabled} className="space-y-3 border border-[#495188] p-3 text-[#c6dbf4]">
         <legend>{translate("feedback.destroy.legend")}</legend>
@@ -98,6 +99,9 @@ export function DestroyFeedbackConfirmation({ instanceId, disabled, onDestroy, o
       <div className="flex flex-wrap gap-2">
         {showReview && <Button variant="danger" disabled={disabled || running || !draft} onClick={() => void destroy(true)}>{translate("feedback.destroy.submit")}</Button>}
         <Button variant="danger" disabled={disabled || running} loading={running} loadingText={translate("feedback.destroy.running")} onClick={() => void destroy(false)}>{showReview ? translate("feedback.destroy.skip") : translate("feedback.destroy.confirm")}</Button>
+        <Button variant="danger" disabled={running || disabled} onClick={() => void destroy(false, true)}>
+          {translateSource("Destroy without backup")}
+        </Button>
         <Button variant="ghost" disabled={running || disabled} onClick={onCancel}>{translate("common.cancel")}</Button>
       </div>
       {running && <p role="status">{translate("feedback.destroy.started")}</p>}

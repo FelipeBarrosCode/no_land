@@ -92,12 +92,22 @@ impl SharedStorageManager {
         remote: &RemoteExec,
         target_user: &str,
     ) -> AppResult<(EphemeralRcloneSession, String)> {
+        Self::prepare_agent_operation_with_destination(context, remote, target_user, false).await
+    }
+
+    async fn prepare_agent_operation_with_destination(
+        context: &AppContext,
+        remote: &RemoteExec,
+        target_user: &str,
+        require_destination: bool,
+    ) -> AppResult<(EphemeralRcloneSession, String)> {
+        let active = Self::resolve_active_profile(context).await?;
+        if require_destination {
+            active.require_destination_ready()?;
+        }
         Self::ensure_rclone_installed(remote).await?;
         ensure_state_agent(remote, target_user).await?;
         let session_op = Uuid::new_v4().to_string();
-        // Resolve once: a profile switch during these awaits must not pair one
-        // provider's session with another provider's repository key.
-        let active = Self::resolve_active_profile(context).await?;
         let session = mint_ephemeral_session(
             &active.profile.provider,
             &active.credentials,
@@ -125,7 +135,9 @@ impl SharedStorageManager {
         master_key_hex: Option<&str>,
     ) -> AppResult<serde_json::Value> {
         let _invalidate = BrowseMutationGuard::new(context);
-        let (session, key) = Self::prepare_agent_operation(context, remote, target_user).await?;
+        let (session, key) =
+            Self::prepare_agent_operation_with_destination(context, remote, target_user, true)
+                .await?;
         let hex = master_key_hex.unwrap_or(key.as_str());
         let submission = queue_or_reattach(
             context,
@@ -167,7 +179,9 @@ impl SharedStorageManager {
         master_key_hex: Option<&str>,
     ) -> AppResult<serde_json::Value> {
         let _invalidate = BrowseMutationGuard::new(context);
-        let (session, key) = Self::prepare_agent_operation(context, remote, target_user).await?;
+        let (session, key) =
+            Self::prepare_agent_operation_with_destination(context, remote, target_user, true)
+                .await?;
         let hex = master_key_hex.unwrap_or(key.as_str());
         let submission = queue_or_reattach(
             context,

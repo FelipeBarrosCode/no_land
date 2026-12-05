@@ -38,6 +38,18 @@ pub(crate) struct ActiveSharedStorageProfile {
     pub credentials: StorageCredential,
     pub provider_fields: HashMap<String, String>,
     pub remote_name: String,
+    destination_ready: bool,
+}
+
+impl ActiveSharedStorageProfile {
+    pub(crate) fn require_destination_ready(&self) -> AppResult<()> {
+        if !self.destination_ready {
+            return Err(AppError::InvalidInput(
+                "Create or verify the destination in Settings > Cloud Storage before starting a backup.".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -183,215 +195,140 @@ impl SharedStorageManager {
         })
     }
 
-    /// Test the Backblaze B2 configuration by creating the rclone remote
-    /// and running a lightweight `rclone ls`.
     pub async fn test_configuration(
         context: &AppContext,
         remote: &RemoteExec,
         target_user: &str,
     ) -> AppResult<()> {
-        let _ = Self::test_profile_connection(context, remote, target_user, None).await?;
+        let result =
+            Self::test_profile_connection(context, remote, target_user, None, false).await?;
+        if let Some(error) = result.error {
+            return Err(AppError::Provisioning(error));
+        }
         Ok(())
     }
 
     pub async fn test_profile_connection(
         context: &AppContext,
         remote: &RemoteExec,
-        target_user: &str,
+        _target_user: &str,
         profile_id: Option<&str>,
+        prepare_destination: bool,
     ) -> AppResult<crate::models::application_bundle::SharedStorageTestResult> {
+        // A provider may rate limit or bill creation; do not race duplicate
+        // setup/test requests against the same or overlapping remote roots.
+        static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = SETUP.lock().await;
         let started = Instant::now();
-        info!(
-            event = "shared_storage_test_start",
-            target_user = target_user,
-            profile_id = profile_id.unwrap_or("<active>"),
-            "Shared storage configuration test started"
-        );
-
-        let active_profile = Self::resolve_profile(context, profile_id).await?;
-
+        let active = Self::resolve_profile(context, profile_id).await?;
+        if !prepare_destination {
+            active.require_destination_ready()?;
+        }
+        let profile = &active.profile;
+        let provider = super::rclone_adapter::map_provider(&profile.provider)?;
+        let destination = super::rclone_adapter::storage_source(
+            &profile.provider,
+            &active.credentials,
+            &active.provider_fields,
+            profile.bucket.as_deref(),
+            profile.prefix.as_deref(),
+            &active.remote_name,
+        )?;
+        let base = setup_destination_base(&active, provider, &destination)?;
         Self::ensure_rclone_installed(remote).await?;
-        Self::configure_rclone_remote_for_profile(remote, target_user, &active_profile).await?;
-
-        let source = Self::build_profile_storage_source(&active_profile);
-        let list_cmd = format!(
-            "{}{rclone} lsf {src} --max-depth 1 2>&1 | sed -n '1,20p'",
-            remote.sudo_as_user_prefix(target_user),
-            rclone = "rclone",
-            src = shell_escape(&source),
-        );
-
-        let list_output = {
-            let remote = remote.clone();
-            tokio::task::spawn_blocking(move || remote.ssh(&list_cmd, Duration::from_secs(60)))
-                .await
-                .map_err(|e| AppError::Command(format!("join failure: {e}")))??
-        };
-
-        let test_stdout = redact_profile_secrets(&list_output.stdout, &active_profile);
-        let test_stderr = redact_profile_secrets(&list_output.stderr, &active_profile);
-        info!(
-            event = "shared_storage_test_output",
-            target_user = target_user,
-            status_code = list_output.status_code,
-            stdout = %test_stdout.trim(),
-            stderr = %test_stderr.trim(),
-            "Shared storage test command output"
-        );
-
-        if list_output.status_code != 0 {
-            let combined = redact_profile_secrets(
-                &format!("{}\n{}", list_output.stdout, list_output.stderr),
-                &active_profile,
-            );
-            let actionable = extract_actionable_rclone_error(&combined)
-                .unwrap_or_else(|| combined.trim().to_string());
-            return Ok(crate::models::application_bundle::SharedStorageTestResult {
-                authenticated: false,
-                can_list: false,
-                can_write: false,
-                can_read: false,
-                can_delete_test_object: false,
-                repository_accessible: false,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                error: Some(actionable),
-            });
+        let mut config = Self::build_rclone_config_content(&active)?;
+        if prepare_destination && profile.provider == StorageProvider::AmazonS3 {
+            if let Some(region) = active
+                .provider_fields
+                .get("region")
+                .map(|value| value.trim())
+            {
+                if !region.is_empty() && region != "us-east-1" {
+                    if region.len() > 64
+                        || !region
+                            .bytes()
+                            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+                    {
+                        return Err(AppError::InvalidInput("Invalid Amazon S3 region.".into()));
+                    }
+                    config.push_str(&format!("location_constraint = {region}\n"));
+                }
+            }
         }
-
-        let marker = format!(
-            "noland-shared-storage-test-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        );
-        let local_test_path = format!("/tmp/{}.txt", marker);
-        let remote_test_path = format!("{}/.noland-healthcheck/{}.txt", source, marker);
-        let write_local_cmd = format!(
-            "{}bash -lc 'printf %s {marker} > {path} && chmod 600 {path}'",
-            remote.sudo_as_user_prefix(target_user),
-            marker = shell_escape(&marker),
-            path = shell_escape(&local_test_path),
-        );
-        {
-            let remote = remote.clone();
-            tokio::task::spawn_blocking(move || {
-                remote.ssh(&write_local_cmd, Duration::from_secs(30))
-            })
-            .await
-            .map_err(|e| AppError::Command(format!("join failure: {e}")))??;
+        if prepare_destination && profile.provider == StorageProvider::GoogleCloudStorage {
+            if let Some(project) = active
+                .provider_fields
+                .get("project_number")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+            {
+                if project.len() > 32 || !project.bytes().all(|ch| ch.is_ascii_digit()) {
+                    return Err(AppError::InvalidInput(
+                        "Google Cloud project number must contain only digits.".into(),
+                    ));
+                }
+                config.push_str(&format!("project_number = {project}\n"));
+            }
         }
-
-        let upload_cmd = format!(
-            "{}rclone copyto {local} {remote_path} 2>&1",
-            remote.sudo_as_user_prefix(target_user),
-            local = shell_escape(&local_test_path),
-            remote_path = shell_escape(&remote_test_path),
-        );
-        let upload_output = {
-            let remote = remote.clone();
-            tokio::task::spawn_blocking(move || remote.ssh(&upload_cmd, Duration::from_secs(60)))
-                .await
-                .map_err(|e| AppError::Command(format!("join failure: {e}")))??
+        let script = include_str!("../../../scripts/prepare_shared_storage_destination.sh");
+        let mode = if prepare_destination {
+            "prepare"
+        } else {
+            "test"
         };
-        if upload_output.status_code != 0 {
-            let combined = redact_profile_secrets(
-                &format!("{}\n{}", upload_output.stdout, upload_output.stderr),
-                &active_profile,
-            );
-            let actionable = extract_actionable_rclone_error(&combined)
-                .unwrap_or_else(|| combined.trim().to_string());
-            return Ok(crate::models::application_bundle::SharedStorageTestResult {
-                authenticated: true,
-                can_list: true,
-                can_write: false,
-                can_read: false,
-                can_delete_test_object: false,
-                repository_accessible: true,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                error: Some(format!("Write test failed: {actionable}")),
-            });
-        }
-
-        let read_cmd = format!(
-            "{}rclone cat {remote_path} 2>&1",
-            remote.sudo_as_user_prefix(target_user),
-            remote_path = shell_escape(&remote_test_path),
-        );
-        let read_output = {
-            let remote = remote.clone();
-            tokio::task::spawn_blocking(move || remote.ssh(&read_cmd, Duration::from_secs(60)))
-                .await
-                .map_err(|e| AppError::Command(format!("join failure: {e}")))??
-        };
-        if read_output.status_code != 0 || !read_output.stdout.contains(&marker) {
-            let combined = redact_profile_secrets(
-                &format!("{}\n{}", read_output.stdout, read_output.stderr),
-                &active_profile,
-            );
-            let actionable = extract_actionable_rclone_error(&combined)
-                .unwrap_or_else(|| combined.trim().to_string());
-            return Ok(crate::models::application_bundle::SharedStorageTestResult {
-                authenticated: true,
-                can_list: true,
-                can_write: true,
-                can_read: false,
-                can_delete_test_object: false,
-                repository_accessible: true,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                error: Some(format!("Read test failed: {actionable}")),
-            });
-        }
-
-        let delete_cmd = format!(
-            "{}rclone deletefile {remote_path} 2>&1",
-            remote.sudo_as_user_prefix(target_user),
-            remote_path = shell_escape(&remote_test_path),
-        );
-        let delete_output = {
-            let remote = remote.clone();
-            tokio::task::spawn_blocking(move || remote.ssh(&delete_cmd, Duration::from_secs(60)))
-                .await
-                .map_err(|e| AppError::Command(format!("join failure: {e}")))??
-        };
-        if delete_output.status_code != 0 {
-            let combined = redact_profile_secrets(
-                &format!("{}\n{}", delete_output.stdout, delete_output.stderr),
-                &active_profile,
-            );
-            let actionable = extract_actionable_rclone_error(&combined)
-                .unwrap_or_else(|| combined.trim().to_string());
-            return Ok(crate::models::application_bundle::SharedStorageTestResult {
-                authenticated: true,
-                can_list: true,
-                can_write: true,
-                can_read: true,
-                can_delete_test_object: false,
-                repository_accessible: true,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                error: Some(format!("Delete test failed: {actionable}")),
-            });
-        }
-
-        let cleanup_cmd = format!(
-            "{}rm -f {path} >/dev/null 2>&1 || true",
-            remote.sudo_prefix(),
-            path = shell_escape(&local_test_path),
-        );
-        let _ = {
-            let remote = remote.clone();
-            tokio::task::spawn_blocking(move || remote.ssh(&cleanup_cmd, Duration::from_secs(15)))
-                .await
-                .map_err(|e| AppError::Command(format!("join failure: {e}")))??
-        };
-
-        Ok(crate::models::application_bundle::SharedStorageTestResult {
-            authenticated: true,
-            can_list: true,
-            can_write: true,
-            can_read: true,
-            can_delete_test_object: true,
-            repository_accessible: true,
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-            error: None,
+        let marker = format!("noland-{}", uuid::Uuid::new_v4());
+        let arguments = [
+            script,
+            "noland-storage-probe",
+            mode,
+            provider.backend_type(),
+            base.as_str(),
+            destination.as_str(),
+            marker.as_str(),
+        ];
+        let quoted = arguments.map(|arg| format!("'{}'", shell_escape(arg)));
+        let command = format!("bash -c {}", quoted.join(" "));
+        let remote = remote.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            remote.ssh_with_stdin(&command, config.into_bytes(), Duration::from_secs(120))
         })
+        .await
+        .map_err(|_| AppError::Command("Shared storage setup task did not finish.".into()))??;
+        let verified = output.status_code == 0
+            && output.stdout.trim() == "NOLAND_STORAGE_DESTINATION_VERIFIED";
+        if verified != active.destination_ready {
+            let same_destination =
+                |reference: &crate::models::application_bundle::ProfileReference| {
+                    reference.id == profile.id
+                        && reference
+                            .provider
+                            .as_ref()
+                            .is_none_or(|saved| saved == &profile.provider)
+                        && reference.bucket == profile.bucket
+                        && reference.prefix == profile.prefix
+                };
+            let updated = context
+                .update_state(|state| {
+                    if let Some(reference) = state
+                        .shared_storage_profiles
+                        .iter_mut()
+                        .find(|reference| same_destination(reference))
+                    {
+                        reference.destination_ready = verified;
+                    }
+                })
+                .await?;
+            if !updated.shared_storage_profiles.iter().any(|reference| {
+                same_destination(reference) && reference.destination_ready == verified
+            }) {
+                return Err(AppError::State("The storage profile changed during setup. Review the destination before trying again.".into()));
+            }
+        }
+        Ok(destination_probe_result(
+            output.status_code,
+            verified,
+            started.elapsed(),
+        ))
     }
 
     /// Legacy whole-instance backup entrypoint.
@@ -734,7 +671,11 @@ impl SharedStorageManager {
                 reference.id
             ),
             repository_id: String::new(),
-            status: SharedStorageStatus::Connected,
+            status: if reference.destination_ready {
+                SharedStorageStatus::Connected
+            } else {
+                SharedStorageStatus::DestinationSetupRequired
+            },
             last_verified_at: None,
             protected_bundles_count: 0,
             total_stored_bytes: 0,
@@ -755,6 +696,7 @@ impl SharedStorageManager {
             credentials: stored.credentials.clone(),
             provider_fields: stored.provider_fields.clone(),
             remote_name,
+            destination_ready: reference.destination_ready,
         })
     }
 
@@ -1328,6 +1270,77 @@ with open(manifest, 'w', encoding='utf-8') as handle:
     handle.write('}\n')
 "#;
 
+fn setup_destination_base(
+    active: &ActiveSharedStorageProfile,
+    provider: noland_rclone_adapter::ProviderKind,
+    destination: &str,
+) -> AppResult<String> {
+    let invalid = || {
+        AppError::InvalidInput("The profile needs a valid, explicit bucket, container, or folder destination. Reconnect it with the correct name.".into())
+    };
+    let (remote, path) = destination.split_once(':').ok_or_else(invalid)?;
+    if remote != active.remote_name
+        || path.trim().is_empty()
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+        || path.trim_matches('/').trim().is_empty()
+    {
+        return Err(invalid());
+    }
+    if provider.uses_bucket_root() {
+        let bucket = active
+            .profile
+            .bucket
+            .as_deref()
+            .or_else(|| {
+                ["bucket", "space_name", "container"]
+                    .into_iter()
+                    .find_map(|key| active.provider_fields.get(key).map(String::as_str))
+            })
+            .ok_or_else(invalid)?;
+        if bucket.is_empty()
+            || bucket
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | ':'))
+            || path.split('/').next() != Some(bucket)
+        {
+            return Err(invalid());
+        }
+        return Ok(format!("{remote}:{bucket}"));
+    }
+    Ok(destination.to_owned())
+}
+
+fn destination_probe_result(
+    status: i32,
+    verified: bool,
+    elapsed: Duration,
+) -> crate::models::application_bundle::SharedStorageTestResult {
+    use crate::models::application_bundle::SharedStorageTestResult;
+    let listed = verified || matches!(status, 23..=25);
+    SharedStorageTestResult {
+        authenticated: listed,
+        can_list: listed,
+        can_write: verified || matches!(status, 24 | 25),
+        can_read: verified || status == 25,
+        can_delete_test_object: verified,
+        repository_accessible: verified,
+        latency_ms: Some(elapsed.as_millis() as u64),
+        error: if verified {
+            None
+        } else {
+            Some(match status {
+            21 => "Could not list the destination. Check that it exists and that this credential can list it.",
+            22 => "Could not create the destination. Check the name, region, and create permission, or create it with your provider and verify it here.",
+            23 => "Could not write the test object. Check the destination and write permission.",
+            24 => "Could not read back and verify the test object.",
+            25 => "Could not delete the test object. Check delete permission; a test object may remain in .noland-healthcheck.",
+            _ => "The remote destination probe did not complete. Check the selected server and retry.",
+        }.into())
+        },
+    }
+}
+
 fn shell_escape(input: &str) -> String {
     input.replace('\'', "'\"'\"'")
 }
@@ -1373,92 +1386,6 @@ fn extract_actionable_rclone_error(output: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Generate the crypt remote overlay name from the base remote name.
-fn redact_profile_secrets(input: &str, active_profile: &ActiveSharedStorageProfile) -> String {
-    let mut result = input.to_string();
-
-    match &active_profile.credentials {
-        StorageCredential::BackblazeB2 {
-            key_id,
-            application_key,
-        } => {
-            if !key_id.is_empty() {
-                result = result.replace(key_id, "***REDACTED***");
-            }
-            if !application_key.is_empty() {
-                result = result.replace(application_key, "***REDACTED***");
-            }
-        }
-        StorageCredential::S3 {
-            access_key_id,
-            secret_access_key,
-            session_token,
-        } => {
-            if !access_key_id.is_empty() {
-                result = result.replace(access_key_id, "***REDACTED***");
-            }
-            if !secret_access_key.is_empty() {
-                result = result.replace(secret_access_key, "***REDACTED***");
-            }
-            if let Some(session_token) = session_token.as_ref().filter(|v: &&String| !v.is_empty())
-            {
-                result = result.replace(session_token, "***REDACTED***");
-            }
-        }
-        StorageCredential::OAuth2 {
-            access_token,
-            refresh_token,
-            ..
-        } => {
-            if !access_token.is_empty() {
-                result = result.replace(access_token, "***REDACTED***");
-            }
-            if let Some(refresh_token) = refresh_token.as_ref().filter(|v: &&String| !v.is_empty())
-            {
-                result = result.replace(refresh_token, "***REDACTED***");
-            }
-        }
-        StorageCredential::UsernamePassword { username, password } => {
-            if !username.is_empty() {
-                result = result.replace(username, "***REDACTED***");
-            }
-            if !password.is_empty() {
-                result = result.replace(password, "***REDACTED***");
-            }
-        }
-        StorageCredential::SshKey {
-            username,
-            private_key,
-            passphrase,
-        } => {
-            if !username.is_empty() {
-                result = result.replace(username, "***REDACTED***");
-            }
-            if !private_key.is_empty() {
-                result = result.replace(private_key, "***REDACTED***");
-            }
-            if let Some(passphrase) = passphrase.as_ref().filter(|v: &&String| !v.is_empty()) {
-                result = result.replace(passphrase, "***REDACTED***");
-            }
-        }
-        StorageCredential::ServiceAccount { json } => {
-            if !json.is_empty() {
-                result = result.replace(json, "***REDACTED***");
-            }
-        }
-    }
-
-    for value in active_profile.provider_fields.values() {
-        if !value.is_empty()
-            && (value.contains("secret") || value.contains('{') || value.len() > 24)
-        {
-            result = result.replace(value, "***REDACTED***");
-        }
-    }
-
-    result
 }
 
 #[cfg(test)]

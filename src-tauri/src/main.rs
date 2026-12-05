@@ -668,6 +668,7 @@ fn main() {
             test_shared_storage_config,
             list_storage_providers,
             save_static_provider_credentials,
+            check_shared_storage_bucket_access,
             test_shared_storage_connection,
             get_shared_storage_profiles,
             set_active_shared_storage_profile,

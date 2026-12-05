@@ -690,6 +690,7 @@ mod tests {
             bucket: None,
             prefix: None,
             active: true,
+            destination_ready: true,
         });
         state.shared_storage_credentials.repository_key_hex = hex::encode([7; 32]);
         state.shared_storage_credentials.profiles.insert(

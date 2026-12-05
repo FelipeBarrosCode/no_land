@@ -138,7 +138,7 @@ import type {
   VastWalletSummary,
   ProviderDefinition,
   ProfileReference,
-  SharedStorageProfile,
+
   SharedStorageTestResult,
   LaunchLibraryResponse,
   LaunchSoftwareJob,
@@ -264,8 +264,8 @@ interface AppStore {
     bucket: string | null,
     prefix: string | null,
     displayName: string,
-  ) => Promise<void>;
-  testStorageConnection: (profileId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  testStorageConnection: (profileId: string, prepareDestination?: boolean) => Promise<void>;
   loadSharedStorageProfiles: () => Promise<void>;
   setActiveStorageProfile: (profileId: string) => Promise<void>;
   disconnectStorageProfile: (profileId: string) => Promise<void>;
@@ -342,7 +342,8 @@ interface AppStore {
     sunshinePassword: string,
   ) => Promise<void>;
   rebootInstanceServices: (instanceId: number) => Promise<string | null>;
-  destroyInstance: (instanceId: number) => Promise<void>;
+  destroyingInstanceId: number | null;
+  destroyInstance: (instanceId: number, skipBackup?: boolean) => Promise<void>;
 
   micConfig: InstanceMicConfig | null;
   micStatus: InstanceMicRuntimeStatus | null;
@@ -464,9 +465,9 @@ interface AsyncActionOptions {
   key: string;
   label: string;
   detail?: string;
+  instanceId?: number;
   blocking?: boolean;
   background?: boolean;
-  instanceId?: number;
   deletionPlan?: BlockingActionState["deletionPlan"];
 }
 
@@ -603,7 +604,7 @@ async function applyProvisioningEventState(
     }
   }
 
-  if (event.state === "Ready") {
+  if (event.state === "Ready" || event.state === "Idle") {
     try {
       latestAppState = await getAppState();
     } catch {
@@ -665,7 +666,7 @@ async function applyProvisioningEventState(
       return updates;
     }
 
-    if (event.isError || PROVISIONING_INTERACTIVE_STATES.has(event.state)) {
+    if (event.isError || event.state === "Idle" || PROVISIONING_INTERACTIVE_STATES.has(event.state)) {
       updates.busy = false;
       if (state.blockingAction?.key === "provisioning.flow") {
         updates.blockingAction = null;
@@ -686,6 +687,7 @@ async function applyProvisioningEventState(
       progress: getProvisioningProgress(event.state),
       mode: "determinate",
       stage: event.state,
+      instanceId: event.instanceId ?? null,
     });
 
     return updates;
@@ -1160,6 +1162,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     embeddedMoonlightStatus: null,
     activeMoonlightPairing: null,
     instanceActionRunning: false,
+    destroyingInstanceId: null,
     launchLibrary: null,
     launchLibraryLoading: false,
     launchSoftwareJob: null,
@@ -1994,7 +1997,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       prefix,
       displayName,
     ) => {
-      await runBusyTask(
+      return await runBusyTask(
         {
           key: "storage.connect",
           label: translate("generated.2c7ddc59b61759fd"),
@@ -2002,7 +2005,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         },
         async () => {
           const credentialsJson = JSON.stringify(credentials);
-          const profile = await saveStaticProviderCredentials(
+          await saveStaticProviderCredentials(
             provider,
             credentialsJson,
             bucket,
@@ -2010,21 +2013,23 @@ export const useAppStore = create<AppStore>((set, get) => {
             displayName,
           );
           await get().loadSharedStorageProfiles();
-          return profile;
+          return true;
         },
-        null as unknown as SharedStorageProfile,
+        false,
       );
     },
 
-    testStorageConnection: async (profileId) => {
+    testStorageConnection: async (profileId, prepareDestination = false) => {
+      set({ sharedStorageTestResult: null });
       await runBusyTask(
         {
           key: "storage.test",
           label: translate("generated.04dfed9c1dcdcb4a"),
         },
         async () => {
-          const result = await testSharedStorageConnection(profileId);
-          set({ sharedStorageTestResult: result });
+          const result = await testSharedStorageConnection(profileId, prepareDestination);
+          set({ sharedStorageTestResult: { ...result, profileId } });
+          await get().loadSharedStorageProfiles();
           return result;
         },
         null as unknown as SharedStorageTestResult,
@@ -2578,6 +2583,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       return await runInstanceTask(
         {
           key: "instance.services.reboot",
+          instanceId,
           label: translate("generated.f87a66adc3a6aab5"),
           detail:
             translate("generated.3fd8445568ced854"),
@@ -2589,33 +2595,31 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
 
-    destroyInstance: async (instanceId) => {
-      let providerDestroyed = false;
-      await runInstanceTask(
-        {
-          key: "instance.destroy",
-          label: translate("generated.0c9df74dc6eeab50"),
-          detail:
-            translate("instance.destroy.noBackup"),
-          blocking: true,
-        },
-        async () => {
-          await destroyInstance(instanceId);
-          providerDestroyed = true;
-          const appState = await getAppState();
-          set((state) => ({
-            appState,
-            embeddedMoonlightStatus:
-              state.embeddedMoonlightStatus?.instanceId === instanceId
-                ? null
-                : state.embeddedMoonlightStatus,
-            activeMoonlightPairing: null,
-          }));
-        },
-        undefined,
-      );
-      useFeedbackStore.getState().invalidate();
-      if (!providerDestroyed) throw new Error("Rental destruction was not confirmed.");
+    destroyInstance: async (instanceId, skipBackup = true) => {
+      if (get().destroyingInstanceId !== null) {
+        throw new Error("A rental destruction is already in progress.");
+      }
+      // Do not replace or clear the provisioning or transfer overlay. Its
+      // operation remains responsible for publishing its own terminal state.
+      set({ destroyingInstanceId: instanceId, error: null });
+      try {
+        await destroyInstance(instanceId, skipBackup);
+        const appState = await getAppState().catch(() => null);
+        set((state) => ({
+          ...(appState ? { appState } : {}),
+          rentedInstances: state.rentedInstances.filter((rental) => rental.instanceId !== instanceId),
+          embeddedMoonlightStatus: state.embeddedMoonlightStatus?.instanceId === instanceId
+            ? null : state.embeddedMoonlightStatus,
+          ...(state.appState?.instance.instanceId === instanceId ? { activeMoonlightPairing: null } : {}),
+        }));
+      } catch (error) {
+        const message = mapError(error);
+        set({ error: message });
+        throw new Error(message);
+      } finally {
+        set({ destroyingInstanceId: null });
+        useFeedbackStore.getState().invalidate();
+      }
     },
 
 

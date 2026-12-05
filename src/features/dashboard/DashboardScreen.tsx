@@ -139,7 +139,7 @@ interface Props {
     instanceId: number,
   ) => Promise<EmbeddedMoonlightInstanceStatus | null>;
   onRebootInstanceServices: (instanceId: number) => Promise<string | null>;
-  onDestroyInstance: (instanceId: number) => Promise<void>;
+  onDestroyInstance: (instanceId: number, skipBackup?: boolean) => Promise<void>;
   onSaveInstanceStorageSelected: (
     instanceId: number,
     selectedPaths: string[],
@@ -361,8 +361,8 @@ export function DashboardScreen({
     await onRebootInstanceServices(instanceId);
   }
 
-  async function handleDestroy(instanceId: number) {
-    await onDestroyInstance(instanceId);
+  async function handleDestroy(instanceId: number, skipBackup?: boolean) {
+    await onDestroyInstance(instanceId, skipBackup);
     await onLoadRentedInstances();
   }
 

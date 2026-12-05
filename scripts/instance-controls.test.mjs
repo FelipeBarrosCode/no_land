@@ -17,6 +17,75 @@ function compile(source, mocks = {}, globals = {}) {
   return exports;
 }
 
+test('shared dropdown keyboard navigation skips disabled options and Escape does not commit', () => {
+  let active = null;
+  const changes = [];
+  const { Dropdown, DropdownOption } = compile(read('src/components/ui/Dropdown.tsx'), {
+    clsx: { default: require('clsx') },
+    react: {
+      ...require('react'),
+      useEffect() {}, useLayoutEffect() {}, useRef: (current) => ({ current }), useId: () => 'choices',
+      useState: (initial) => initial === null ? [active, (next) => { active = next; }] : [initial, () => {}],
+    },
+  });
+  const props = {
+    value: 'one', onValueChange: (value) => changes.push(value),
+    children: ['one', 'two', 'three'].map((value) => require('react').createElement(DropdownOption,
+      { key: value, value, disabled: value === 'two' }, value)),
+  };
+  const trigger = () => Dropdown(props).props.children[0].props;
+  const press = (key) => trigger().onKeyDown({ key, preventDefault() {}, stopPropagation() {} });
+  press('Enter');
+  assert.equal(trigger()['aria-expanded'], true);
+  press('ArrowDown');
+  assert.equal(trigger()['aria-activedescendant'], 'choices-2');
+  press('Escape');
+  assert.equal(trigger()['aria-expanded'], false);
+  assert.deepEqual(changes, []);
+  press('End');
+  press('Enter');
+  assert.deepEqual(changes, ['three']);
+});
+
+test('busy provisioning offers destruction only for a native-confirmed rental ID', async () => {
+  const calls = [];
+  let consent = false;
+  const { BlockingLoaderOverlay } = compile(read('src/components/ui/BlockingLoaderOverlay.tsx'), {
+    react: {
+      useState: (value) => [typeof value === 'function' ? value() : value, () => {}],
+      useRef: (current) => ({ current }), useEffect: () => {},
+    },
+    '@tauri-apps/plugin-dialog': { ask: async (message) => { calls.push(message); return consent; } },
+    clsx: { default: (...values) => values.filter(Boolean).join(' ') },
+    './ModalFrame': { ModalFrame: 'ModalFrame' },
+    '../../lib/i18n': { translate: (key, params) => `${key} ${params?.instanceId ?? ''}`, translateSource: (text) => text, useLocalization: () => ({ t: (key) => key }) },
+    '../../lib/provisioningEstimates': { getProvisioningModalEstimate: () => null },
+    '../../lib/storageDeletionProgress': compile(read('src/lib/storageDeletionProgress.ts'), {
+      './i18n': { translate: (key) => key },
+    }),
+  });
+  function button(instanceId) {
+    const tree = BlockingLoaderOverlay({ action: { key: 'provisioning.flow', label: 'Working', startedAt: 0, mode: 'indeterminate', instanceId },
+      onDestroyWithoutBackup: async (id) => { calls.push(id); } });
+    function find(node) {
+      if (Array.isArray(node)) return node.map(find).find(Boolean);
+      if (node?.type === 'button' && node.props.children === 'Destroy without backup') return node;
+      return node?.props ? find(node.props.children) : undefined;
+    }
+    return find(tree);
+  }
+  assert.equal(button(undefined), undefined);
+  assert.equal(button(0), undefined);
+  button(42).props.onClick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.filter(Number.isInteger), []);
+  assert.match(calls[0], /42/);
+  consent = true;
+  button(42).props.onClick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.filter(Number.isInteger), [42]);
+});
+
 const storage = compile(read('src/lib/storageAllocation.ts'));
 test('storage allocation uses the selected card capacity without rounding above it', () => {
   assert.equal(storage.storageAllocationLimit(80.9), 80);
@@ -144,8 +213,82 @@ test('closing while SSH is opening closes the late session and removes listeners
   assert.equal(terminal.listeners.size, 0);
 });
 
-// Execute the actual close handlers without loading the entire app/native runtime.
+test('rental inventory maps every Vast row without a readiness filter', () => {
+  const native = read('src-tauri/src/commands/mod.rs');
+  const command = native.match(/pub async fn get_rented_instances\([\s\S]*?(?=\n#\[tauri::command\])/)[0];
+  assert.match(command, /instances_source\s*\.into_iter\(\)\s*\.map\(\|instance\|/);
+  assert.doesNotMatch(command, /\binstances\.(?:retain|remove|pop|truncate)\(/);
+});
+
+test('stopped and exited rentals can be removed but not used for remote actions', () => {
+  const { InstanceCardActions } = compile(read('src/features/shared-storage-manager/InstanceCardActions.tsx'), {
+    react: { useState: (initial) => [initial, () => {}] },
+    '../../lib/i18n': { useLocalization: () => ({ t: (key) => key }), translate: (key) => key },
+    '../../components/ui/Button': { Button: 'button' },
+    '../../components/ui/SpriteIcon': { SpriteIcon: 'icon' },
+    '../../store/appStore': { useAppStore: (select) => select({ destroyingInstanceId: null }) },
+    '../feedback/DestroyFeedbackConfirmation': { DestroyFeedbackConfirmation: 'confirm' },
+  });
+  for (const status of ['stopped', 'exited', 'running']) {
+    const row = InstanceCardActions({ instance: { instanceId: 1, status } });
+    const buttons = row.props.children.slice(0, 3).flatMap((group) => group.props.children);
+    assert.equal(buttons.length, 7);
+    for (const button of buttons.slice(0, -1)) {
+      assert.equal(button.props.disabled, status !== 'running', status);
+    }
+    assert.equal(buttons.at(-1).props.disabled, false, 'Destroy remains available for the rental');
+  }
+});
+
 const appSource = ts.createSourceFile('App.tsx', read('src/app/App.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+test('dashboard entry and re-entry refresh rentals immediately in the background', async () => {
+  const root = appSource.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'RootRoute');
+  const effect = root.body.statements.find((node) => ts.isExpressionStatement(node)
+    && ts.isCallExpression(node.expression) && node.expression.expression.getText(appSource) === 'useEffect'
+    && node.getText(appSource).includes('loadRentedInstances({ background: true })'));
+  const callback = effect.expression.arguments[0].getText(appSource);
+  const calls = [];
+  const timers = new Map();
+  const listeners = new Map();
+  let nextTimer = 0;
+  const document = {
+    visibilityState: 'visible',
+    addEventListener: (event, listener) => listeners.set(event, listener),
+    removeEventListener: (event) => listeners.delete(event),
+  };
+  const { register } = compile(`exports.register = ${callback};`, {}, {
+    appState: { onboardingCompleted: true, credentials: { vastApiKey: 'fixture-key' } },
+    loadRentedInstances: async (options) => { calls.push(options.background); },
+    document,
+    window: {
+      setInterval: (handler, delay) => { assert.equal(delay, 60_000); timers.set(++nextTimer, handler); return nextTimer; },
+      clearInterval: (id) => timers.delete(id),
+      addEventListener: (event, listener) => listeners.set(event, listener),
+      removeEventListener: (event) => listeners.delete(event),
+    },
+  });
+  const leaveFirstVisit = register();
+  assert.deepEqual(calls, [true], 'entry must not wait for a focus event or interval');
+  leaveFirstVisit();
+  assert.equal(timers.size, 0);
+  assert.equal(listeners.size, 0);
+
+  const leaveSecondVisit = register();
+  assert.deepEqual(calls, [true, true], 'returning from another route also refreshes');
+  await new Promise((resolve) => setImmediate(resolve));
+  document.visibilityState = 'hidden';
+  await listeners.get('focus')();
+  assert.deepEqual(calls, [true, true], 'hidden dashboard does not refresh');
+  document.visibilityState = 'visible';
+  listeners.get('visibilitychange')();
+  assert.deepEqual(calls, [true, true, true]);
+  leaveSecondVisit();
+  assert.equal(timers.size, 0);
+  assert.equal(listeners.size, 0);
+});
+
+// Execute the actual close handlers without loading the entire app/native runtime.
 const app = appSource.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'App');
 const closeFunctions = app.body.statements.filter((node) => ts.isFunctionDeclaration(node)
   && ['requestQuit', 'quitWindow', 'cancelQuit', 'manageInstancesFromCloseGuard'].includes(node.name?.text)).map((node) => node.getText(appSource)).join('\n');
@@ -239,25 +382,35 @@ test('loading screen still renders the quit confirmation', () => {
   assert.equal(children[1].props.instancesLoading, true);
 });
 
-test('failed quit resets popup state so the user can retry without deleting anything', async () => {
-  let deleting = false; let opened = true; let error = null;
+test('quit shows cleanup progress, rejects duplicate clicks, and stays open on partial deletion', async () => {
+  let deleting = false; let opened = true; let error = null; let attempts = 0;
   const running = { current: false };
-  const destroyed = [];
+  let rejectCleanup;
   const handlers = compile(`${closeFunctions}\nexports.quit = quitWindow;`, {}, {
     closeActionRunningRef: running,
-    useAppStore: { getState: () => ({ rentedInstances: [{ instanceId: 42 }] }) },
-    destroyInstance: async (id) => destroyed.push(id),
-    exitApp: async () => { throw new Error('Exit refused'); },
+    exitApp: () => { attempts++; return new Promise((_, reject) => { rejectCleanup = reject; }); },
     setDeletingBeforeClose: (value) => { deleting = value; },
     setCloseGuardOpen: (value) => { opened = value; },
     setCloseGuardError: (value) => { error = value; },
   });
+  const first = handlers.quit();
+  assert.equal(deleting, true);
+  assert.equal(opened, true);
   await handlers.quit();
-  assert.deepEqual(destroyed, []);
+  assert.equal(attempts, 1);
+  rejectCleanup(new Error('Instance 42 remains on Vast.ai'));
+  await first;
   assert.equal(deleting, false);
   assert.equal(opened, true);
   assert.equal(running.current, false);
-  assert.match(error, /Exit refused/);
+  assert.match(error, /Instance 42 remains/);
+});
+
+test('both quit paths use one native batch with a post-delete inventory check', () => {
+  const coordinator = read('src-tauri/src/services/app_exit.rs');
+  assert.match(coordinator, /destroy_rentals_and_quit\(&handle, Some\(generation\)\)\.await/);
+  assert.match(coordinator, /destroy_rentals_and_quit\(&app, None\)\.await/);
+  assert.match(coordinator, /let rentals = list_for_quit\(&api\)\.await\?;[\s\S]*?for id in rentals[\s\S]*?reserve_destroy\(context\.inner\(\), id, true\)[\s\S]*?let remaining = list_for_quit\(&api\)\.await\?;[\s\S]*?if !remaining\.is_empty\(\)[\s\S]*?exit_state\.approve\(\)/);
 });
 
 test('Manage cloud PCs cancels the pending native quit and navigates without exiting', async () => {

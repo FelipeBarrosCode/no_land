@@ -6,6 +6,7 @@ mod deletion;
 pub mod lock_recovery;
 mod operation_monitor;
 mod operation_submission;
+pub(crate) mod bucket_access;
 
 pub mod oauth_flow;
 pub mod object_storage;

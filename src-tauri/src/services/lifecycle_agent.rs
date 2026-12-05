@@ -498,6 +498,7 @@ async fn prepare_capability(
     let active = SharedStorageManager::resolve_active_profile(context)
         .await
         .map_err(|_| AppError::Provisioning("Could not resolve lifecycle storage access".into()))?;
+    active.require_destination_ready()?;
     let profile_id = active.profile.id.clone();
     let mut repository_key = shared_profile_manager()
         .retrieve_repository_key(context, &active.profile)
