@@ -296,7 +296,9 @@ impl OrchestrationService {
     ) -> AppResult<()> {
         let mut guard = context.orchestration_guard.lock().await;
         if context.quit_rental_cleanup.load(Ordering::SeqCst) {
-            return Err(AppError::Command("Cannot start provisioning while shutting down rentals to quit.".into()));
+            return Err(AppError::Command(
+                "Cannot start provisioning while shutting down rentals to quit.".into(),
+            ));
         }
         if let OrchestrationStartRequest::ExistingInstance(id) = &request {
             super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(*id)?;

@@ -487,7 +487,9 @@ impl InstanceLifecycleService {
     ) -> AppResult<InstanceActionGuard> {
         let provisioning = context.orchestration_guard.lock().await;
         if context.quit_rental_cleanup.load(Ordering::SeqCst) {
-            return Err(AppError::Command("No Land is destroying rentals before quitting.".into()));
+            return Err(AppError::Command(
+                "No Land is destroying rentals before quitting.".into(),
+            ));
         }
         if *provisioning {
             return Err(AppError::Command("Provisioning is running; wait for its current stage before another machine mutation".into()));
