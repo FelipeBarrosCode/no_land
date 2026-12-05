@@ -117,7 +117,7 @@ impl SharedStorageManager {
         target_user: &str,
         app_id: &str,
         mode: &str,
-        performance_mode: BackupPerformanceMode,
+        _performance_mode: BackupPerformanceMode,
         master_key_hex: Option<&str>,
     ) -> AppResult<serde_json::Value> {
         let (session, key) =
@@ -159,7 +159,7 @@ impl SharedStorageManager {
             json!({
                 "app_id": app_id,
                 "mode": mode,
-                "performance_mode": performance_mode,
+                "performance_mode": BackupPerformanceMode::Fast,
                 "session": session,
                 "master_key_hex": hex,
             }),
@@ -513,7 +513,7 @@ async fn wait_for_agent_operation(
     result?
 }
 
-fn emit_operation_progress(
+pub(super) fn emit_operation_progress(
     context: &AppContext,
     instance_id: u64,
     kind: &str,
@@ -846,12 +846,13 @@ fn looks_like_image_utility(id: &str, name: &str) -> bool {
     DROP.iter().any(|m| hay.contains(m))
 }
 
-fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
+pub(super) fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
     let mut out = vec![SharedStorageObjectEntry {
         path: "/apps".into(),
         name: "Applications".into(),
         parent_path: "/".into(),
         is_dir: true,
+        upload_unavailable_reason: None,
     }];
     let list = apps.as_array().cloned().unwrap_or_default();
     for app in list {
@@ -873,6 +874,7 @@ fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
             name: name.into(),
             parent_path: "/apps".into(),
             is_dir: false,
+            upload_unavailable_reason: None,
         });
     }
     out.insert(
@@ -882,18 +884,14 @@ fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
             name: "All discovered applications".into(),
             parent_path: "/apps".into(),
             is_dir: false,
+            upload_unavailable_reason: None,
         },
     );
     out
 }
 
-fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
-    let mut out = vec![SharedStorageObjectEntry {
-        path: "/catalog".into(),
-        name: "Shared Storage apps".into(),
-        parent_path: "/".into(),
-        is_dir: true,
-    }];
+pub(crate) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
+    let mut out = Vec::new();
     let apps = catalog
         .get("apps")
         .and_then(|v| v.as_array())
@@ -910,39 +908,25 @@ fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStorageObjectEnt
             .and_then(|v| v.as_str())
             .or_else(|| app.get("displayName").and_then(|v| v.as_str()))
             .unwrap_or(id);
-        let app_path = format!("/catalog/{id}");
-        out.push(SharedStorageObjectEntry {
-            path: app_path.clone(),
-            name: name.into(),
-            parent_path: "/catalog".into(),
-            is_dir: true,
-        });
-        if let Some(bundles) = app.get("bundles").and_then(|v| v.as_array()) {
-            for bundle in bundles {
-                let bundle_id = bundle
-                    .get("bundle_id")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| bundle.get("bundleId").and_then(|v| v.as_str()))
-                    .unwrap_or("latest");
-                out.push(SharedStorageObjectEntry {
-                    path: format!("{app_path}/{bundle_id}"),
-                    name: format!("bundle {bundle_id}"),
-                    parent_path: app_path.clone(),
-                    is_dir: false,
-                });
-            }
-        } else if let Some(latest) = app
-            .get("latest_bundle_id")
+        // Sync selects an application, not its backup history. Prefer the
+        // complete head so restoring the whole bundle includes the installation.
+        let Some(bundle_id) = app
+            .get("latest_complete_bundle_id")
+            .or_else(|| app.get("latestCompleteBundleId"))
             .and_then(|v| v.as_str())
+            .or_else(|| app.get("latest_bundle_id").and_then(|v| v.as_str()))
             .or_else(|| app.get("latestBundleId").and_then(|v| v.as_str()))
-        {
-            out.push(SharedStorageObjectEntry {
-                path: format!("{app_path}/{latest}"),
-                name: "latest bundle".into(),
-                parent_path: app_path,
-                is_dir: false,
-            });
-        }
+            .filter(|id| Uuid::parse_str(id).is_ok())
+        else {
+            continue;
+        };
+        out.push(SharedStorageObjectEntry {
+            path: format!("/catalog/{id}/{bundle_id}"),
+            name: name.into(),
+            parent_path: "/".into(),
+            is_dir: false,
+            upload_unavailable_reason: None,
+        });
     }
     out
 }

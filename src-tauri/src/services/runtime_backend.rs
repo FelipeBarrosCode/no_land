@@ -6,7 +6,7 @@ use crate::{
 
 use super::{app_context::AppContext, vast_api::VastApiClient};
 
-pub(super) fn require_docker_test_build() -> AppResult<()> {
+pub(crate) fn require_docker_test_build() -> AppResult<()> {
     if cfg!(debug_assertions) {
         Ok(())
     } else {

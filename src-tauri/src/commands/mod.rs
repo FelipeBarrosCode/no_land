@@ -2166,7 +2166,7 @@ pub(crate) async fn search_docker_test_offers(
     context: State<'_, AppContext>,
 ) -> Result<Option<crate::services::docker_test_rental::TestOffers>, FrontendError> {
     crate::services::docker_test_rental::search(
-        context.inner(), page.unwrap_or(1), page_size.unwrap_or(24).clamp(1, 100), refresh.unwrap_or(false),
+        context.inner(), page.unwrap_or(1), page_size.unwrap_or(9).clamp(1, 100), refresh.unwrap_or(false),
     ).await.map_err(Into::into)
 }
 
@@ -2404,7 +2404,7 @@ pub async fn start_play_flow(
         crate::services::provider_creation::require_kvm_recovery(attempt)?;
     } else if let Some(offer) = &snapshot.selected_offer {
         crate::services::runtime_backend::require_new_rental(offer.execution_backend)?;
-        context.feedback.require_rental_enrollment(context.inner()).await?;
+        context.feedback.require_rental_enrollment(context.inner(), offer.execution_backend).await?;
     }
     stop_active_stream_if_needed(&app, moonlight.inner()).await?;
     OrchestrationService::start_play_flow(app, context.inner().clone()).await?;

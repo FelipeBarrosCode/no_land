@@ -1,5 +1,10 @@
 # Managed Docker applications: PRoot Next compatibility
 
+Automatic provisioning installs **Steam only**. It does not add Flathub, download
+Bottles or its Flatpak dependencies, run its compatibility probe, or require Bottles
+to finish provisioning. Existing Bottles packages and downloads are left untouched.
+The manual Bottles compatibility helpers below remain available separately.
+
 ## Safety and validation scope
 
 This explicitly authorized rollout trades application isolation for compatibility.
@@ -63,7 +68,7 @@ Steam launches `/usr/games/steam`, not provider wrappers; package verification t
 only modifications to `steam.desktop`, which is bypassed. No automatic license acceptance.
 Matching 32-bit NVIDIA libraries, Steam client downloads and GPU/game operation remain unverified.
 
-Bottles uses fixed non-root `bottles-install` mode under PRoot/FLATPAK_BWRAP, including dependency extra-data.
+The optional manual Bottles helper uses fixed non-root `bottles-install` mode under PRoot/FLATPAK_BWRAP, including dependency extra-data.
 It accepts no extra arguments; only the stable Bottles ref from verified Flathub is selected. APT stays native.
 Signed remote/key checks remain. [Bottles' Flatpak sandbox claim](https://docs.usebottles.com/getting-started/installation)
 **does not apply here**; complete Bottles compatibility remains experimental and unverified.
@@ -76,7 +81,8 @@ are scraped. `BWRAP`/`FLATPAK_BWRAP` are scoped to managed apps, not global serv
 
 ## Launchers and supported subset
 
-Defaults publish `noland-proot-steam.desktop` and `noland-proot-bottles.desktop` in
+Provisioning publishes `noland-proot-steam.desktop`; the optional manual Bottles
+helper can publish `noland-proot-bottles.desktop`. Both use
 `session/data/applications` and the enabled, literal configured Desktop path under the managed home.
 Missing/conflicting/unsafe launchers are not installed-ready; existing different files are preserved.
 Generic scans cover top-level regular entries in `/usr/{local/share,share}/applications`
@@ -102,18 +108,19 @@ After `StartSunshine`, invoke `install-default-apps.py` through `python3 -I -B -
 outer wrapper: `timeout --kill-after=5s 1500s`. Nonce: `[A-Za-z0-9_-]{1,128}`.
 Require exit zero and exactly one `NOLAND_DEFAULT_APPS_V1 NONCE started` record;
 missing/duplicate records or termination are failure. Other results use a fixed reason token.
-Success requires packages/ref/origin/key checks, managed launchers, refresh and bounded probes:
+Automatic success requires Steam package checks, its managed launcher, menu refresh and a bounded PRoot probe:
 - Non-root pinned `proot -r / ... /usr/bin/true`: 8 seconds, outer wait 12.
-- Bottles `flatpak run --user --command=true com.usebottles.bottles//stable` through PRoot:
+- The optional manual Bottles helper (not provisioning) runs `flatpak run --user --command=true com.usebottles.bottles//stable` through PRoot:
   35 seconds, outer wait 40; temporary private D-Bus session if no validated bus exists.
 Failure is `proot_probe_failed`/`bottles_compatibility_failed`, not a sandbox-disabling retry.
 Passing probes does not establish Steam/Bottles UI, portals, Wine/Proton, GPU, games or streaming readiness.
-APT update/install: 120/450 seconds; Bottles install: 580; total installer: 1440; SSH: 1530.
+APT update/install: 120/450 seconds; total installer: 1440; SSH: 1530.
+The optional manual Bottles helper has its own 580-second install bound.
 Captured child output is limited to 64 KiB/command; probes discard output; group cleanup allows 2 seconds.
 Kernel-uninterruptible processes cannot have a hard wall-clock guarantee.
 The installer holds `startup.lock`; root-only `default-apps/last-status.log` records fixed statuses.
 Stdout is authoritative if validation failed before log initialization. `packages_installed` is not ready.
-`partial_failure` means one app succeeded; inspect per-app reasons for APT, trust, launcher or probe failure.
+Automatic provisioning no longer emits `partial_failure`; Steam failures retain their specific reason.
 Failure pauses provisioning without destroying the rental or stopping existing streaming services.
 Resume revalidates; packages/i386/user data/old Flatpaks are retained. Interrupted dpkg/policy locks,
 helper conflicts and stale launchers need operator review, not forced deletion or weakened safeguards.

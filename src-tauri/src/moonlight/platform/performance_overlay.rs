@@ -42,19 +42,41 @@ pub fn set_preference(configuration: &mut MoonlightConfiguration, host_id: &str,
 
 fn text(stats: &RuntimeStatistics, probe: Option<&serde_json::Value>) -> String {
     let p = &stats.performance;
+    let output_fps = if cfg!(target_os = "macos") {
+        format!("displayed {}", number(p.displayed_fps))
+    } else {
+        format!("decoded {}", number(p.decoded_fps))
+    };
+    let timing = if cfg!(target_os = "macos") {
+        format!("Display delay {} ms · decode/queue timing N/A", number(p.display_delay_ms))
+    } else {
+        format!("Decode {} ms · render queue {} ms", number(p.decode_ms), number(p.render_queue_ms))
+    };
+    let host = p.host_processing_ms.map(|v| format!("{v:.1} ms"))
+        .unwrap_or_else(|| "not reported".into());
+    let network = if let Some((instance, generation)) = stats.docker_relay {
+        let relay = crate::services::docker_stream_transport::diagnostics(instance, generation);
+        relay_network_text(relay.as_ref())
+    } else {
+        format!("Stream RTT {} ms · RTT variation {} ms",
+            number(stats.estimated_rtt_ms.map(f64::from)),
+            number(stats.estimated_rtt_variance_ms.map(f64::from)))
+    };
     let mut result = format!(
-        "NO LAND · STREAM STATISTICS\n{} × {} · {} · target {} FPS\nFPS incoming {:.1} · decoded {} · submitted {:.1}\nVideo {:.2} Mbps (encoded payload)\nStream RTT {} ms · RTT variation {} ms\nHost {} ms · reassembly {} ms\nDecode {} ms · render queue {} ms\nPredecode gaps {:.2}% · local drops {} total\nFEC recovered {} packets · failed {} blocks / tick\nQueues core {} · decode {} · render {}\nPacing {} · packet {} B",
+        "NO LAND · STREAM STATISTICS\n{} × {} · {} · target {} FPS\nFPS incoming {:.1} · {} · submitted {:.1}\nVideo {:.2} Mbps (encoded payload)\n{}\nHost {} · reassembly {} ms\n{}\nPredecode gaps {:.2}% · local drops {} total\nFEC recovered {} packets · failed {} blocks / tick\nQueues core {} · decode {} · render {}\nPacing {} · packet {} B",
         p.width, p.height, p.codec, stats.stream_fps,
-        p.incoming_fps, number(p.decoded_fps), p.submitted_fps, p.video_mbps,
-        number(stats.estimated_rtt_ms.map(f64::from)), number(stats.estimated_rtt_variance_ms.map(f64::from)),
-        number(p.host_processing_ms), number(p.reassembly_ms), number(p.decode_ms), number(p.render_queue_ms),
+        p.incoming_fps, output_fps, p.submitted_fps, p.video_mbps,
+        network,
+        host, number(p.reassembly_ms), timing,
         p.missing_frames_percent,
         stats.adaptive_stale_drop_count + stats.pacer_backlog_drop_count + stats.renderer_error_drop_count + stats.smoothing_overflow_drops,
         stats.fec_recoveries_interval, stats.fec_failures_interval,
         stats.pending_core_video_frames, stats.decoder_queue_depth, stats.render_queue_depth,
         stats.effective_pacing_mode, stats.requested_packet_size,
     );
-    if let Some(probe) = probe {
+    if stats.docker_relay.is_some() {
+        result.push_str("\nQUIC path RTT ≠ frame latency · no separate UDP probe");
+    } else if let Some(probe) = probe {
         let current = &probe["metrics"]["current"];
         let window = &probe["metrics"]["last60Seconds"];
         result.push_str(&format!(
@@ -75,12 +97,35 @@ fn text(stats: &RuntimeStatistics, probe: Option<&serde_json::Value>) -> String 
     } else {
         result.push_str("\nProbe jitter / loss: unavailable or warming up");
     }
+    #[cfg(target_os = "macos")]
+    if p.samples > 0 && p.decoded_fps.is_none() {
+        result.push_str(if p.displayed_fps.is_some() {
+            "\nApple display metrics · displayed FPS ≠ physical scanout"
+        } else {
+            "\nApple display metrics warming up/unavailable (macOS 14.4+)"
+        });
+    }
     result.push_str(if p.samples == 0 {
         "\nWaiting for video samples…"
     } else {
         "\n1 s video window · submitted FPS ≠ scanout"
     });
     result
+}
+
+fn relay_network_text(
+    relay: Option<&crate::services::docker_stream_transport::RelaySessionDiagnostics>,
+) -> String {
+    let fresh = relay.filter(|r| r.running && r.issue.is_none()
+        && r.sample_age_ms.is_some_and(|age| age < 5000))
+        .and_then(|r| r.snapshot.as_ref())
+        .filter(|s| s.state == noland_network_contracts::docker_stream::DockerRelayState::Active);
+    match fresh {
+        Some(s) => format!("QUIC RTT {} ms · sampled RTT change {} ms",
+            number(s.rtt_us.map(|us| us as f64 / 1000.0)),
+            number(s.sampled_rtt_change_us.map(|us| us as f64 / 1000.0))),
+        None => "QUIC RTT unavailable (relay sample missing or stale)".into(),
+    }
 }
 
 /// A single bounded updater for the native window, which has no React webview.
@@ -187,6 +232,28 @@ fn update(window: &tauri::Window, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_rtt_uses_fresh_authenticated_path_not_loopback_or_probe() {
+        use crate::services::docker_stream_transport::RelaySessionDiagnostics;
+        use noland_network_contracts::docker_stream::{DockerRelaySnapshot, DockerRelayState};
+        let mut relay = RelaySessionDiagnostics {
+            generation: uuid::Uuid::new_v4(), running: true,
+            sample_age_ms: Some(100), issue: None,
+            snapshot: Some(DockerRelaySnapshot {
+                state: DockerRelayState::Active, rtt_us: Some(12500),
+                sampled_rtt_change_us: Some(1500), ..Default::default()
+            }),
+        };
+        assert_eq!(relay_network_text(Some(&relay)),
+            "QUIC RTT 12.5 ms · sampled RTT change 1.5 ms");
+        relay.sample_age_ms = Some(5000);
+        assert!(relay_network_text(Some(&relay)).contains("unavailable"));
+        relay.sample_age_ms = Some(0);
+        relay.running = false;
+        assert!(relay_network_text(Some(&relay)).contains("unavailable"));
+        assert!(relay_network_text(None).contains("unavailable"));
+    }
 
     #[test]
     fn pending_and_host_choices_override_global_default() {

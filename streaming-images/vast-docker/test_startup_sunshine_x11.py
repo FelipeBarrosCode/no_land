@@ -72,6 +72,7 @@ class StartupTests(unittest.TestCase):
             return path.read_bytes() if binary else path.read_text()
         with patch.object(startup, 'read_private', side_effect=read), \
                 patch.object(startup, 'validate_privileged_paths'), \
+                patch.object(startup, 'ensure_pipewire_files', create=True), \
                 patch.object(startup.pwd, 'getpwnam', return_value=user), \
                 patch.object(startup.os, 'fchown'), \
                 patch.object(startup, 'command') as command, \

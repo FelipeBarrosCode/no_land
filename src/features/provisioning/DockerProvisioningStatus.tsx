@@ -1,6 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Card } from "../../components/ui/Card";
 import { Button } from "../../components/ui/Button";
+import { BlockingLoaderOverlay } from "../../components/ui/BlockingLoaderOverlay";
+import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import { useAppStore } from "../../store/appStore";
 import { translate, translateSource } from "../../lib/i18n";
 import type { RentedInstanceSummary } from "../../lib/types";
@@ -20,10 +22,10 @@ export function dockerStartupState(instance: RentedInstanceSummary | undefined) 
 }
 
 const stages: DockerProvisionStage[] = [
-  "verifyRental", "waitForSsh", "prepareContainer", "installCompatibilityRuntime", "prepareNvidia", "installSunshine", "installRelay",
+  "verifyRental", "waitForSsh", "prepareContainer", "installCompatibilityRuntime", "prepareNvidia", "uploadSunshine", "installSunshine", "uploadRelay", "installRelay",
   "configureDesktop", "startSunshine", "installDefaultApps", "startRelay", "pairMoonlight", "complete",
 ];
-const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh">, string> = {
+const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "uploadSunshine" | "uploadRelay">, string> = {
   verifyRental: "provisioning.docker.probing",
   prepareContainer: "provisioning.docker.preparingTools",
   installCompatibilityRuntime: "provisioning.docker.installCompatibilityRuntime",
@@ -38,6 +40,8 @@ const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh">, string> =
   complete: "provisioning.docker.complete",
 };
 function stageLabel(stage: DockerProvisionStage) {
+  if (stage === "uploadSunshine") return translateSource("Upload and verify the precompiled Sunshine package");
+  if (stage === "uploadRelay") return translateSource("Upload and verify the precompiled Linux relay");
   return stage === "waitForSsh" ? translateSource("Waiting for managed SSH access") : translate(stageLabels[stage]);
 }
 const stageStatusLabels = {
@@ -48,6 +52,8 @@ const stageStatusLabels = {
 };
 
 export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { ownedInstanceId?: string; checkViaSsh: boolean }) {
+  const [dismissed, setDismissed] = useState(false);
+  const [startedAt] = useState(() => Date.now());
   const allocation = useDockerProvisioning((state) => state.allocation);
   const instanceId = ownedInstanceId ?? (allocation?.phase === "accepted" ? allocation.instanceId : undefined);
   const job = useDockerProvisioning((state) => instanceId ? state.jobs[instanceId] : undefined);
@@ -75,15 +81,49 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
   const completed = new Set(job?.completedStages ?? []);
   const progress = Math.round((stages.filter((stage) => completed.has(stage)).length / stages.length) * 100);
   const mutationDisabled = !!requesting || busy || (!!rental && destroyingInstanceId === rental.instanceId);
+  const loading = allocating || active || !!requesting || (!!instanceId && !job && !error);
+  const loadingLabel = allocating ? translate("provisioning.docker.allocating")
+    : job?.stage ? stageLabel(job.stage) : translateSource("Loading saved provisioning status…");
+
+  useEffect(() => { setDismissed(false); }, [instanceId, allocating, active]);
 
   useEffect(() => {
     if (instanceId && account) observeDockerProvisioning(instanceId);
   }, [instanceId, account]);
 
   return (
+    <>
+      {loading && !dismissed && (
+        <ModalFrame panelClassName="glass-panel pixel-frame max-w-xl" labelledBy="docker-loading-title">
+          <ModalBody>
+            <div className="flex items-center justify-between gap-3 px-6 pt-4">
+              <h2 id="docker-loading-title" className="font-display text-sm text-neon-cyan">{translate("runtime.docker")}</h2>
+              <Button variant="ghost" onClick={() => setDismissed(true)}>{translate("common.close")}</Button>
+            </div>
+            <BlockingLoaderOverlay inline action={{
+              key: "docker.provisioning", label: loadingLabel,
+              detail: translateSource("Provisioning runs in the app backend. You can leave this page without stopping it. Keep the app open."),
+              startedAt: job?.startedAt ? Date.parse(job.startedAt) : startedAt,
+              mode: active ? "determinate" : "indeterminate", progress, stage: job?.stage,
+            }} />
+            {job?.status === "running" && instanceId && (
+              <div className="px-6 pb-4">
+                <Button variant="ghost" disabled={!!requesting} onClick={() => void stopDockerProvisioning(instanceId, job.operationId)}>
+                  {translateSource("Stop after current stage")}
+                </Button>
+              </div>
+            )}
+          </ModalBody>
+        </ModalFrame>
+      )}
     <section className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
       <Card className="pixel-frame space-y-3" aria-busy={allocating || active || requesting}>
         <h2 className="font-display text-sm text-neon-cyan">{translate("runtime.docker")}</h2>
+        {loading && <div className="flex items-center gap-3" role="status">
+          <span aria-hidden="true" className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-neon-cyan border-t-transparent" />
+          <span>{loadingLabel}</span>
+          {dismissed && <Button variant="ghost" onClick={() => setDismissed(false)}>{translate("provisioning.reopen")}</Button>}
+        </div>}
         {instanceId && <p>{translate("generated.3ea36adcd1e02c94")} {instanceId}</p>}
         {allocating && <p role="status">{translate("provisioning.docker.allocating")}</p>}
         {instanceId && !job && !error && <p role="status">{translateSource("Loading saved provisioning status…")}</p>}
@@ -141,7 +181,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
         {defaultAppsUnverified && <p role="status">{translate("provisioning.docker.defaultAppsUnverified")}</p>}
         {resuming && job && (
           <>
-            <p className="text-sm text-[#98adc9]">{translateSource("Resume revalidates ownership, SSH, packages, configuration and services from the beginning. Saved completed stages are history, not proof that the current container is still ready. No new rental is created.")}</p>
+            <p className="text-sm text-[#98adc9]">{translateSource("Resume checks live ownership, SSH, packages, configuration and services. Matching verified installations are reused; missing or changed components are set up again. Saved history alone never skips verification. No new rental is created.")}</p>
             <Button disabled={mutationDisabled} onClick={() => { if (instanceId) void resumeDockerProvisioning(instanceId, job.operationId); }}>
               {translateSource("Resume and revalidate")}
             </Button>
@@ -161,5 +201,6 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
         {job && job.status !== "notStarted" && <p className="text-xs text-[#98adc9]">{translateSource("Last update:")} {new Date(job.updatedAt).toLocaleString()}</p>}
       </Card>
     </section>
+    </>
   );
 }

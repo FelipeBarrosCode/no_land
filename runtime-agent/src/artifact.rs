@@ -323,10 +323,10 @@ mod tests {
 
     fn test_store() -> (tempfile::TempDir, Store) {
         let temp = tempfile::tempdir().unwrap();
-        let store = Store {
+        let store = Store::from_paths(crate::store::StorePaths {
             data: temp.path().join("data"),
             state: temp.path().join("state"),
-        };
+        });
         store.init().unwrap();
         (temp, store)
     }

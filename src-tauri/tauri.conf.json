@@ -41,6 +41,9 @@
       "binaries/noland-mic-sender"
     ],
     "resources": [
+      "../streaming-images/vast-docker/artifacts/linux-x86_64/noland-sunshine-x11-fixed.deb",
+      "../streaming-images/vast-docker/artifacts/linux-x86_64/noland-docker-relay-diagnostics",
+      "../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay",
       "binaries/ssh-[ax]*",
       "binaries/scp-*",
       "binaries/ssh-keygen-*",

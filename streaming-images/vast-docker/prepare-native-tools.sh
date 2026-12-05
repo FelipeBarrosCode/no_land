@@ -21,7 +21,9 @@ prepare_native_tools() (
     command -v startplasma-x11 >/dev/null 2>&1 && command -v plasmashell >/dev/null 2>&1 &&
         command -v kwin_x11 >/dev/null 2>&1 && command -v kwriteconfig5 >/dev/null 2>&1 ||
         set -- "$@" plasma-desktop plasma-workspace kwin-x11 libkf5config-bin
-    command -v pulseaudio >/dev/null 2>&1 || set -- "$@" pulseaudio
+    command -v pipewire >/dev/null 2>&1 || set -- "$@" pipewire
+    command -v pipewire-pulse >/dev/null 2>&1 || set -- "$@" pipewire-pulse
+    command -v wireplumber >/dev/null 2>&1 || set -- "$@" wireplumber
     command -v pactl >/dev/null 2>&1 || set -- "$@" pulseaudio-utils
     command -v useradd >/dev/null 2>&1 || set -- "$@" passwd
     # Default desktop apps use a signed, per-user Flatpak installation. Keep
@@ -101,7 +103,9 @@ prepare_native_tools() (
         command -v dbus-run-session >/dev/null 2>&1 && command -v dbus-launch >/dev/null 2>&1 &&
         command -v startplasma-x11 >/dev/null 2>&1 && command -v kwin_x11 >/dev/null 2>&1 &&
         command -v plasmashell >/dev/null 2>&1 && command -v kwriteconfig5 >/dev/null 2>&1 &&
-        command -v pulseaudio >/dev/null 2>&1 &&
+        command -v pipewire >/dev/null 2>&1 &&
+        command -v pipewire-pulse >/dev/null 2>&1 &&
+        command -v wireplumber >/dev/null 2>&1 &&
         command -v pactl >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1 &&
         command -v flatpak >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1; then
         printf '%s\n' pass

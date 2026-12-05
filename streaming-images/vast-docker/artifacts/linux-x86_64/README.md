@@ -27,17 +27,19 @@ bytes and installs the executable without compiling Rust on the rental. Later
 stages configure/start the authenticated relay. The same artifact is also the
 native desktop relay default on Linux x86-64 only, not Windows, macOS or ARM.
 
-For another checkout, stage both files in the debug-resolver directory below,
-or set `NOLAND_DOCKER_RELAY_ARTIFACT` to this binary's absolute path and
-`NOLAND_DOCKER_RELAY_SHA256` to its pin. Release packaging still requires explicit
-resource mappings; placing files in this tracked directory alone does not enable
-resource discovery. No live relay/network test was performed for this handoff.
+Debug builds find both tracked files automatically, with no staging or environment
+variables required. An explicit override may set `NOLAND_DOCKER_RELAY_ARTIFACT` to this binary's absolute path and
+`NOLAND_DOCKER_RELAY_SHA256` to its pin. The Tauri resource list now includes these
+files; release binaries never search a development checkout. Native desktop
+overrides use the separate `NOLAND_DESKTOP_RELAY_*` pair; macOS Apple Silicon
+automatically selects its own prebuilt under `artifacts/macos-aarch64`.
+No live relay/network test was performed for this handoff.
 
 ## Use in provisioning
 
-The current checkout already resolves the original package under
-`src-tauri/target/host-dev-tools/streaming-artifacts/` in debug builds, independently
-of the dev launch command. Select Provision / Resume for an authorized Docker rental.
+Debug builds resolve the tracked package and relay directly when the corresponding
+original file is absent under `src-tauri/target/host-dev-tools/streaming-artifacts/`,
+independently of the dev launch command. Select Provision / Resume for an authorized Docker rental.
 No Land validates the local SHA-256, uploads over pinned managed SSH, validates the
 remote length and checksum, then installs the package and runtime dependencies
 through APT. Later provisioning stages configure and start the managed desktop and
@@ -59,7 +61,7 @@ not make incompatible system libraries compatible. The QUIC relay is provided
 alongside the package as a separate artifact.
 
 No live rental installation or GPU/streaming test was performed when preparing this
-copy. Release No Land installers do not yet automatically bundle these artifacts;
+copy. The Tauri resource list now includes these artifacts;
 these approved artifacts, checksums and README are tracked here for distribution.
 The optional `dist/sunshine/` handoff copy remains ignored. Source, patch and build instructions remain under
 `streaming-images/vast-docker/`.

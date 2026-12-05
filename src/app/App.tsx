@@ -1,5 +1,5 @@
 import { translate, translateSource, useLocalization } from "../lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -11,11 +11,7 @@ import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ModalBody, ModalFrame } from "../components/ui/ModalFrame";
 import { SocialLinks } from "../components/ui/SocialLinks";
-import { DashboardScreen } from "../features/dashboard/DashboardScreen";
 import { FeedbackProgramEntry } from "../features/feedback/FeedbackProgramEntry";
-import { OnboardingScreen } from "../features/onboarding/OnboardingScreen";
-import { ProvisioningScreen } from "../features/provisioning/ProvisioningScreen";
-import { SettingsScreen } from "../features/settings/SettingsScreen";
 import { StreamWindowScreen } from "../features/moonlight/StreamWindowScreen";
 import { McpApprovals } from "../features/settings/McpApprovals";
 import { useMcpUiBridge } from "../lib/useMcpUiBridge";
@@ -27,6 +23,11 @@ import { isRunningInTauri } from "../lib/tauri";
 import { notifyInstancesNeedAttention } from "../lib/instanceNotifications";
 import { notifySpendAlert } from "../lib/spendNotifications";
 import { createSpendAlertQueue } from "../lib/spendAlertQueue";
+
+const DashboardScreen = lazy(() => import("../features/dashboard/DashboardScreen").then((module) => ({ default: module.DashboardScreen })));
+const OnboardingScreen = lazy(() => import("../features/onboarding/OnboardingScreen").then((module) => ({ default: module.OnboardingScreen })));
+const ProvisioningScreen = lazy(() => import("../features/provisioning/ProvisioningScreen").then((module) => ({ default: module.ProvisioningScreen })));
+const SettingsScreen = lazy(() => import("../features/settings/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
 
 import {
   checkForAppUpdate,
@@ -1045,6 +1046,10 @@ export function App() {
       <FeedbackProgramEntry onboardingComplete={appState?.onboardingCompleted === true} />
       <McpApprovals />
       <HashRouter>
+        <Suspense fallback={<div role="status" aria-busy="true" className="flex min-h-dvh items-center justify-center">
+          <span aria-hidden="true" className="h-10 w-10 animate-spin rounded-full border-[3px] border-neon-cyan border-t-transparent" />
+          <span className="sr-only">{translate("generated.47d2a515ef2f05b8")}</span>
+        </div>}>
         <Routes>
           <Route path="/" element={<RootRoute />} />
           <Route path="/provisioning" element={<ProvisioningRoute />} />
@@ -1090,6 +1095,7 @@ export function App() {
           />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </Suspense>
       </HashRouter>
     </>
   );

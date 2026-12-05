@@ -67,26 +67,6 @@ type SortMode =
 
 const GLOBAL_COUNTRY_CODE = "GLOBAL";
 
-/* Fallback shown while Vast availability is loading (or when it fails). */
-const FALLBACK_COUNTRIES: CountryOption[] = [
-  { code: GLOBAL_COUNTRY_CODE, label: "Global", offerCount: null },
-  { code: "AU", label: "Australia", offerCount: null },
-  { code: "BR", label: "Brazil", offerCount: null },
-  { code: "CA", label: "Canada", offerCount: null },
-  { code: "FR", label: "France", offerCount: null },
-  { code: "DE", label: "Germany", offerCount: null },
-  { code: "IT", label: "Italy", offerCount: null },
-  { code: "JP", label: "Japan", offerCount: null },
-  { code: "NL", label: "Netherlands", offerCount: null },
-  { code: "NO", label: "Norway", offerCount: null },
-  { code: "PL", label: "Poland", offerCount: null },
-  { code: "SG", label: "Singapore", offerCount: null },
-  { code: "ES", label: "Spain", offerCount: null },
-  { code: "SE", label: "Sweden", offerCount: null },
-  { code: "GB", label: "United Kingdom", offerCount: null },
-  { code: "US", label: "United States", offerCount: null },
-];
-
 function countryLabel(code: string): string {
   if (!code || code.toUpperCase() === GLOBAL_COUNTRY_CODE) {
     return translate("generated.a258b30f88c30650");
@@ -205,7 +185,6 @@ export function ServerPickerModal({
   const [pendingCountry, setPendingCountry] = useState<string | null>(null);
   const countryUpdate = useRef(false);
   const countryCode = pendingCountry ?? (serverPreferences.geolocationCountryCode || GLOBAL_COUNTRY_CODE);
-  const [marketCountryCodes, setMarketCountryCodes] = useState<string[] | null>(null);
   const [sortMode, setSortMode] = useState<SortMode>("recommended");
   const [minPriceInput, setMinPriceInput] = useState("");
   const [maxPriceInput, setMaxPriceInput] = useState("");
@@ -224,9 +203,9 @@ export function ServerPickerModal({
   const [reviewFeedback, setReviewFeedback] = useState(false);
   const retryFeedbackReads = useFeedbackStore((state) => state.retryReads);
   const enrollment = useFeedbackStore((state) => state.status.rentalEnrollment);
-  const enrollmentBlocked = enrollment === "required" || enrollment === "pending" || enrollment === "unavailable";
-  const docker = useDockerTestOffers(open && market === "docker", serverPreferences);
+  const docker = useDockerTestOffers(open && market === "docker", serverPreferences, !!selection || submitting || !!pendingCountry);
   const dockerMarket = docker.available && market === "docker";
+  const enrollmentBlocked = !dockerMarket && (enrollment === "required" || enrollment === "pending" || enrollment === "unavailable");
   const offers = useMemo(() => dockerMarket
     ? (docker.market?.offers ?? []).map(({ offer, hourlyMicrousd }) => ({ ...offer, hourlyPrice: hourlyMicrousd / 1_000_000 }))
     : kvmOffers, [docker.market, dockerMarket, kvmOffers]);
@@ -235,33 +214,17 @@ export function ServerPickerModal({
   const marketPage = dockerMarket ? docker.page : offersPage;
   const marketHasNextPage = dockerMarket ? docker.market?.hasNextPage : offersHasNextPage;
 
-  useEffect(() => {
-    if (!open || marketCountryCodes) return;
-    let active = true;
-    void invokeSafe<string[]>("list_market_country_codes").then((codes) => {
-      if (active) setMarketCountryCodes(codes);
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [open, marketCountryCodes]);
-
   const countryOptions = useMemo<CountryOption[]>(() => {
-    const counts = new Map(availableCountries.map(({ code, offerCount }) => [code.toUpperCase(), offerCount]));
-    const codes = new Set([
-      ...(marketCountryCodes ?? FALLBACK_COUNTRIES.map(({ code }) => code)),
-      ...counts.keys(),
-      countryCode.toUpperCase(),
-    ]);
-    const countries = [...codes].filter((code) => /^[A-Z]{2}$/.test(code)).map((code) => ({
-      code,
-      label: countryLabel(code),
-      // The VM availability query does not describe Docker or unobserved countries.
-      offerCount: dockerMarket ? null : counts.get(code) ?? null,
-    }));
+    const availability = dockerMarket ? docker.market?.availableCountries ?? [] : availableCountries;
+    const countries = availability.filter(({ code, offerCount }) => offerCount > 0 && /^[A-Z]{2}$/i.test(code))
+      .map(({ code, offerCount }) => ({
+        code: code.toUpperCase(), label: countryLabel(code), offerCount,
+      }));
     return [
       { code: GLOBAL_COUNTRY_CODE, label: countryLabel(GLOBAL_COUNTRY_CODE), offerCount: null },
       ...countries.sort((left, right) => left.label.localeCompare(right.label)),
     ];
-  }, [availableCountries, countryCode, dockerMarket, marketCountryCodes]);
+  }, [availableCountries, dockerMarket, docker.market]);
 
   useEffect(() => {
     const nextStorage = String(serverPreferences.storageGb || "");
@@ -417,7 +380,7 @@ export function ServerPickerModal({
         await onManualLocationSave({ city: "", region: "", country: countryLabel(nextCountry), latitude: 0, longitude: 0 });
       }
       await onUpdateServerPreferences({ geolocationCountryCode: nextCountry });
-      await onSearchOffers(1);
+      if (!dockerMarket) await onSearchOffers(1);
     } finally {
       countryUpdate.current = false;
       setPendingCountry(null);
@@ -489,7 +452,7 @@ export function ServerPickerModal({
               {translate("generated.701d021d08c54579")}
             </span>
             <Dropdown
-              value={countryCode}
+              value={countryOptions.some((option) => option.code === countryCode) ? countryCode : GLOBAL_COUNTRY_CODE}
               aria-label={translate("generated.701d021d08c54579")}
               disabled={busy || submitting || !!pendingCountry}
               onValueChange={(nextValue) => void runCountrySearch(nextValue)}

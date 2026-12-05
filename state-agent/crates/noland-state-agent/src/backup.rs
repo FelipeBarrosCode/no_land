@@ -616,6 +616,11 @@ pub async fn run_backup(
     master: &MasterKey,
     operation_id: Option<Uuid>,
 ) -> Result<BundleManifest> {
+    if agent.config.docker_session.is_some() {
+        return crate::docker_upload::run_backup(
+            agent, app_id, mode, provider, master, operation_id,
+        ).await;
+    }
     let total_started = Instant::now();
     let op_id = operation_id.unwrap_or_else(Uuid::new_v4);
     let mut op = agent
@@ -1583,7 +1588,7 @@ pub async fn run_backup_to_local(
         agent,
         app_id,
         mode,
-        BackupPerformanceMode::Balanced,
+        BackupPerformanceMode::Fast,
         &storage,
         master,
         None,
@@ -1604,7 +1609,7 @@ pub async fn run_backup_with_session(
         agent,
         app_id,
         mode,
-        BackupPerformanceMode::Balanced,
+        BackupPerformanceMode::Fast,
         session,
         master,
         operation_id,
@@ -1647,7 +1652,7 @@ pub async fn run_backup_all_with_session(
     run_backup_all_with_session_performance(
         agent,
         mode,
-        BackupPerformanceMode::Balanced,
+        BackupPerformanceMode::Fast,
         session,
         master,
         None,
@@ -1739,24 +1744,12 @@ fn restore_mode_for_backup(mode: BackupMode) -> RestoreMode {
 }
 
 fn transfer_tuning(
-    agent: &StateAgent,
-    performance: BackupPerformanceMode,
+    _agent: &StateAgent,
+    _performance: BackupPerformanceMode,
     session: &EphemeralRcloneSession,
 ) -> TransferTuning {
     let provider = ProviderKind::parse(&session.provider).unwrap_or(ProviderKind::Local);
-    if agent
-        .db
-        .open_session_app_ids()
-        .is_ok_and(|sessions| !sessions.is_empty())
-    {
-        let tuning = TransferTuning::automatic(provider, TransferWorkload::GameplaySafe);
-        log_transfer_tuning(provider, TransferWorkload::GameplaySafe, &tuning);
-        return tuning;
-    }
-    let workload = match performance {
-        BackupPerformanceMode::Fast | BackupPerformanceMode::Full => TransferWorkload::Throughput,
-        BackupPerformanceMode::Balanced => TransferWorkload::Balanced,
-    };
+    let workload = TransferWorkload::Throughput;
     let tuning = TransferTuning::automatic(provider, workload);
     log_transfer_tuning(provider, workload, &tuning);
     tuning

@@ -49,6 +49,7 @@ pub enum StreamTransportProfile {
 
 #[derive(Debug, Clone)]
 pub struct DockerQuicTransportProfile {
+    instance_id: u64,
     relay_generation: uuid::Uuid,
     loopback: std::net::Ipv4Addr,
     start_claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -58,8 +59,9 @@ const DOCKER_FRESH_TRANSPORT_REQUIRED: &str =
     "Docker streaming requires a fresh authenticated relay for another connection. Native auto-reconnect is disabled because the existing relay pins UDP source ports. Start Play again.";
 
 impl StreamTransportProfile {
-    pub(crate) fn docker_quic(relay_generation: uuid::Uuid, loopback: std::net::Ipv4Addr) -> Self {
+    pub(crate) fn docker_quic(instance_id: u64, relay_generation: uuid::Uuid, loopback: std::net::Ipv4Addr) -> Self {
         Self::DockerQuic(DockerQuicTransportProfile {
+            instance_id,
             relay_generation,
             loopback,
             start_claimed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -167,6 +169,9 @@ pub enum RuntimeCommand {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatistics {
+    /// Exact relay generation belonging to this stream, never inferred from IP.
+    #[serde(skip)]
+    pub docker_relay: Option<(u64, uuid::Uuid)>,
     /// Bound by the runtime actor to the request that owns these counters.
     #[serde(skip)]
     pub active_host_id: Option<String>,
@@ -1630,6 +1635,7 @@ fn runtime_statistics_from_native(
     let _ = stats.state;
     let controller_snapshot = packet_size_controller.map(AdaptivePacketSizeController::snapshot);
     RuntimeStatistics {
+        docker_relay: None,
         active_host_id: active_request
             .filter(|request| request.session_generation == stats.session_generation)
             .map(|request| request.host_id.clone()),
@@ -1922,6 +1928,7 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
     let (command_tx, mut command_rx) = mpsc::channel::<RuntimeCommand>(32);
     let (state_tx, state_rx) = watch::channel(SessionState::Idle);
     let (stats_tx, stats_rx) = watch::channel(RuntimeStatistics {
+        docker_relay: None,
         active_host_id: None,
         sampled_at: std::time::Instant::now(),
         feedback_video_frame_count: 0,
@@ -2297,13 +2304,17 @@ pub fn spawn_runtime_actor(app_data_dir: PathBuf) -> MoonlightRuntimeHandle {
                             let _ = event_tx.send(payload);
                         }
 
-                        let _ = stats_tx.send(runtime_statistics_from_native(
+                        let mut published = runtime_statistics_from_native(
                             &state,
                             &stats,
                             packet_size_controller.as_ref(),
                             adaptive_packet_reconnect_count,
                             active_request.as_ref(),
-                        ));
+                        );
+                        if let StreamTransportProfile::DockerQuic(profile) = &active_transport_profile {
+                            published.docker_relay = Some((profile.instance_id, profile.relay_generation));
+                        }
+                        let _ = stats_tx.send(published);
                     }
                 }
                 maybe_command = command_rx.recv() => {

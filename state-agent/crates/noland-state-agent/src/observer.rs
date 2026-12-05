@@ -12,6 +12,7 @@ const PRODUCTION_READ_SAMPLE_RATE: u32 = 64;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ObserverCapabilityState {
+    OnDemand,
     Starting,
     Active,
     Unsupported,
@@ -25,7 +26,7 @@ pub struct ObserverCapabilityStatus {
     pub state: ObserverCapabilityState,
     pub backend: &'static str,
     pub kernel_release: Option<String>,
-    pub required_capabilities: [&'static str; 2],
+    pub required_capabilities: Vec<&'static str>,
     pub reason: Option<String>,
     pub queue_events_dropped: u64,
     pub loss_events: u64,
@@ -38,7 +39,7 @@ impl ObserverCapabilityStatus {
             state: ObserverCapabilityState::Starting,
             backend: "libbpf-ring-buffer",
             kernel_release: kernel_release(),
-            required_capabilities: ["CAP_BPF", "CAP_PERFMON"],
+            required_capabilities: vec!["CAP_BPF", "CAP_PERFMON"],
             reason: None,
             queue_events_dropped: 0,
             loss_events: 0,
@@ -53,6 +54,14 @@ pub struct ObserverSupervisor {
 }
 
 impl ObserverSupervisor {
+    pub fn use_upload_scans(&self) {
+        let mut status = self.status.lock();
+        status.state = ObserverCapabilityState::OnDemand;
+        status.backend = "pre-upload-scan";
+        status.required_capabilities.clear();
+        status.reason = None;
+    }
+
     pub fn new() -> Self {
         Self {
             status: Mutex::new(ObserverCapabilityStatus::starting()),

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { translate } from "../../lib/i18n";
 import { invokeSafe } from "../../lib/tauri";
-import type { FrontendError, OfferCandidate, OfferSearchCoverage, ServerPreferences } from "../../lib/types";
+import type { FrontendError, OfferCandidate, OfferCountryAvailability, OfferSearchCoverage, ServerPreferences } from "../../lib/types";
 
 type MarketPage = {
   marketId: string;
@@ -12,6 +12,7 @@ type MarketPage = {
   page: number;
   totalOffers: number;
   hasNextPage: boolean;
+  availableCountries: OfferCountryAvailability[];
 };
 
 type QuoteRequest = { marketId: string; candidateKey: string; storageGb: number };
@@ -23,10 +24,11 @@ export function dockerRentalError(error: unknown) {
   return failure?.details || failure?.message || translate("offers.docker.error");
 }
 
-export function useDockerTestOffers(open: boolean, preferences: ServerPreferences) {
+export function useDockerTestOffers(open: boolean, preferences: ServerPreferences, paused = false) {
   const [result, setResult] = useState<ReadResult<MarketPage | null> | null>(null);
   const [revision, setRevision] = useState(0);
   const requestedRefresh = useRef(0);
+  const freshOpen = useRef(true);
   const [target, setTarget] = useState<{ scope: string; page: number } | null>(null);
   const enabled = Boolean(preferences.dockerTemplateHash) && typeof window !== "undefined" &&
     window.location?.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
@@ -36,15 +38,17 @@ export function useDockerTestOffers(open: boolean, preferences: ServerPreference
 
   useEffect(() => {
     if (!open) {
+      freshOpen.current = true;
       setResult(null);
       return;
     }
     if (!enabled) return;
     let active = true;
     const timer = window.setTimeout(() => {
-      const refresh = revision !== requestedRefresh.current;
+      const refresh = freshOpen.current || revision !== requestedRefresh.current;
+      freshOpen.current = false;
       requestedRefresh.current = revision;
-      void invokeSafe<MarketPage | null>("search_docker_test_offers", { page, refresh }).then((value) => {
+      void invokeSafe<MarketPage | null>("search_docker_test_offers", { page, pageSize: 9, refresh }).then((value) => {
         if (active) setResult({ key, value });
       }).catch((error: unknown) => {
         if (active) setResult({ key, error: dockerRentalError(error) });
@@ -52,6 +56,21 @@ export function useDockerTestOffers(open: boolean, preferences: ServerPreference
     }, 200);
     return () => { active = false; window.clearTimeout(timer); };
   }, [open, enabled, key, page, revision]);
+
+  useEffect(() => {
+    if (!open || !enabled || paused) return;
+    const refresh = () => {
+      if (document.visibilityState !== "hidden") setRevision((value) => value + 1);
+    };
+    const timer = window.setInterval(refresh, 60_000);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [open, enabled, paused]);
 
   const current = open && enabled && result?.key === key ? result : null;
   const market = current && "value" in current ? current.value : null;

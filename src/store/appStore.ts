@@ -1120,7 +1120,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     loading: true,
     searching: false,
     offersPage: 1,
-    offersPageSize: 24,
+    offersPageSize: 9,
     offersHasNextPage: false,
     busy: false,
     blockingAction: null,

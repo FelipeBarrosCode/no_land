@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod checkpoint;
+pub mod docker_upload;
 pub mod observer;
 pub mod operation_manager;
 pub mod reconcile;
@@ -30,10 +31,12 @@ pub struct AgentConfig {
     pub paths: AgentPaths,
     pub home: PathBuf,
     pub user: String,
+    /// Explicit opt-in. KVM retains its observer-driven implementation.
+    pub docker_session: Option<LogicalSessionPaths>,
 }
 
 impl AgentConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self> {
         let state_root = std::env::var("NOLAND_STATE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(constants::STATE_ROOT));
@@ -48,13 +51,27 @@ impl AgentConfig {
             .ok()
             .and_then(|s| Uuid::parse_str(&s).ok())
             .unwrap_or_else(Uuid::new_v4);
-        Self {
+        let docker_session = match std::env::var("NOLAND_STORAGE_MODE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("observed") => None,
+            Ok("docker-on-demand") => Some(LogicalSessionPaths {
+                home: home.clone(),
+                config: PathBuf::from(std::env::var("XDG_CONFIG_HOME")
+                    .map_err(|_| StateError::Invalid("Docker storage requires XDG_CONFIG_HOME".into()))?),
+                data: PathBuf::from(std::env::var("XDG_DATA_HOME")
+                    .map_err(|_| StateError::Invalid("Docker storage requires XDG_DATA_HOME".into()))?),
+                cache: PathBuf::from(std::env::var("XDG_CACHE_HOME")
+                    .map_err(|_| StateError::Invalid("Docker storage requires XDG_CACHE_HOME".into()))?),
+            }),
+            _ => return Err(StateError::Invalid("Unknown NOLAND_STORAGE_MODE".into())),
+        };
+        Ok(Self {
             instance_id,
             image_id: current_image_id(),
             paths: AgentPaths::from_roots(state_root, run_root),
             home,
             user: std::env::var("USER").unwrap_or_else(|_| "gamer".into()),
-        }
+            docker_session,
+        })
     }
 
     pub fn isolated(root: PathBuf) -> Self {
@@ -64,6 +81,7 @@ impl AgentConfig {
             paths: AgentPaths::from_roots(root.join("state"), root.join("run")),
             home: root.join("home"),
             user: "gamer".into(),
+            docker_session: None,
         }
     }
 }
@@ -94,7 +112,12 @@ impl StateAgent {
         let db = StateDb::open(&config.paths.db_path)?;
         let metrics = Metrics::shared();
         let hub = Arc::new(ObserverHub::new(metrics.clone()));
-        let roots = LogicalRootMap::from_home(&config.home);
+        let roots = if let Some(session) = &config.docker_session {
+            docker_upload::validate_session(session, &config.home)?;
+            LogicalRootMap::from_session_paths(session)?
+        } else {
+            LogicalRootMap::from_home(&config.home)
+        };
         Ok(Self {
             config,
             db,
@@ -160,8 +183,10 @@ impl StateAgent {
             }
             self.db.upsert_operation(&op)?;
         }
-        for event in noland_observer::bootstrap_from_procfs() {
-            self.hub.inject_process(event);
+        if self.config.docker_session.is_none() {
+            for event in noland_observer::bootstrap_from_procfs() {
+                self.hub.inject_process(event);
+            }
         }
         for dirty in self.db.list_dirty_apps()? {
             self.db.mark_dirty(&dirty.app_id, None, true)?;
@@ -177,7 +202,11 @@ impl StateAgent {
     }
 
     pub fn discover(&self) -> Result<()> {
-        let scan = discover_all(&self.config.home);
+        let scan = if let Some(session) = &self.config.docker_session {
+            noland_discovery::discover_container(&self.config.home, &session.data)
+        } else {
+            discover_all(&self.config.home)
+        };
         for app in &scan.apps {
             self.db.upsert_app(app)?;
             if let Some(root) = derive_owned_install_root(&self.config.home, app) {
@@ -410,10 +439,19 @@ impl StateAgent {
     }
 
     pub fn start_observer(&self) {
-        self.observer.start(Arc::clone(&self.hub));
+        if self.config.docker_session.is_some() {
+            self.observer.use_upload_scans();
+        } else {
+            self.observer.start(Arc::clone(&self.hub));
+        }
     }
 
     pub fn spawn_background(self: &Arc<Self>) {
+        // Docker discovers and synchronizes the selected app when Upload is requested.
+        // No eBPF, process-derived ownership, or event-driven checkpoints in this mode.
+        if self.config.docker_session.is_some() {
+            return;
+        }
         let agent = Arc::clone(self);
         tokio::spawn(async move {
             let mut process_recovery = tokio::time::interval(PROCESS_RECOVERY_INTERVAL);

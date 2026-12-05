@@ -15,6 +15,9 @@ pub struct PerformanceStatistics {
     pub reassembly_ms: Option<f64>,
     pub decode_ms: Option<f64>,
     pub render_queue_ms: Option<f64>,
+    /// AVFoundation display-layer observations, not decoder output or scanout.
+    pub displayed_fps: Option<f64>,
+    pub display_delay_ms: Option<f64>,
     pub width: u32,
     pub height: u32,
     pub codec: String,
@@ -38,6 +41,8 @@ pub(super) unsafe fn read(runtime: *mut super::native::nl_runtime_t) -> Performa
         reassembly_ms: measured(raw.reassembly_ms),
         decode_ms: measured(raw.decode_ms),
         render_queue_ms: measured(raw.render_queue_ms),
+        displayed_fps: measured(raw.displayed_fps),
+        display_delay_ms: measured(raw.display_delay_ms),
         width: raw.width,
         height: raw.height,
         codec: if raw.video_format & 0xf000 != 0 {
@@ -51,5 +56,19 @@ pub(super) unsafe fn read(runtime: *mut super::native::nl_runtime_t) -> Performa
         }
         .into(),
         samples: raw.samples,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::measured;
+
+    #[test]
+    fn display_metrics_keep_missing_and_invalid_distinct_from_zero() {
+        assert_eq!(measured(-1.0), None);
+        assert_eq!(measured(f64::NAN), None);
+        assert_eq!(measured(f64::INFINITY), None);
+        assert_eq!(measured(0.0), Some(0.0));
+        assert_eq!(measured(59.9), Some(59.9));
     }
 }

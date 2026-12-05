@@ -951,7 +951,7 @@ export async function cancelSharedStorageOperation(
 export async function saveInstanceToSharedStorageSelected(
   instanceId: number,
   selectedPaths: string[],
-  performanceMode: BackupPerformanceMode = "balanced",
+  performanceMode: BackupPerformanceMode = "fast",
 ): Promise<string> {
   return invokeSafe<string>("save_instance_to_shared_storage_selected", {
     instanceId,

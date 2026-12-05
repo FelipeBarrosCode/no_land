@@ -213,7 +213,9 @@ pub async fn run_restore_with_session(
 
             let restore_result = async {
                 let roots = prepare_restore_roots(agent, &plan.manifest)?;
-                remove_steam_appmanifest_before_restore(&plan.manifest, &roots)?;
+                if agent.config.docker_session.is_none() {
+                    remove_steam_appmanifest_before_restore(&plan.manifest, &roots)?;
+                }
                 let mut restore = RestoreTransaction::new(&plan, &roots, Some(&agent.db));
                 let manifest_app = &plan.manifest.app;
                 agent.db.upsert_app(&AppIdentity {
@@ -423,7 +425,9 @@ pub async fn run_restore_with_session(
                     serde_json::json!(["READY_TO_LAUNCH", "COMPLETE"]);
                 restore.commit()?;
                 if mode == RestoreMode::CompleteApplication {
-                    ensure_steam_appmanifest_after_commit(agent, &plan.manifest)?;
+                    if agent.config.docker_session.is_none() {
+                        ensure_steam_appmanifest_after_commit(agent, &plan.manifest)?;
+                    }
                 }
                 Ok(())
             }
@@ -571,6 +575,9 @@ fn ensure_steam_appmanifest_after_commit(
 }
 
 fn prepare_restore_roots(agent: &StateAgent, bundle: &BundleManifest) -> Result<LogicalRootMap> {
+    if agent.config.docker_session.is_some() {
+        return crate::docker_upload::restore_roots(agent, bundle);
+    }
     let mut roots = agent.roots.lock().clone();
     let Some(preferred_steamapps) = preferred_steamapps_dir(&roots) else {
         return Ok(roots);

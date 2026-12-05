@@ -63,7 +63,7 @@ impl ProviderCreationService {
         {
             return Err(AppError::InvalidInput("The rental offer does not match the approved launch intent.".into()));
         }
-        context.feedback.require_rental_enrollment(context).await?;
+        context.feedback.require_rental_enrollment(context, launch_intent.execution_backend).await?;
         let execution_backend = launch_intent.execution_backend;
         let feedback_context = context.clone();
         let feedback_offer = offer.clone();
@@ -128,7 +128,7 @@ impl ProviderCreationService {
         let admission = async {
             let intent = attempt.launch_intent.as_ref().ok_or_else(ambiguous)?;
             require_creation_intent(intent, quoted_preferences)?;
-            context.feedback.require_rental_enrollment(context).await?;
+            context.feedback.require_rental_enrollment(context, intent.execution_backend).await?;
             let state = context.load_state().await;
             if context.cancel_requested.load(Ordering::SeqCst)
                 || context.quit_rental_cleanup.load(Ordering::SeqCst)

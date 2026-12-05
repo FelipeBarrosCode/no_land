@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .json()
         .init();
 
-    let config = AgentConfig::from_env();
+    let config = AgentConfig::from_env()?;
     tracing::info!(
         instance_id = %config.instance_id,
         image_id = %config.image_id,

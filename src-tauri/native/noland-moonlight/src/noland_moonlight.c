@@ -1114,6 +1114,9 @@ void nl_runtime_read_performance(nl_runtime_t* runtime, nl_performance_stats_t* 
   output->width = (uint32_t)runtime->renderer.width;
   output->height = (uint32_t)runtime->renderer.height;
   output->video_format = (uint32_t)runtime->renderer.video_format;
+#if defined(__APPLE__)
+  nl_video_renderer_platform_read_display_performance(&runtime->renderer, output);
+#endif
   nl_runtime_unlock(runtime);
 }
 

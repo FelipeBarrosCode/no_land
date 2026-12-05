@@ -148,6 +148,7 @@ impl RelaySession {
     /// returned profile's clones share a single native-start claim.
     pub(super) fn transport_profile(&self) -> crate::moonlight::runtime::StreamTransportProfile {
         crate::moonlight::runtime::StreamTransportProfile::docker_quic(
+            self.instance_id,
             self.control.generation,
             self.loopback,
         )
@@ -180,9 +181,9 @@ impl Drop for CancelOnDrop {
 
 /// Start with a previously pinned SSH known_hosts file and provider UDP mapping.
 /// The mapped port is external; the installed remote relay listens on UDP 6240.
-/// Linux x86-64 can use the pinned local relay resource. Explicit overrides
-/// require both NOLAND_DOCKER_RELAY_ARTIFACT (native to this desktop) and
-/// NOLAND_DOCKER_RELAY_SHA256 (its trusted digest); other platforms require them.
+/// Linux x86-64 and Apple Silicon macOS use their own pinned relay resources.
+/// Native overrides use NOLAND_DESKTOP_RELAY_ARTIFACT and
+/// NOLAND_DESKTOP_RELAY_SHA256, independently of Linux rental uploads.
 pub async fn start(
     context: &AppContext,
     remote: &RemoteExec,

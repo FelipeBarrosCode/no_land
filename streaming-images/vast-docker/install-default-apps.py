@@ -1,6 +1,7 @@
 """Managed allocation only: python3 -I -B - NONCE < install-default-apps.py.
 
-APT Steam plus per-user Flatpak Bottles, with explicit PRoot compatibility.
+Automatic APT Steam setup, with explicit PRoot compatibility.
+Bottles helpers are retained for manual use, never automatic provisioning.
 This reduces app isolation; it is not a sandbox or streaming-readiness check.
 Only fixed, sanitized status records are persisted; child output is never logged.
 """
@@ -572,6 +573,47 @@ def service_policy():
         os.close(parent)
 
 
+def steam_packages(suite):
+    packages = ['steam-installer', 'ca-certificates', 'fontconfig', 'fonts-liberation',
+                'zenity', 'xdg-utils']
+    if suite == 'jammy':
+        packages.append('steam:i386')
+    for library in ('libgl1', 'libgl1-mesa-dri', 'libvulkan1', 'mesa-vulkan-drivers',
+                    'libegl1', 'libgles2', 'libglx-mesa0', 'libva2', 'libva-drm2',
+                    'libva-x11-2', 'libxkbcommon-x11-0', 'libfontconfig1', 'libxss1',
+                    'libasound2-plugins'):
+        packages.extend((library + ':amd64', library + ':i386'))
+    return packages
+
+
+def steam_is_current(packages, suite):
+    code, arches, _ = run(['/usr/bin/dpkg', '--print-foreign-architectures'], env=ROOT_ENV)
+    if code or b'i386' not in arches.split():
+        return False
+    for package in packages:
+        code, output, _ = run(['/usr/bin/dpkg-query', '-W', '-f', '${Status}\n', package],
+                              env=ROOT_ENV)
+        if code or output.strip() != b'install ok installed':
+            return False
+    for package in ('steam-installer', 'steam:i386') if suite == 'jammy' else ('steam-installer',):
+        code, output, errors = run(['/usr/bin/dpkg', '--verify', package], env=ROOT_ENV)
+        differences = output.splitlines()
+        if (code not in (0, 1) or errors.strip() or
+                (code and not differences) or
+                any(not line.split() or line.split()[-1] != b'/usr/share/applications/steam.desktop'
+                    for line in differences)):
+            raise Failure('steam_package_modified')
+    try:
+        fd = directory('/usr/games', 0)
+        try:
+            read_at(fd, 'steam', 0, limit=262144)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return False
+    return os.access('/usr/games/steam', os.X_OK)
+
+
 def install_steam_apt():
     if os.uname().machine != 'x86_64':
         raise Failure('unsupported_arch')
@@ -594,6 +636,11 @@ def install_steam_apt():
     code, arch, _ = run(['/usr/bin/dpkg', '--print-architecture'], env=ROOT_ENV)
     if code or arch.strip() != b'amd64':
         raise Failure('unsupported_arch')
+    packages = steam_packages(suite)
+    # Inspect the actual package database, dependencies and executable content.
+    # A saved successful job alone is never sufficient to skip APT.
+    if steam_is_current(packages, suite):
+        return
     # Use isolated signed official indexes, not provider PPAs, stale lists or
     # trusted=yes sources. Existing global source files are never rewritten.
     with service_policy(), tempfile.TemporaryDirectory(prefix='noland-steam-') as work:
@@ -626,44 +673,12 @@ def install_steam_apt():
         code, _, _ = run(apt + ['update'], 120, env=ROOT_ENV)
         if code:
             raise Failure('apt_failed')
-        packages = ['steam-installer', 'ca-certificates', 'fontconfig', 'fonts-liberation',
-                    'zenity', 'xdg-utils']
-        if suite == 'jammy':
-            packages.append('steam:i386')
-        # --no-install-recommends avoids distro GPU drivers/service metapackages;
-        # explicitly retain the amd64/i386 graphics, audio and Wine prerequisites.
-        for library in ('libgl1', 'libgl1-mesa-dri', 'libvulkan1', 'mesa-vulkan-drivers',
-                        'libegl1', 'libgles2', 'libglx-mesa0', 'libva2', 'libva-drm2',
-                        'libva-x11-2', 'libxkbcommon-x11-0', 'libfontconfig1', 'libxss1',
-                        'libasound2-plugins'):
-            packages.extend((library + ':amd64', library + ':i386'))
         code, _, _ = run(apt + ['install', '-y', '--no-install-recommends', '--no-remove',
                               '--no-upgrade'] + packages, 450, env=ROOT_ENV)
         if code:
             raise Failure('apt_failed')
-        for package in packages:
-            code, output, _ = run(['/usr/bin/dpkg-query', '-W', '-f', '${Status}\n', package],
-                                  env=ROOT_ENV)
-            if code or output.strip() != b'install ok installed':
-                raise Failure('verification_failed')
-        # Do not launch a provider-modified distro script or divert steamdeps.
-        # Providers commonly patch steam.desktop with vglrun: that one file is
-        # deliberately irrelevant to our fixed managed launcher, not repaired.
-        for package in ('steam-installer', 'steam:i386') if suite == 'jammy' else ('steam-installer',):
-            code, output, errors = run(['/usr/bin/dpkg', '--verify', package], env=ROOT_ENV)
-            differences = output.splitlines()
-            if (code not in (0, 1) or errors.strip() or
-                    (code and not differences) or
-                    any(not line.split() or line.split()[-1] != b'/usr/share/applications/steam.desktop'
-                        for line in differences)):
-                raise Failure('steam_package_modified')
-        fd = directory('/usr/games', 0)
-        try:
-            read_at(fd, 'steam', 0, limit=262144)
-        finally:
-            os.close(fd)
-        if not os.access('/usr/games/steam', os.X_OK):
-            raise Failure('launcher_missing')
+        if not steam_is_current(packages, suite):
+            raise Failure('verification_failed')
 
 
 def install_bottles():
@@ -671,7 +686,9 @@ def install_bottles():
         raise Failure('flatpak_missing')
     key = fingerprints(official_key())
     if not remote_state(key, allow_missing=True):
-        code, _, _ = run(['/usr/bin/flatpak', 'remote-add', '--user', '--noninteractive',
+        # remote-add does not accept install's --noninteractive on Flatpak 1.14.
+        # run() already closes stdin and bounds execution; keep normal GPG checks.
+        code, _, _ = run(['/usr/bin/flatpak', 'remote-add', '--user',
                        '--from', 'flathub', REPO_URL], 60)
         if code:
             raise Failure('remote_add_failed')
@@ -727,24 +744,11 @@ def install():
         except OSError:
             steam = 'launcher_missing'
     record('steam', steam)
-    bottles = 'install_failed'
-    try:
-        install_bottles()
-        bottles = 'installed'
-    except Failure as exc:
-        bottles = str(exc)
-    except (OSError, ValueError, configparser.Error, subprocess.SubprocessError):
-        bottles = 'app_error'
-    record('bottles', bottles)
+    if steam != 'installed':
+        return steam
     code, _, _ = run(['/usr/bin/python3', '-I', '-B', RUNTIME, 'refresh'], 15)
     menu_ok = refresh_menu() if code == 0 else False
-    if steam == bottles == 'installed':
-        return 'started' if menu_ok else 'menu_refresh_failed'
-    if 'installed' in (steam, bottles):
-        return 'partial_failure'
-    if 'namespace_blocked' in (steam, bottles):
-        return 'namespace_blocked'
-    return 'install_failed'
+    return 'started' if menu_ok else 'menu_refresh_failed'
 
 
 def alarm_handler(signum, frame):

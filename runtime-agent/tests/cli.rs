@@ -3,20 +3,28 @@ use std::{fs, process::Command};
 fn cli(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_noland-runtime"))
         .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
         .args(args)
         .output()
         .unwrap()
 }
 
 #[test]
-fn status_works_before_runtime_download_without_touching_parent_os() {
+fn status_works_without_a_user_store_without_touching_parent_os() {
     let home = tempfile::tempdir().unwrap();
     let output = cli(home.path(), &["status", "--json"]);
     assert!(output.status.success());
     let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(status["installed"], false);
+    // The same tests also run on rentals that already have a provisioned image.
+    assert_eq!(
+        status["installed"],
+        std::path::Path::new("/etc/noland-runtime/image.json").is_file()
+    );
     assert_eq!(status["compatibility"], "unvalidated");
     assert!(status["apps"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 #[test]

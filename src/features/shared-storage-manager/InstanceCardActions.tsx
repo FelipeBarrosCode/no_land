@@ -56,12 +56,13 @@ export function InstanceCardActions({
     loadingKey === "instance.storage.sync" ||
     loadingKey === "instance.files.upload";
 
-  const storageUnavailableReason = instance.executionBackend === "docker"
-    ? translateSource("Storage save and sync are not supported for Docker rentals yet. Installing the portable runtime does not enable these actions.")
-    : instance.executionBackend !== "kvm"
-      ? translateSource("Storage save and sync require a confirmed KVM backend. Refresh rental details before retrying.")
+  const storageUnavailableReason = instance.executionBackend !== "kvm" && !isDocker
+      ? translateSource("Storage save and sync require a confirmed backend. Refresh rental details before retrying.")
       : null;
   const storageDisabled = actionDisabled || transferRunning || !isRunning || storageUnavailableReason !== null;
+  const uploadDisabled = isDocker
+    ? actionDisabled || transferRunning || !isRunning
+    : storageDisabled;
   const storageReasonId = `storage-unavailable-${instance.instanceId}`;
 
   const handleDestroy = () => setShowDestroyConfirm(true);
@@ -95,7 +96,7 @@ export function InstanceCardActions({
         <Button
           variant="ghost"
           className="w-full text-[14px]"
-          disabled={storageDisabled}
+          disabled={uploadDisabled}
           aria-describedby={storageUnavailableReason ? storageReasonId : undefined}
           loading={loadingKey === "instance.storage.export"}
           loadingText={translate("generated.0a6e1f59cb714422")}

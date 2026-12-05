@@ -990,6 +990,10 @@ impl InstanceLifecycleService {
             instance_id = instance_id,
             "instance lifecycle list_shared_storage_objects start"
         );
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::catalog(context, &remote, instance_id).await;
+        }
         // Catalog reads can install the VM state-agent, so admit the backend first.
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let api_key = {
@@ -1028,6 +1032,13 @@ impl InstanceLifecycleService {
         instance_id: u64,
         selected_paths: Vec<String>,
     ) -> AppResult<String> {
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let _action = Self::begin_action(context, instance_id, "storage restore").await?;
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::restore(
+                context, &remote, instance_id, &selected_paths,
+            ).await;
+        }
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage restore").await?;
         info!(
@@ -1075,6 +1086,10 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<Vec<crate::models::app_state::SharedStorageObjectEntry>> {
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::list(context, &remote, instance_id).await;
+        }
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let api_key = {
             let state = context.state.read().await;
@@ -1103,6 +1118,13 @@ impl InstanceLifecycleService {
         selected_paths: Vec<String>,
         performance_mode: BackupPerformanceMode,
     ) -> AppResult<String> {
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let _action = Self::begin_action(context, instance_id, "storage backup").await?;
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::upload(
+                context, &remote, instance_id, &selected_paths, performance_mode,
+            ).await;
+        }
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage backup").await?;
         let api_key = {
@@ -1138,7 +1160,10 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<String> {
-        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        let docker = super::shared_storage::docker_upload::selected(context, instance_id).await;
+        if !docker {
+            super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        }
         let operation = context
             .active_agent_operation
             .read()
@@ -1151,6 +1176,12 @@ impl InstanceLifecycleService {
             return Err(AppError::InvalidInput(
                 "The running shared storage operation belongs to a different instance.".into(),
             ));
+        }
+        if docker {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::cancel(
+                context, &remote, instance_id, &operation.operation_id,
+            ).await;
         }
         let api_key = {
             let state = context.state.read().await;

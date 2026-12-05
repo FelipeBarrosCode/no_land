@@ -139,6 +139,9 @@ typedef struct nl_performance_stats {
   double reassembly_ms;
   double decode_ms;
   double render_queue_ms;
+  /* Display-layer observations, not decoded output or physical scanout. */
+  double displayed_fps;
+  double display_delay_ms;
   uint32_t width;
   uint32_t height;
   uint32_t video_format;

@@ -1,4 +1,4 @@
-import { translate } from "../../lib/i18n";
+import { translate, translateSource } from "../../lib/i18n";
 import { useEffect, useMemo, useState } from "react";
 import { BlockingLoaderOverlay, type BlockingActionState } from "../../components/ui/BlockingLoaderOverlay";
 import { Button } from "../../components/ui/Button";
@@ -7,7 +7,6 @@ import type {
   BackupPerformanceMode,
   SharedStorageObjectEntry,
 } from "../../lib/types";
-import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 interface Props {
   open: boolean;
@@ -20,6 +19,7 @@ interface Props {
     performanceMode: BackupPerformanceMode,
   ) => Promise<void>;
   onRefreshIndexing?: (instanceId: number) => Promise<void>;
+  syncBeforeUpload?: boolean;
 }
 
 function buildChildrenMap(entries: SharedStorageObjectEntry[]) {
@@ -46,13 +46,12 @@ export function SharedStorageExportModal({
   onClose,
   onLoadObjects,
   onConfirmExport,
-  onRefreshIndexing
+  onRefreshIndexing,
+  syncBeforeUpload = false,
 }: Props) {
   const [entries, setEntries] = useState<SharedStorageObjectEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
-  const [performanceMode, setPerformanceMode] =
-    useState<BackupPerformanceMode>("balanced");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ "/": true });
   const [pendingAction, setPendingAction] = useState<BlockingActionState | null>(null);
 
@@ -63,13 +62,12 @@ export function SharedStorageExportModal({
     setPendingAction({
       key: "export-modal.load",
       label: "Loading instance files",
-      detail: "Asking the state agent which applications it has learned.",
+      detail: syncBeforeUpload ? "Discovering installed desktop and runtime applications." : "Asking the state agent which applications it has learned.",
       mode: "indeterminate",
       progress: null,
       startedAt: Date.now()
     });
     setSelectedPaths([]);
-    setPerformanceMode("balanced");
     void onLoadObjects(instanceId)
       .then((result) => {
         if (!active) return;
@@ -84,7 +82,7 @@ export function SharedStorageExportModal({
     return () => {
       active = false;
     };
-  }, [open, instanceId, onLoadObjects]);
+  }, [open, instanceId, onLoadObjects, syncBeforeUpload]);
 
   const childrenMap = useMemo(() => buildChildrenMap(entries), [entries]);
   if (!open) return null;
@@ -113,8 +111,15 @@ export function SharedStorageExportModal({
           ) : (
             <span className="w-5 text-[#7ab6ff]">•</span>
           )}
-          <input type="checkbox" checked={isChecked} onChange={() => toggleSelected(entry.path)} className="h-4 w-4" />
-          <span className="truncate text-[1.15rem] text-[#d7e8ff]">{entry.name}{entry.isDir ? "/" : ""}</span>
+          <input type="checkbox" checked={isChecked} disabled={Boolean(entry.uploadUnavailableReason)}
+            aria-label={entry.name}
+            onChange={() => toggleSelected(entry.path)} className="h-4 w-4" />
+          <span className="min-w-0 text-[1.15rem] text-[#d7e8ff]">
+            <span className="block truncate">{entry.name}{entry.isDir ? "/" : ""}</span>
+            {entry.uploadUnavailableReason && <span className="block text-xs text-[#b4c8de]">
+              {translateSource("Discovered — not ready to upload")}: {entry.uploadUnavailableReason}
+            </span>}
+          </span>
         </div>
         {entry.isDir && isExpanded && children.map((child) => renderNode(child, depth + 1))}
       </div>
@@ -129,6 +134,9 @@ export function SharedStorageExportModal({
           <div>
             <h2 className="font-display text-base text-white">{translate("generated.0dceb770d4a955fe")}</h2>
             <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.38d2e6068bcfc7ab")}</p>
+            {syncBeforeUpload && <p className="text-sm text-[#b4c8de]">
+              {translateSource("Each selected app is rescanned and synchronized before its encrypted upload.")}
+            </p>}
           </div>
           <Button variant="ghost" onClick={onClose} disabled={busy || loading}>{translate("generated.7d9eb7acb13e2462")}</Button>
         </div>
@@ -143,28 +151,12 @@ export function SharedStorageExportModal({
         </ModalBody>
         <div className="shrink-0 flex flex-wrap items-end justify-between gap-3 border-t-2 border-[#3e4270] px-5 py-4">
           <div className="flex items-end gap-4">
-            <label className="flex flex-col gap-1">
-              <span className="font-display text-[10px] uppercase tracking-[0.12em] text-[#9ad9ff]">
-                {translate("generated.71ed8028334c4e88")}
-              </span>
-              <Dropdown
-                value={performanceMode}
-                disabled={busy || loading}
-                onValueChange={(nextValue) =>
-                  setPerformanceMode(nextValue as BackupPerformanceMode)
-                }
-              >
-                <DropdownOption value="fast">{translate("generated.ca85e53c44cd9df6")}</DropdownOption>
-                <DropdownOption value="balanced">{translate("generated.0637fc5e37f3ded2")}</DropdownOption>
-                <DropdownOption value="full">{translate("generated.0746b3ba22bbfa4f")}</DropdownOption>
-              </Dropdown>
-            </label>
             <p className="pb-2 text-[1.1rem] text-[#9ec0e4]">
               {translate("generated.bef9d85df8ea13fe")} {selectedPaths.length}
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {onRefreshIndexing && (
+            {(onRefreshIndexing || syncBeforeUpload) && (
               <Button
                 variant="ghost"
                 disabled={busy || loading}
@@ -180,7 +172,7 @@ export function SharedStorageExportModal({
                       startedAt: Date.now()
                     });
                     try {
-                      await onRefreshIndexing(instanceId);
+                       if (!syncBeforeUpload) await onRefreshIndexing?.(instanceId);
                       const result = await onLoadObjects(instanceId);
                       setEntries(result ?? []);
                       setSelectedPaths([]);
@@ -202,13 +194,15 @@ export function SharedStorageExportModal({
               onClick={async () => {
                 setPendingAction({
                   key: "export-modal.run",
-                  label: "Exporting selected files",
-                  detail: "Backing up selected application state through the state agent.",
+                   label: syncBeforeUpload ? "Syncing and uploading selected apps" : "Exporting selected files",
+                   detail: syncBeforeUpload
+                     ? "Scanning current app files before creating the encrypted backup."
+                     : "Backing up selected application state through the state agent.",
                   mode: "indeterminate",
                   progress: null,
                   startedAt: Date.now()
                 });
-                await onConfirmExport(selectedPaths, performanceMode);
+                 await onConfirmExport(selectedPaths, "fast");
                 setPendingAction(null);
               }}
             >

@@ -234,7 +234,15 @@ impl FeedbackProgramService {
     }
 
     /// Check at the new-rental side effect boundary, not on existing instance actions.
-    pub async fn require_rental_enrollment(&self, context: &AppContext) -> AppResult<()> {
+    pub async fn require_rental_enrollment(
+        &self,
+        context: &AppContext,
+        execution_backend: ExecutionBackend,
+    ) -> AppResult<()> {
+        // Docker rentals are temporarily exempt; collection still requires consent.
+        if execution_backend == ExecutionBackend::Docker {
+            return Ok(());
+        }
         match self.rental_enrollment(context).await {
             RentalEnrollment::Ready => Ok(()),
             RentalEnrollment::Required => Err(AppError::InvalidInput(

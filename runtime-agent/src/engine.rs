@@ -121,7 +121,11 @@ struct Gpu {
 fn is_nvidia_runtime_library(name: &str) -> bool {
     // nvidia-settings' GTK2/GTK3 UI libraries are not graphics drivers. Pulling
     // them in drags the parent's obsolete GTK/PCRE ABI into a modern image.
-    (name.starts_with("libnvidia-") && !name.starts_with("libnvidia-gtk"))
+    (name.starts_with("libnvidia-")
+        && !name.starts_with("libnvidia-gtk")
+        // NVIDIA ships parallel OpenSSL 1.1/3 PKCS#11 adapters. Ubuntu24 uses
+        // OpenSSL 3; the legacy optional adapter is not a graphics dependency.
+        && !name.starts_with("libnvidia-pkcs11.so"))
         || [
             "libGLX_nvidia.so",
             "libEGL_nvidia.so",
@@ -282,35 +286,45 @@ fn driver_manifest(
     Ok(manifest)
 }
 
-fn bind_input_devices(command: &mut Command, input: &Path, udev: &Path, sys: &Path) {
+fn bind_input_devices(
+    spec: &mut crate::launch_spec::LaunchSpec,
+    input: &Path,
+    udev: &Path,
+    sys: &Path,
+) {
     // Bind the directory, not individual event/js nodes, so controllers added
     // after launch remain visible. Parent device permissions still apply.
     if input.is_dir() {
-        command.arg("--dev-bind").arg(input).arg("/dev/input");
+        spec.bindings.push(crate::launch_spec::Binding {
+            source: input.into(),
+            destination: "/dev/input".into(),
+            read_only: false,
+            device: true,
+        });
         // SDL/libudev use the parent's device properties to classify gamepads.
         if udev.is_dir() {
-            command.arg("--ro-bind").arg(udev).arg("/run/udev");
+            spec.bind(udev, "/run/udev", true);
         }
         // udev resolves /sys/class/input symlinks into /sys/devices and looks
         // up device numbers under /sys/dev/char. Keep that tree consistent.
         if sys.is_dir() {
-            command.arg("--ro-bind").arg(sys).arg("/sys");
+            spec.bind(sys, "/sys", true);
         }
     }
 }
 
-fn bwrap(
+fn launch_spec(
     store: &Store,
     session: &Session,
     gpu: &Gpu,
     data: &Path,
     app_directory: &Path,
-) -> Result<Command> {
+) -> Result<crate::launch_spec::LaunchSpec> {
     let root = store.root()?;
     artifact::validate_root(&root)?;
     gpu.validate_dependencies(&root)?;
     anyhow::ensure!(
-        Path::new(crate::XSOCKET).exists(),
+        session.x_socket.exists(),
         "Existing No Land X11 socket is missing"
     );
     let d = &session.descriptor;
@@ -348,137 +362,86 @@ fn bwrap(
         session.dir.join("group"),
         format!("{group}\n{}:x:{}:\n", d.user, d.gid),
     )?;
-    let mut c = clean_command("timeout");
-    // Caller adjusts the timeout for supervised application launches.
-    c.args([
-        "--signal=TERM",
-        "--kill-after=5",
-        "30",
-        "bwrap",
-        "--unshare-user",
-        "--unshare-pid",
-        "--unshare-uts",
-        "--unshare-cgroup-try",
-        "--cap-drop",
-        "ALL",
-        "--uid",
-        &d.uid.to_string(),
-        "--gid",
-        &d.gid.to_string(),
-        "--ro-bind",
-    ])
-    .arg(&root)
-    .arg("/")
-    .args([
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind",
-    ])
-    .arg(&run)
-    .arg("/run/noland")
-    .args([
-        "--dir",
-        "/tmp/.X11-unix",
-        "--ro-bind",
-        crate::XSOCKET,
-        crate::XSOCKET,
-        "--ro-bind",
-    ])
-    .arg(&session.authority)
-    .arg("/run/noland/Xauthority")
-    .arg("--ro-bind")
-    .arg(session.dir.join("passwd"))
-    .arg("/etc/passwd")
-    .arg("--ro-bind")
-    .arg(session.dir.join("group"))
-    .arg("/etc/group")
-    .args(["--bind", "/dev/shm", "/dev/shm", "--bind"])
-    .arg(data)
-    .arg("/home/runtime")
-    .arg("--ro-bind")
-    .arg(app_directory)
-    .arg("/app")
-    .arg("--ro-bind")
-    .arg(&gpu.directory)
-    .arg("/opt/noland-driver");
+    let mut spec = crate::launch_spec::LaunchSpec {
+        engine: session.engine,
+        root,
+        uid: d.uid,
+        gid: d.gid,
+        bindings: Vec::new(),
+        environment: BTreeMap::new(),
+        working_directory: "/app".into(),
+        argv: vec!["/usr/bin/dbus-run-session".into(), "--".into()],
+    };
+    let tmp = session.dir.join("tmp");
+    let guest_run = session.dir.join("guest-run");
+    private_dir(&tmp.join(".X11-unix"))?;
+    private_dir(&guest_run)?;
+    spec.bind(&tmp, "/tmp", false);
+    spec.bind(&guest_run, "/run", false);
+    spec.bind(&run, "/run/noland", false);
+    spec.bind(&session.x_socket, &session.x_socket, true);
+    spec.bind(&session.authority, "/run/noland/Xauthority", true);
+    spec.bind(session.dir.join("passwd"), "/etc/passwd", true);
+    spec.bind(session.dir.join("group"), "/etc/group", true);
+    spec.bind("/dev/shm", "/dev/shm", false);
+    spec.bind(data, "/home/runtime", false);
+    spec.bind(app_directory, "/app", true);
+    spec.bind(&gpu.directory, "/opt/noland-driver", true);
     for device in &gpu.devices {
-        c.arg("--dev-bind").arg(device).arg(device);
+        spec.device(device);
     }
     bind_input_devices(
-        &mut c,
+        &mut spec,
         Path::new("/dev/input"),
         Path::new("/run/udev"),
         Path::new("/sys"),
     );
     for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/localtime"] {
         if Path::new(path).is_file() {
-            c.args(["--ro-bind", path, path]);
+            spec.bind(path, path, true);
         }
     }
     if let Some(socket) = &d.pulse_socket {
-        c.arg("--ro-bind").arg(socket).arg("/run/noland/pulse");
+        spec.bind(socket, "/run/noland/pulse", true);
     }
-    let cookie = d.home.join(".config/pulse/cookie");
+    let cookie = session.config_home.join("pulse/cookie");
     if cookie.is_file() {
-        c.arg("--ro-bind")
-            .arg(&cookie)
-            .arg("/run/noland/pulse-cookie");
+        spec.bind(&cookie, "/run/noland/pulse-cookie", true);
     }
-    c.args([
-        "--clearenv",
-        "--setenv",
-        "PATH",
-        "/usr/local/bin:/usr/bin:/bin",
-        "--setenv",
-        "HOME",
-        "/home/runtime",
-        "--setenv",
-        "USER",
-        &d.user,
-        "--setenv",
-        "LOGNAME",
-        &d.user,
-        "--setenv",
-        "LANG",
-        "C.UTF-8",
-        "--setenv",
-        "DISPLAY",
-        crate::DISPLAY,
-        "--setenv",
-        "XAUTHORITY",
-        "/run/noland/Xauthority",
-        "--setenv",
-        "XDG_RUNTIME_DIR",
-        "/run/noland",
-        "--setenv",
-        "XDG_CONFIG_HOME",
-        "/home/runtime/.config",
-        "--setenv",
-        "XDG_DATA_HOME",
-        "/home/runtime/.local/share",
-        "--setenv",
-        "XDG_CACHE_HOME",
-        "/home/runtime/.cache",
-        "--setenv",
-        "LD_LIBRARY_PATH",
-        "/opt/noland-driver",
-        "--setenv",
-        "__EGL_VENDOR_LIBRARY_FILENAMES",
-        "/opt/noland-driver/egl.json",
-        "--setenv",
-        "VK_ICD_FILENAMES",
-        "/opt/noland-driver/vulkan.json",
-        "--setenv",
-        "PULSE_SERVER",
-        "unix:/run/noland/pulse",
-        "--setenv",
-        "PULSE_COOKIE",
-        "/run/noland/pulse-cookie",
-        "--chdir",
-        "/app",
-        "--",
-        "/usr/bin/dbus-run-session",
-        "--",
-    ]);
-    Ok(c)
+    for (key, value) in [
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("HOME", "/home/runtime"),
+        ("USER", &d.user),
+        ("LOGNAME", &d.user),
+        ("LANG", "C.UTF-8"),
+        ("DISPLAY", &d.display),
+        ("XAUTHORITY", "/run/noland/Xauthority"),
+        ("XDG_RUNTIME_DIR", "/run/noland"),
+        ("XDG_CONFIG_HOME", "/home/runtime/.config"),
+        ("XDG_DATA_HOME", "/home/runtime/.local/share"),
+        ("XDG_CACHE_HOME", "/home/runtime/.cache"),
+        ("LD_LIBRARY_PATH", "/opt/noland-driver"),
+        (
+            "__EGL_VENDOR_LIBRARY_FILENAMES",
+            "/opt/noland-driver/egl.json",
+        ),
+        ("VK_ICD_FILENAMES", "/opt/noland-driver/vulkan.json"),
+        ("PULSE_SERVER", "unix:/run/noland/pulse"),
+        ("PULSE_COOKIE", "/run/noland/pulse-cookie"),
+    ] {
+        spec.environment.insert(key.into(), value.into());
+    }
+    Ok(spec)
+}
+
+fn probe_command(
+    store: &Store,
+    session: &Session,
+    gpu: &Gpu,
+    data: &Path,
+    app_directory: &Path,
+) -> Result<Command> {
+    launch_spec(store, session, gpu, data, app_directory)?.command(Some(30))
 }
 
 fn check(name: &str, result: Result<String>) -> Check {
@@ -522,7 +485,7 @@ pub fn doctor(store: &Store) -> Result<Status> {
             ("audio", vec!["/usr/bin/pactl", "info"], "Server Name"),
         ] {
             let result = (|| -> Result<String> {
-                let output = bwrap(store, &session, &gpu, &home, &home)?
+                let output = probe_command(store, &session, &gpu, &home, &home)?
                     .args(&args)
                     .output()?;
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -552,7 +515,7 @@ pub fn doctor(store: &Store) -> Result<Status> {
         checks.push(check(
             "rendered-surface",
             (|| -> Result<String> {
-                let output = bwrap(store, &session, &gpu, &home, &home)?
+                let output = probe_command(store, &session, &gpu, &home, &home)?
                     .args([
                         "/usr/bin/timeout",
                         "8",
@@ -597,6 +560,7 @@ pub fn doctor(store: &Store) -> Result<Status> {
 
 pub fn launch(store: &Store, id: &str) -> Result<serde_json::Value> {
     let app = store.app(id)?;
+    crate::storage::launch_binding(store, &app)?;
     let report = doctor(store)?;
     let failures = report
         .checks
@@ -621,6 +585,7 @@ pub fn launch(store: &Store, id: &str) -> Result<serde_json::Value> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    crate::session::inherit_store_environment(&mut worker);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -656,6 +621,13 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
     let name = app.file.file_name().context("Missing application name")?;
     let mut executable = PathBuf::from("/app").join(name);
     let mut app_directory = directory.to_path_buf();
+    let binding = crate::storage::launch_binding(store, &app)?;
+    if !app.appimage {
+        if let Some(binding) = &binding {
+            app_directory = binding.install_root.clone();
+            executable = PathBuf::from("/app").join(&binding.portable.entry_relative);
+        }
+    }
     if app.appimage {
         let digest = artifact::sha256(&app.file)?;
         let cache = store.data.join("cache").join(format!("appimage-{digest}"));
@@ -666,19 +638,13 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
                 .join("cache")
                 .join(format!("extract-{}", uuid::Uuid::new_v4()));
             private_dir(&staging)?;
-            let mut c = bwrap(store, &session, &gpu, &staging, directory)?;
-            c.arg(executable).arg("--appimage-extract");
+            let mut spec = launch_spec(store, &session, &gpu, &staging, directory)?;
+            spec.argv.push(executable.into_os_string());
+            spec.argv.push("--appimage-extract".into());
             // Extraction happens in the writable HOME, as the real desktop UID.
-            let args = c.get_args().map(|s| s.to_os_string()).collect::<Vec<_>>();
-            let mut replacement = clean_command("timeout");
-            let mut args = args;
-            for i in 0..args.len().saturating_sub(1) {
-                if args[i] == "--chdir" {
-                    args[i + 1] = "/home/runtime".into();
-                }
-            }
-            let status = replacement
-                .args(args)
+            spec.working_directory = "/home/runtime".into();
+            let status = spec
+                .command(Some(30))?
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()?;
@@ -698,15 +664,19 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
         app_directory = cache.join("squashfs-root");
         executable = "/app/AppRun".into();
     }
-    let c = bwrap(store, &session, &gpu, &data, &app_directory)?;
-    let mut args = c.get_args().map(|s| s.to_os_string()).collect::<Vec<_>>();
-    // Remove the outer probe timeout. Bubblewrap itself is supervised to completion.
-    let index = args
-        .iter()
-        .position(|a| a == "bwrap")
-        .context("Missing backend")?;
-    args.drain(..=index);
-    let status = clean_command("bwrap").args(args).arg(executable).status()?;
+    let mut spec = launch_spec(store, &session, &gpu, &data, &app_directory)?;
+    if let Some(binding) = &binding {
+        if !app.appimage {
+            spec.working_directory =
+                PathBuf::from("/app").join(&binding.portable.working_dir_relative);
+        }
+    }
+    spec.argv.push(executable.into_os_string());
+    if let Some(binding) = &binding {
+        spec.argv
+            .extend(binding.portable.arguments.iter().map(Into::into));
+    }
+    let status = spec.command(None)?.status()?;
     anyhow::ensure!(
         status.success(),
         "Application exited unsuccessfully ({status}); consult the launch log"
@@ -716,7 +686,10 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
 
 pub fn create_shortcut(store: &Store, id: Option<&str>) -> Result<PathBuf> {
     let home = PathBuf::from(std::env::var("HOME")?);
-    let apps = home.join(".local/share/applications");
+    let xdg_data =
+        crate::store::xdg_path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
+    anyhow::ensure!(xdg_data.is_absolute(), "XDG_DATA_HOME must be absolute");
+    let apps = xdg_data.join("applications");
     private_dir(&apps)?;
     let (name, filename, exec) = if let Some(id) = id {
         let app = store.app(id)?;
@@ -766,6 +739,18 @@ pub fn create_shortcut(store: &Store, id: Option<&str>) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod driver_tests {
+    fn input_spec() -> crate::launch_spec::LaunchSpec {
+        crate::launch_spec::LaunchSpec {
+            engine: Default::default(),
+            root: "/image".into(),
+            uid: 1000,
+            gid: 1000,
+            bindings: Vec::new(),
+            environment: Default::default(),
+            working_directory: "/app".into(),
+            argv: vec!["/app/game".into()],
+        }
+    }
     #[test]
     fn input_devices_and_optional_udev_metadata_are_shared() {
         let temp = tempfile::tempdir().unwrap();
@@ -775,20 +760,25 @@ mod driver_tests {
         std::fs::create_dir(&input).unwrap();
         std::fs::create_dir(&udev).unwrap();
         std::fs::create_dir(&sys).unwrap();
-        let mut command = std::process::Command::new("bwrap");
-        super::bind_input_devices(&mut command, &input, &udev, &sys);
+        let mut spec = input_spec();
+        super::bind_input_devices(&mut spec, &input, &udev, &sys);
+        let bindings = spec
+            .bindings
+            .iter()
+            .map(|b| {
+                (
+                    &b.source,
+                    b.destination.to_string_lossy().into_owned(),
+                    b.device,
+                )
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
+            bindings,
             vec![
-                std::ffi::OsStr::new("--dev-bind"),
-                input.as_os_str(),
-                std::ffi::OsStr::new("/dev/input"),
-                std::ffi::OsStr::new("--ro-bind"),
-                udev.as_os_str(),
-                std::ffi::OsStr::new("/run/udev"),
-                std::ffi::OsStr::new("--ro-bind"),
-                sys.as_os_str(),
-                std::ffi::OsStr::new("/sys"),
+                (&input, "/dev/input".into(), true),
+                (&udev, "/run/udev".into(), false),
+                (&sys, "/sys".into(), false),
             ]
         );
     }
@@ -799,19 +789,22 @@ mod driver_tests {
         let input = temp.path().join("input");
         let udev = temp.path().join("missing-udev");
         let sys = temp.path().join("missing-sys");
-        let mut command = std::process::Command::new("bwrap");
-        super::bind_input_devices(&mut command, &input, &udev, &sys);
-        assert_eq!(command.get_args().count(), 0);
+        let mut spec = input_spec();
+        super::bind_input_devices(&mut spec, &input, &udev, &sys);
+        assert!(spec.bindings.is_empty());
 
         std::fs::create_dir(&input).unwrap();
-        super::bind_input_devices(&mut command, &input, &udev, &sys);
+        super::bind_input_devices(&mut spec, &input, &udev, &sys);
         assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            vec![
-                std::ffi::OsStr::new("--dev-bind"),
-                input.as_os_str(),
-                std::ffi::OsStr::new("/dev/input"),
-            ]
+            spec.bindings
+                .iter()
+                .map(|b| (
+                    &b.source,
+                    b.destination.to_string_lossy().into_owned(),
+                    b.device
+                ))
+                .collect::<Vec<_>>(),
+            vec![(&input, "/dev/input".into(), true),]
         );
     }
 
@@ -820,6 +813,7 @@ mod driver_tests {
         for name in [
             "libnvidia-glcore.so.580.105.08",
             "libnvidia-egl-wayland.so.1",
+            "libnvidia-pkcs11-openssl3.so.595.99.02",
             "libGLX_nvidia.so.0",
             "libEGL_nvidia.so.0",
             "libcuda.so.1",
@@ -834,6 +828,7 @@ mod driver_tests {
         for name in [
             "libnvidia-gtk2.so.580.105.08",
             "libnvidia-gtk3.so.580.105.08",
+            "libnvidia-pkcs11.so.595.99.02",
             "libgtk-x11-2.0.so.0",
             "libpcre.so.3",
             "libc.so.6",

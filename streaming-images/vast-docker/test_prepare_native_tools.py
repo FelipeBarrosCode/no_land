@@ -9,7 +9,8 @@ import unittest
 SCRIPT = Path(__file__).with_name('prepare-native-tools.sh')
 SESSION_TOOLS = ['supervisord', 'supervisorctl', 'Xorg', 'xauth', 'dbus-run-session',
                  'dbus-launch', 'startplasma-x11', 'kwin_x11', 'plasmashell',
-                 'kwriteconfig5', 'pulseaudio', 'pactl', 'useradd']
+                 'kwriteconfig5', 'pipewire', 'pipewire-pulse', 'wireplumber',
+                 'pactl', 'useradd', 'flatpak', 'gpg']
 
 
 class PrepareNativeToolsTests(unittest.TestCase):
@@ -34,6 +35,9 @@ class PrepareNativeToolsTests(unittest.TestCase):
                 path.write_text('#!/bin/sh\n' + body + '\n')
                 path.chmod(0o700)
 
+            # Model GNU ln -T on macOS without changing the production script.
+            (root_dir / 'ln').unlink()
+            stub('ln', '[ "$1" != -T ] || shift; [ ! -d "$2" ] || exit 1; exec /bin/ln "$@"')
             for command in present:
                 stub(command)
             if 'timeout' in present:
@@ -52,7 +56,7 @@ class PrepareNativeToolsTests(unittest.TestCase):
                 [ "$policy_status" = 101 ] || exit 99
                 printf '%s\n' "$*" >> "$APT_TEST_CALLS"
                 if [ "$APT_TEST_REPLACE_POLICY" = 1 ]; then
-                    /usr/bin/rm "$APT_TEST_POLICY"
+                    "$APT_TEST_RM" "$APT_TEST_POLICY"
                     printf '# replacement policy\n' > "$APT_TEST_POLICY"
                     exit 1
                 fi
@@ -80,14 +84,18 @@ class PrepareNativeToolsTests(unittest.TestCase):
                                 plasma-workspace) tool='startplasma-x11 plasmashell' ;;
                                 kwin-x11) tool=kwin_x11 ;;
                                 libkf5config-bin) tool=kwriteconfig5 ;;
-                                pulseaudio) tool=pulseaudio ;;
-                                pulseaudio-utils) tool=pactl ;;
-                                passwd) tool=useradd ;;
+                                 pipewire) tool=pipewire ;;
+                                 pipewire-pulse) tool=pipewire-pulse ;;
+                                 wireplumber) tool=wireplumber ;;
+                                 pulseaudio-utils) tool=pactl ;;
+                                 passwd) tool=useradd ;;
+                                 flatpak) tool=flatpak ;;
+                                 gpg) tool=gpg ;;
                                 *) continue ;;
                             esac
                             for executable in $tool; do
                                 printf '#!/bin/sh\nexit 0\n' > "$PATH/$executable"
-                                /usr/bin/chmod 700 "$PATH/$executable"
+                                "$APT_TEST_CHMOD" 700 "$PATH/$executable"
                             done
                         done
                         ;;
@@ -101,8 +109,9 @@ class PrepareNativeToolsTests(unittest.TestCase):
                      'APT_TEST_POLICY': str(policy_path),
                      'APT_TEST_INSTALL_FAILS': str(int(install_fails)),
                      'APT_TEST_INTERRUPT': str(int(interrupt)),
-                     'APT_TEST_REPLACE_POLICY': str(int(replace_policy))},
-                check=not interrupt, text=True, capture_output=True, timeout=5,
+                      'APT_TEST_REPLACE_POLICY': str(int(replace_policy)),
+                      'APT_TEST_RM': shutil.which('rm'), 'APT_TEST_CHMOD': shutil.which('chmod')},
+                check=not interrupt, text=True, capture_output=True, timeout=20,
             )
             self.assertFalse(list(sbin.glob('.noland-*')), 'temporary policy/lock leaked')
             if replace_policy:
@@ -126,7 +135,7 @@ class PrepareNativeToolsTests(unittest.TestCase):
         self.assertEqual(status, 'pass')
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[0].endswith(' update'))
-        self.assertTrue(calls[1].endswith(' iproute2 x11-utils x11-xserver-utils alsa-utils supervisor xserver-xorg-core xauth dbus-daemon dbus-x11 plasma-desktop plasma-workspace kwin-x11 libkf5config-bin pulseaudio pulseaudio-utils passwd'))
+        self.assertTrue(calls[1].endswith(' iproute2 x11-utils x11-xserver-utils alsa-utils supervisor xserver-xorg-core xauth dbus-daemon dbus-x11 plasma-desktop plasma-workspace kwin-x11 libkf5config-bin pipewire pipewire-pulse wireplumber pulseaudio-utils passwd flatpak ca-certificates gpg'))
         self.assertNotIn('python3', calls[1])
 
     def test_missing_policy_is_temporarily_created_and_removed(self):

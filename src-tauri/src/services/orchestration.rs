@@ -665,7 +665,7 @@ async fn run_orchestration(
     }
 
     super::runtime_backend::require_new_rental(offer.execution_backend)?;
-    context.feedback.require_rental_enrollment(&context).await?;
+    context.feedback.require_rental_enrollment(&context, offer.execution_backend).await?;
 
     match vast.list_instances().await {
         Ok(existing_instances) => {

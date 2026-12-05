@@ -105,8 +105,8 @@ impl BackupMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupPerformanceMode {
-    Fast,
     #[default]
+    Fast,
     Balanced,
     Full,
 }

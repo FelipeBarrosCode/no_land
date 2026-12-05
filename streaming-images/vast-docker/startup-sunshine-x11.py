@@ -45,7 +45,7 @@ ROOT = Path('/opt/noland/runtime')
 USER = 'noland-stream'
 TOOLS = ('supervisord', 'supervisorctl', 'nvidia-smi', 'xauth', 'xdpyinfo',
          'dbus-run-session', 'dbus-launch', 'startplasma-x11', 'kwin_x11', 'plasmashell', 'kwriteconfig5',
-                  'pulseaudio', 'pactl', 'useradd')
+         'pipewire', 'pipewire-pulse', 'wireplumber', 'pactl', 'useradd')
 # Do not accept arbitrary Sunshine directives: prep commands, includes, paths and
 # listener overrides would cross the session's security boundary.
 ALLOWED = {
@@ -254,6 +254,191 @@ WORKER = NVIDIA_XFCE_WORKER.replace("    spawn(['xfce4-session'])", '''    os.en
          '--key', 'systemdBoot', 'false'])
     spawn(['startplasma-x11'])''').replace('# Reap XFCE helpers too,', '# Reap Plasma helpers too,')
 
+# Retain the exact managed PulseAudio generation for explicit, authenticated
+# migration. Neither provider audio processes nor provider configuration is used.
+PULSE_WORKER = WORKER
+WORKER = PULSE_WORKER.replace(
+    """    spawn(['pulseaudio', '--daemonize=no', '--exit-idle-time=-1', '--use-pid-file=no',
+           '--disallow-exit=yes', '--disable-shm=yes', '-n', '-F', str(root / 'pulse.pa')])
+    wait_for(lambda: run(['pactl', 'info']).returncode == 0)""",
+    """    audio_env = dict(os.environ, PIPEWIRE_CONFIG_DIR=str(root),
+                     PIPEWIRE_CONFIG_PREFIX='', WIREPLUMBER_CONFIG_DIR=str(root))
+    def audio_spawn(args):
+        child = subprocess.Popen(args, stdin=subprocess.DEVNULL, env=audio_env)
+        children.append(child)
+        return child
+    audio_spawn(['/usr/bin/pipewire', '-c', 'pipewire.conf'])
+    wait_for(lambda: (state / 'run/pipewire-0').is_socket())
+    audio_spawn(['/usr/bin/wireplumber', '-c', 'wireplumber.conf',
+                 '--profile=noland'])
+    audio_spawn(['/usr/bin/pipewire-pulse', '-c', 'pipewire-pulse.conf'])
+    wait_for(audio_ready)
+    run(['pactl', 'set-default-sink', 'noland'])
+    run(['pactl', 'set-default-source', 'noland.monitor'])"""
+).replace("        run(['pactl', 'info'])", "        audio_health()").replace(
+    'def check_ports():',
+    '''def audio_health():
+    info = json.loads(run(['pactl', '--format=json', 'info']).stdout)
+    if 'PipeWire' not in info.get('server_name', ''):
+        raise RuntimeError('managed PipeWire server is required')
+    sinks = json.loads(run(['pactl', '--format=json', 'list', 'sinks']).stdout)
+    if not any(sink.get('name') == 'noland' for sink in sinks):
+        raise RuntimeError('managed audio sink is missing')
+    if info.get('default_sink_name') not in {sink.get('name') for sink in sinks}:
+        raise RuntimeError('managed default audio output is unavailable')
+
+def audio_ready():
+    try:
+        audio_health()
+        return True
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+def check_ports():''')
+
+
+def pipewire_files():
+    # KVM's rate/default quantum, with a Docker-specific 256-sample floor.
+    # Without RT scheduling, negotiated 128-sample cycles caused live xruns.
+    # Explicit private configs bypass provider /etc and user drop-ins.
+    core = '''context.properties = {
+    core.daemon = true
+    core.name = pipewire-0
+    default.clock.rate = 48000
+    default.clock.allowed-rates = [ 48000 ]
+    default.clock.quantum = 256
+    default.clock.min-quantum = 256
+    default.clock.max-quantum = 1024
+    default.clock.quantum-limit = 8192
+}
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.* = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt flags = [ ifexists nofail ]
+      args = { nice.level = -11 rt.prio = 88 } }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-profiler }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-device-factory }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
+    { name = libpipewire-module-access }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-session-manager }
+]
+context.objects = [
+    { factory = spa-node-factory args = {
+        factory.name = support.node.driver node.name = Dummy-Driver
+        node.group = pipewire.dummy priority.driver = 20000
+    } }
+]
+'''
+    pulse = '''context.properties = { }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.* = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-protocol-pulse }
+]
+pulse.properties = {
+    server.address = [ "unix:SOCKET" ]
+    pulse.min.req = 128/48000
+    pulse.default.req = 256/48000
+    pulse.min.frag = 128/48000
+    pulse.default.frag = 256/48000
+    pulse.default.tlength = 256/48000
+    pulse.min.quantum = 128/48000
+    pulse.default.format = F32
+    pulse.default.position = [ FL FR ]
+}
+stream.properties = { node.latency = 256/48000 }
+pulse.cmd = [
+    { cmd = "load-module" args = "module-null-sink sink_name=noland rate=48000 channels=2" }
+]
+'''.replace('SOCKET', str(ROOT / 'session/run/pulse/native'))
+    # Load distribution WirePlumber policy code, not provider configuration.
+    # Our private profile disables all physical/Bluetooth/camera discovery.
+    vendor = read_private(Path('/usr/share/wireplumber/wireplumber.conf'))
+    if 'wireplumber.profiles' not in vendor:
+        raise Failure('pipewire_policy_unsupported')
+    policy = vendor + '''
+wireplumber.profiles = {
+    noland = {
+        check.no-media-session = required
+        metadata.sm-settings = required
+        support.settings = required
+        support.log-settings = required
+        metadata.sm-objects = required
+        policy.standard = required
+        hardware.audio = disabled
+        hardware.bluetooth = disabled
+        hardware.video-capture = disabled
+        monitor.alsa = disabled
+        monitor.alsa-midi = disabled
+        monitor.bluez = disabled
+        monitor.bluez-midi = disabled
+        monitor.v4l2 = disabled
+        monitor.libcamera = disabled
+        support.dbus = disabled
+        support.portal-permissionstore = disabled
+    }
+}
+wireplumber.settings = {
+    linking.allow-moving-streams = true
+    linking.follow-default-target = true
+    node.stream.restore-target = false
+}
+'''
+    return {'pipewire.conf': core, 'pipewire-pulse.conf': pulse, 'wireplumber.conf': policy}
+
+
+def ensure_pipewire_files(user):
+    files = pipewire_files()
+    changes = []
+    # Validate the entire set before accepting the one recognized timing upgrade.
+    # Unknown edits still fail closed, without partially changing other files.
+    for name, content in files.items():
+        path = ROOT / name
+        if path.exists() or path.is_symlink():
+            current = read_private(path)
+            if current == content:
+                continue
+            legacy = content.replace('default.clock.min-quantum = 256\n',
+                                     'default.clock.min-quantum = 128\n', 1)
+            if name != 'pipewire.conf' or current != legacy:
+                raise Failure('audio_configuration_changed')
+            backup = ROOT / 'pipewire.conf.quantum128.bak'
+            if backup.exists() or backup.is_symlink():
+                if read_private(backup) != legacy:
+                    raise Failure('audio_configuration_changed')
+            changes.append((path, content, legacy))
+        else:
+            changes.append((path, content, None))
+    for path, content, legacy in changes:
+        if legacy is not None:
+            backup = ROOT / 'pipewire.conf.quantum128.bak'
+            if not backup.exists():
+                write_private(backup, legacy, user.pw_gid)
+            replace_private(path, content, user.pw_gid)
+        else:
+            write_private(path, content, user.pw_gid)
+
+
+def validate_pipewire_files():
+    for name, content in pipewire_files().items():
+        if read_private(ROOT / name) != content:
+            raise Failure('audio_configuration_changed')
+
 XORG_WORKER = r'''import json
 import os
 from pathlib import Path
@@ -443,10 +628,13 @@ def replace_private(path, content, gid):
         temporary.unlink(missing_ok=True)
 
 
-def fixed_config():
+def fixed_config(legacy_audio=False, blank_audio=False):
     state = ROOT / 'session'
     return (f'address_family = ipv4\n'
-            f'audio_sink = noland\nvirtual_sink = noland\n'
+            # Match KVM's automatic monitor selection: Sunshine switches to its
+            # own sink during streaming and must record that same sink's monitor.
+            + ('audio_sink = noland\nvirtual_sink = noland\n' if legacy_audio else
+               'audio_sink = \nvirtual_sink = \n' if blank_audio else '') +
             f'file_apps = {ROOT}/apps.json\n'
             f'file_state = {state}/sunshine-state.json\n'
             f'credentials_file = {state}/sunshine-state.json\n'
@@ -653,7 +841,63 @@ def migrate_plasma(config, hw, user, meta):
     for name in names:
         os.link(ROOT / name, ROOT / (name + '.xfce.bak'), follow_symlinks=False)
     replace_private(ROOT / 'worker.py', WORKER, user.pw_gid)
-    meta.update(desktop='plasma-x11', digest=runtime_digest(config, hw, WORKER),
+    meta.update(desktop='plasma-x11', audio_backend='pipewire', digest=runtime_digest(config, hw, WORKER),
+                token=secrets.token_hex(32))
+    replace_private(ROOT / 'manifest.json', json.dumps(meta), user.pw_gid)
+
+
+def migrate_pipewire(config, hw, user, meta):
+    # Caller holds startup.lock. Only recognize our exact previous Plasma/audio
+    # generation; never rewrite provider/user desktop services or unknown edits.
+    validate_privileged_paths()
+    if (meta.get('backend') != 'nvidia-xorg-nvfbc' or meta.get('desktop') != 'plasma-x11' or
+            meta.get('digest') != runtime_digest(config, hw, PULSE_WORKER) or
+            meta.get('gpu_bus_id') != hw['gpu_bus_id'] or
+            read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
+            read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
+            read_private(ROOT / 'xorg.conf') != xorg_config(hw) or
+            read_private(ROOT / 'monitor.edid', binary=True) != base64.b64decode(hw['edid']) or
+            any(not (ROOT / 'modules' / name).is_symlink() or
+                os.readlink(ROOT / 'modules' / name) != target
+                for name, target in hw['modules'].items())):
+        raise Failure('audio_migration_conflict')
+    previous = {
+        'worker.py': PULSE_WORKER,
+        'sunshine.conf': config + fixed_config(legacy_audio=True),
+        'manifest.json': read_private(ROOT / 'manifest.json'),
+    }
+    new = {'worker.py': WORKER, 'sunshine.conf': config + fixed_config()}
+    for name, old in previous.items():
+        current = read_private(ROOT / name)
+        if current not in (old, new.get(name, old)):
+            raise Failure('audio_migration_conflict')
+        backup = ROOT / (name + '.pulse.bak')
+        if backup.exists() or backup.is_symlink():
+            if read_private(backup) != old:
+                raise Failure('audio_migration_conflict')
+        elif current != old:
+            raise Failure('audio_migration_conflict')
+    ensure_pipewire_files(user)
+    # Preserve byte-exact originals before interrupting any managed processes.
+    for name, content in previous.items():
+        backup = ROOT / (name + '.pulse.bak')
+        if not backup.exists():
+            write_private(backup, content, user.pw_gid)
+    options = dict(env=dict(session_env(user, meta), HOME=str(ROOT), USER='root',
+                           LOGNAME='root', PYTHONNOUSERSITE='1'), cwd=ROOT)
+    ctl = ['supervisorctl', '-c', str(ROOT / 'supervisord.conf')]
+    sock = ROOT / 'control/supervisor.sock'
+    if sock.exists() or sock.is_symlink():
+        status = subprocess.run(ctl + ['status', 'desktop'], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=5, **options).stdout.decode()
+        if not re.match(r'^desktop\s+(?:RUNNING|STARTING|STOPPING|BACKOFF|STOPPED|EXITED|FATAL)\b', status):
+            raise Failure('supervisor_unreachable')
+        if not re.match(r'^desktop\s+(?:STOPPED|EXITED|FATAL)\b', status):
+            command(ctl + ['stop', 'desktop'], **options)
+    for name, content in new.items():
+        replace_private(ROOT / name, content, user.pw_gid)
+    meta.update(audio_backend='pipewire', digest=runtime_digest(config, hw, WORKER),
                 token=secrets.token_hex(32))
     replace_private(ROOT / 'manifest.json', json.dumps(meta), user.pw_gid)
 
@@ -666,6 +910,9 @@ def provision(config, hw, replacement=False, plasma_migration=False):
         user = pwd.getpwnam(USER)
         if user.pw_uid == 0 or user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or user.pw_dir != str(ROOT / 'session'):
             raise Failure('account_changed')
+        if (meta.get('backend') == 'nvidia-xorg-nvfbc' and
+                meta.get('desktop') == 'plasma-x11' and meta.get('audio_backend') != 'pipewire'):
+            migrate_pipewire(config, hw, user, meta)
         if meta.get('backend') != 'nvidia-xorg-nvfbc':
             if not replacement or plasma_migration:
                 raise Failure('replacement_required')
@@ -674,14 +921,15 @@ def provision(config, hw, replacement=False, plasma_migration=False):
             migrate_runtime(config, user, meta)
             install_xorg(hw, user.pw_gid)
             meta.update(display=display, gpu_bus_id=hw['gpu_bus_id'],
-                        backend='nvidia-xorg-nvfbc', desktop='plasma-x11',
+                        backend='nvidia-xorg-nvfbc', desktop='plasma-x11', audio_backend='pipewire',
                         digest=digest, token=secrets.token_hex(32))
             set_authority(display, user.pw_gid, replace=True)
             for name, content in (('worker.py', WORKER), ('sunshine.conf', config + fixed_config()),
                                   ('supervisord.conf', supervisor_config(ROOT))):
                 replace_private(ROOT / name, content, user.pw_gid)
             replace_private(manifest, json.dumps(meta), user.pw_gid)
-        elif (read_private(ROOT / 'sunshine.conf') != config + fixed_config() or
+        elif (read_private(ROOT / 'sunshine.conf') not in
+              (config + fixed_config(), config + fixed_config(blank_audio=True)) or
               read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
               read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
               read_private(ROOT / 'xorg.conf') != xorg_config(hw) or
@@ -696,6 +944,11 @@ def provision(config, hw, replacement=False, plasma_migration=False):
             migrate_plasma(config, hw, user, meta)
         elif meta.get('desktop') != 'plasma-x11':
             raise Failure('configuration_changed')
+        ensure_pipewire_files(user)
+        # Sunshine's parser retains whitespace on empty assignments. Omit the
+        # directives altogether so its built-in automatic sink selection runs.
+        if read_private(ROOT / 'sunshine.conf') == config + fixed_config(blank_audio=True):
+            replace_private(ROOT / 'sunshine.conf', config + fixed_config(), user.pw_gid)
         return user, meta
     if plasma_migration:
         raise Failure('managed_runtime_required')
@@ -728,15 +981,14 @@ def provision(config, hw, replacement=False, plasma_migration=False):
     install_xorg(hw, user.pw_gid)
     meta = {'uid': user.pw_uid, 'gid': user.pw_gid, 'display': display,
             'token': secrets.token_hex(32), 'digest': digest,
-            'backend': 'nvidia-xorg-nvfbc', 'desktop': 'plasma-x11', 'gpu_bus_id': hw['gpu_bus_id']}
+            'backend': 'nvidia-xorg-nvfbc', 'desktop': 'plasma-x11',
+            'audio_backend': 'pipewire', 'gpu_bus_id': hw['gpu_bus_id']}
     files = {'worker.py': WORKER, 'sunshine.conf': config + fixed_config(),
              'apps.json': json.dumps({'env': {}, 'apps': [{'name': 'Desktop', 'image-path': ''}]}),
-             'pulse.pa': (f'load-module module-native-protocol-unix socket={state}/run/pulse/native auth-anonymous=0\n'
-                          'load-module module-null-sink sink_name=noland rate=48000 channels=2\n'
-                          'set-default-sink noland\nset-default-source noland.monitor\n'),
-             'supervisord.conf': supervisor_config(ROOT)}
+              'supervisord.conf': supervisor_config(ROOT)}
     for name, content in files.items():
         write_private(ROOT / name, content, user.pw_gid)
+    ensure_pipewire_files(user)
     # Commit last; partial installation is never mistaken for a reusable session.
     write_private(manifest, json.dumps(meta), user.pw_gid)
     return user, meta
@@ -773,6 +1025,29 @@ def session_env(user, meta):
             'XDG_DATA_HOME': str(state / 'data'), 'XDG_CACHE_HOME': str(state / 'cache'),
             'PULSE_SERVER': 'unix:' + str(state / 'run/pulse/native'),
             'DBUS_SYSTEM_BUS_ADDRESS': 'unix:path=' + str(state / 'no-system-bus')}
+
+
+def ensure_runtime_session_descriptor(user, meta):
+    """Non-secret companion descriptor; does not restart the managed desktop."""
+    path = ROOT / 'runtime-session.json'
+    state = ROOT / 'session'
+    value = {
+        'version': 1, 'engine': 'proot', 'user': user.pw_name,
+        'uid': user.pw_uid, 'gid': user.pw_gid, 'home': str(state),
+        'xdgConfigHome': str(state / 'config'), 'xdgDataHome': str(state / 'data'),
+        'xdgStateHome': str(state / '.local/state'), 'display': meta['display'],
+        'xSocket': '/tmp/.X11-unix/X' + meta['display'][1:],
+        'authoritySource': str(ROOT / 'Xauthority'),
+        'pulseSocket': str(state / 'run/pulse/native'),
+    }
+    if path.exists() or path.is_symlink():
+        previous = json.loads(read_private(path))
+        generation = previous.pop('generation', None)
+        if previous != value or not isinstance(generation, str) or not re.fullmatch(r'[a-f0-9]{32}', generation):
+            raise Failure('runtime_session_conflict')
+        return
+    value['generation'] = secrets.token_hex(16)
+    write_private(path, json.dumps(value, sort_keys=True), user.pw_gid)
 
 
 # Embedded, not imported from a sibling: the existing include_str!/stdin delivery
@@ -1145,6 +1420,12 @@ def refresh(lock_timeout=0):
                                 counts['conflict' if str(exc) == 'launcher_conflict' else 'unsupported'] += 1
                 except FileNotFoundError:
                     continue
+                except (OSError, ValueError):
+                    # Optional system sources are not trusted when directory
+                    # validation fails. Skip them; never relax permissions.
+                    if personal:
+                        raise
+                    counts['unsupported'] += 1
             # Preserve a usable terminal for the nologin account without wrapping
             # the terminal, its shell or any storage/service commands in PRoot.
             if os.access('/usr/bin/konsole', os.X_OK):
@@ -1239,6 +1520,16 @@ if __name__ == '__main__':
         sys.exit(1)
 '''
 
+# Byte-exact prior helper, before optional system launcher sources could be
+# skipped. Only this known generation may be upgraded; unknown edits fail closed.
+PREVIOUS_MANAGED_APP_RUNTIME = MANAGED_APP_RUNTIME.replace(
+    """                except (OSError, ValueError):
+                    # Optional system sources are not trusted when directory
+                    # validation fails. Skip them; never relax permissions.
+                    if personal:
+                        raise
+                    counts['unsupported'] += 1
+""", '', 1)
 
 
 def proot_installation_identity():
@@ -1290,7 +1581,10 @@ def install_chrome_launcher(user, meta):
     # Keep the caller/hashed workers unchanged; only app launchers use PRoot.
     path = ROOT / 'managed-app-runtime.py'
     if path.exists() or path.is_symlink():
-        if read_private(path) != MANAGED_APP_RUNTIME:
+        installed = read_private(path)
+        if installed == PREVIOUS_MANAGED_APP_RUNTIME:
+            replace_private(path, MANAGED_APP_RUNTIME, user.pw_gid)
+        elif installed != MANAGED_APP_RUNTIME:
             raise Failure('app_runtime_conflict')
     else:
         write_private(path, MANAGED_APP_RUNTIME, user.pw_gid)
@@ -1326,7 +1620,10 @@ def install_chrome_launcher(user, meta):
         except ProcessLookupError:
             pass
         probe.wait(timeout=2)
-    command(['/usr/bin/python3', '-I', '-B', str(path), 'refresh'], **options)
+    try:
+        command(['/usr/bin/python3', '-I', '-B', str(path), 'refresh'], **options)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise Failure('app_launcher_refresh_failed')
 
 
 def validate_privileged_paths():
@@ -1397,6 +1694,7 @@ def start(config, phase='start', encoded_edid='', requested_gpu=''):
             replace_private(ROOT / 'manifest.json', json.dumps(meta), user.pw_gid)
         validate_privileged_paths()
         install_chrome_launcher(user, meta)
+        ensure_runtime_session_descriptor(user, meta)
         if phase in ('configure', 'replace-configure', 'migrate-plasma-configure'):
             # Protocol compatibility: this token means this phase succeeded,
             # not that configure launched or checked any services.
@@ -1421,7 +1719,12 @@ def start(config, phase='start', encoded_edid='', requested_gpu=''):
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     timeout=5, **options).stdout.decode()
             if re.match(r'^' + program + r'\s+(?:FATAL|EXITED|STOPPED)\b', status):
-                command(ctl + ['start', program], **options)
+                try:
+                    command(ctl + ['start', program], **options)
+                except subprocess.CalledProcessError:
+                    # Autostart can win this race. The bounded, live readiness
+                    # checks below decide success, not this racy command status.
+                    pass
         deadline = time.monotonic() + 55
         while time.monotonic() < deadline:
             try:
@@ -1512,12 +1815,9 @@ def control_validate():
             any(not (ROOT / 'modules' / name).is_symlink() or
                 os.readlink(ROOT / 'modules' / name) != target for name, target in hw['modules'].items())):
         raise Failure('configuration_changed')
-    # The worker's audio configuration must not be replaced by session code.
-    pulse = (f'load-module module-native-protocol-unix socket={ROOT}/session/run/pulse/native auth-anonymous=0\n'
-             'load-module module-null-sink sink_name=noland rate=48000 channels=2\n'
-             'set-default-sink noland\nset-default-source noland.monitor\n')
-    if read_private(ROOT / 'pulse.pa') != pulse:
-        raise Failure('configuration_changed')
+    if meta.get('audio_backend') != 'pipewire':
+        raise Failure('audio_configuration_changed')
+    validate_pipewire_files()
     return user, meta, hashlib.sha256(base64.b64decode(hw['edid'])).hexdigest()
 
 

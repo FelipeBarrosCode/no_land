@@ -1,4 +1,6 @@
-# Arguments: nonce, allocation id, artifact kind, byte length, SHA-256. Artifact on stdin.
+# Arguments: nonce, allocation id, artifact kind, byte length, SHA-256, upload|install.
+# Upload receives stdin and retains a verified private staging file. Install never
+# reads stdin and revalidates that file before changing any installed artifact.
 set -eu
 umask 077
 export LC_ALL=C
@@ -9,15 +11,74 @@ fail() { report "$1"; exit 0; }
 [ -z "${CONTAINER_ID:-}" ] || [ "$CONTAINER_ID" = "$2" ] || fail wrong_rental
 [ "$(id -u)" = 0 ] || fail needs_root
 case $3 in sunshine) filename=sunshine.deb ;; relay) filename=noland-docker-relay ;; *) exit 2 ;; esac
-work=$(mktemp -d /tmp/noland-stream-install.XXXXXXXX) || fail temp_failed
+case $nonce in ''|*[!a-f0-9]*) exit 2 ;; esac
+[ "${#nonce}" -eq 32 ] || exit 2
+# Read-only checks use current files, not a saved completed-stage flag.
+if [ "${6:-}" = check ]; then
+    current=yes
+    case $3 in
+        sunshine)
+            # This executable is extracted from the reviewed, pinned .deb.
+            [ "$5" = 41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb ] || current=no
+            target=/opt/noland/sunshine-x11/bin/sunshine
+            expected=e22d98cfd5c7a06634d238c8ee8245a89c38f31af2d0a16b148aa5658f5e597d
+            parents="/opt /opt/noland /opt/noland/sunshine-x11 /opt/noland/sunshine-x11/bin"
+            [ "$(dpkg-query -W -f='${Status}' noland-sunshine-x11 2>/dev/null)" = "install ok installed" ] || current=no
+            # Check the rest of the installed package, not just the executable.
+            verified=$(timeout 10s dpkg --verify noland-sunshine-x11 2>&1) || current=no
+            [ -z "$verified" ] || current=no
+            ;;
+        relay)
+            target=/opt/noland/docker-relay/noland-docker-relay
+            expected=$5
+            parents="/opt /opt/noland /opt/noland/docker-relay"
+            ;;
+    esac
+    for parent in $parents; do
+        [ ! -L "$parent" ] && [ -d "$parent" ] &&
+            [ "$(stat -c '%u' "$parent")" = 0 ] || current=no
+        mode=$(stat -c '%a' "$parent" 2>/dev/null) || current=no
+        case $mode in *[2367]?|*[2367]) current=no ;; esac
+    done
+    [ ! -L "$target" ] && [ -f "$target" ] && [ -x "$target" ] &&
+        [ "$(stat -c '%u:%h' "$target")" = 0:1 ] || current=no
+    mode=$(stat -c '%a' "$target" 2>/dev/null) || current=no
+    case $mode in *[2367]?|*[2367]) current=no ;; esac
+    if [ "$current" = yes ]; then
+        printf '%s  %s\n' "$expected" "$target" | timeout 10s sha256sum -c - >/dev/null 2>&1 || current=no
+    fi
+    if [ "$current" = yes ]; then report current; else report needs_install; fi
+    exit 0
+fi
+work=/tmp/noland-stream-install.$nonce
+case ${6:-} in
+    upload) mkdir -m 700 -- "$work" || fail temp_failed ;;
+    install)
+        [ ! -L "$work" ] && [ -d "$work" ] &&
+            [ "$(stat -c '%u:%a' "$work")" = 0:700 ] || fail staging_missing
+        ;;
+    *) exit 2 ;;
+esac
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 artifact=$work/$filename
-if ! timeout --kill-after=3s 90s head -c "$(( $4 + 1 ))" > "$artifact"; then
-    fail transfer_failed
+if [ "$6" = upload ]; then
+    # The payload is length-framed and digest-pinned. Do not wait for SSH/proxy
+    # EOF (or an extra byte) after the complete frame has arrived. No later
+    # command in this phase consumes stdin; installation uses another session.
+    if ! timeout --kill-after=3s 300s head -c "$4" > "$artifact"; then
+        fail transfer_failed
+    fi
 fi
+[ ! -L "$artifact" ] && [ -f "$artifact" ] &&
+    [ "$(stat -c '%u:%a:%h' "$artifact")" = 0:600:1 ] || fail staging_missing
 [ "$(wc -c < "$artifact")" -eq "$4" ] || fail invalid_size
 printf '%s  %s\n' "$5" "$artifact" | sha256sum -c - >/dev/null 2>&1 || fail invalid_digest
+if [ "$6" = upload ]; then
+    trap - EXIT
+    report uploaded
+    exit 0
+fi
 
 case $3 in
     sunshine)

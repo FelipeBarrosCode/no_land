@@ -1,6 +1,6 @@
 //! Development-only Vast allocation. This never starts a stream or runs guest provisioning.
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     errors::{AppError, AppResult},
     models::app_state::{
-        DockerTestLaunch, ExecutionBackend, LocationState, OfferCandidate, PersistedAppState,
+        DockerTestLaunch, ExecutionBackend, LocationState, OfferCandidate, OfferCountryAvailability, PersistedAppState,
         ProviderLaunchIntent, ServerPreferences,
     },
 };
@@ -57,6 +57,7 @@ pub(crate) struct TestOffers {
     // Displayable rows in this snapshot, not a provider-wide total.
     total_offers: usize,
     has_next_page: bool,
+    available_countries: Vec<OfferCountryAvailability>,
 }
 
 #[derive(Serialize)]
@@ -101,6 +102,7 @@ struct MarketSnapshot {
     storage_gb: u32,
     offers: Vec<TestOffer>,
     coverage: OfferSearchCoverage,
+    available_countries: Vec<OfferCountryAvailability>,
 }
 
 impl MarketSnapshot {
@@ -126,6 +128,7 @@ impl MarketSnapshot {
             page,
             total_offers,
             has_next_page: page < last_page,
+            available_countries: self.available_countries.clone(),
         }
     }
 }
@@ -290,19 +293,38 @@ async fn fetch_market(
     let template = vast.resolve_docker_template(preferences).await?;
     // A template may require more than the saved default, which is also used by KVM.
     let storage_gb = preferences.storage_gb.max(template.minimum_storage_gb);
-    let result = vast.search_docker_market(preferences, &template, storage_gb).await?;
+    // Country availability must describe the whole matching market, not only this page/country.
+    let mut global_preferences = preferences.clone();
+    global_preferences.geolocation_country_code = "GLOBAL".into();
+    let result = vast.search_docker_market(&global_preferences, &template, storage_gb).await?;
     let selector = OfferSelector { scoring: context.config.scoring.clone() };
-    let offers = selector
+    let all_offers: Vec<_> = selector
         .rank_backend_offers(result.offers, location, &[], ExecutionBackend::Docker)
         .into_iter()
         .filter_map(|offer| priced_offer(offer, preferences, &template, storage_gb))
         .collect();
+    let mut counts = BTreeMap::<String, usize>::new();
+    for entry in &all_offers {
+        let code = entry.offer.country.trim().to_uppercase();
+        if code.len() == 2 && code.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            *counts.entry(code).or_default() += 1;
+        }
+    }
+    let available_countries = counts.into_iter()
+        .map(|(code, offer_count)| OfferCountryAvailability { code, offer_count })
+        .collect();
+    let country = preferences.geolocation_country_code.trim();
+    let offers = all_offers.into_iter().filter(|entry| {
+        country.is_empty() || country.eq_ignore_ascii_case("GLOBAL")
+            || entry.offer.country.eq_ignore_ascii_case(country)
+    }).collect();
     Ok(MarketSnapshot {
         observed_at: Instant::now(),
         template,
         storage_gb,
         offers,
         coverage: result.coverage,
+        available_countries,
     })
 }
 
@@ -476,7 +498,7 @@ pub(crate) async fn rent(context: &AppContext, quote_id: Uuid, candidate_key: &s
         let approved = context.docker_test_cache.lock().take_quote(&state, quote_id, candidate_key)?;
         (approved, state.credentials.vast_api_key.clone(), state.ssh.key_name.clone())
     };
-    context.feedback.require_rental_enrollment(context).await?;
+    context.feedback.require_rental_enrollment(context, ExecutionBackend::Docker).await?;
     context.cancel_requested.store(false, Ordering::SeqCst);
     let vast = api(context, &key);
 
@@ -558,6 +580,7 @@ mod tests {
 
     fn snapshot(offers: Vec<TestOffer>) -> MarketSnapshot {
         MarketSnapshot {
+            available_countries: vec![],
             observed_at: Instant::now(),
             template: template(),
             storage_gb: 100,
@@ -583,6 +606,23 @@ mod tests {
             template: template(),
             storage_gb,
             approved: listed(91, 17, 0.125),
+        }
+    }
+
+    #[test]
+    fn country_availability_is_not_limited_to_the_current_page() {
+        let mut market = snapshot(vec![listed(3, 13, 0.1), listed(1, 11, 0.1)]);
+        market.available_countries = vec![
+            OfferCountryAvailability { code: "BR".into(), offer_count: 1 },
+            OfferCountryAvailability { code: "US".into(), offer_count: 1 },
+        ];
+        let id = Uuid::new_v4();
+        for page in [1, 2] {
+            let response = market.page(id, page, 1);
+            assert_eq!(response.offers.len(), 1);
+            assert_eq!(response.available_countries.len(), 2);
+            assert_eq!(response.available_countries[0].code, "BR");
+            assert_eq!(response.available_countries[1].offer_count, 1);
         }
     }
 

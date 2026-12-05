@@ -1,5 +1,5 @@
 import { translate, translateSource } from "../../lib/i18n";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { trackDockerAllocation, useDockerProvisioning } from "../provisioning/dockerProvisioning";
 import { AIPromptHelper } from "../../components/ui/AIPromptHelper";
 import { APP_PROMPTS } from "../../prompts/appPrompts";
@@ -248,12 +248,34 @@ export function DashboardScreen({
     blockingAction?.key === "instance.files.upload";
 
   const openServerPicker = async () => {
+    setAvailableOfferCountries([]);
     setPickerOpen(true);
-    const countries = await onLoadAvailableOfferCountries();
-    if (countries && countries.length > 0) {
-      setAvailableOfferCountries(countries);
-    }
   };
+  const countryAvailabilityScope = JSON.stringify(appState.serverPreferences);
+  useEffect(() => {
+    if (!pickerOpen) return;
+    let active = true;
+    let loading = false;
+    setAvailableOfferCountries([]);
+    const refresh = async () => {
+      if (loading || document.visibilityState === "hidden") return;
+      loading = true;
+      try {
+        const countries = await onLoadAvailableOfferCountries();
+        if (active) setAvailableOfferCountries(countries ?? []);
+      } finally {
+        loading = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 60_000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [pickerOpen, countryAvailabilityScope, onLoadAvailableOfferCountries]);
   const showDashboardGuidance = !appState.hasCompletedGuidedSetup;
 
   const displayInstance = rentedInstances.find(
@@ -1217,6 +1239,7 @@ export function DashboardScreen({
         onLoadObjects={onListExportableStorageObjects}
         onConfirmExport={handleExportSelection}
         onRefreshIndexing={onRefreshIndexing}
+        syncBeforeUpload={rentedInstances.find((instance) => instance.instanceId === exportInstanceId)?.executionBackend === "docker"}
       />
 
       {connectionInfoModalType && (

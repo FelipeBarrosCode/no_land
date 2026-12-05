@@ -12,8 +12,10 @@ Nothing is uploaded until the existing Provision workflow authorizes installatio
 Rental installation uses the Linux artifact descriptors regardless of desktop OS.
 The native desktop relay loader shares the resolver through `read_desktop_relay()`:
 complete explicit env pairs are supported on every platform, but default lookup
-is enabled **only** for `target_os = "linux"` and `target_arch = "x86_64"`.
-Other desktop targets fail before looking for Linux defaults if no pair is set.
+uses separate compiled descriptors for **Linux x86-64** and **macOS Apple Silicon**.
+The native override pair is `NOLAND_DESKTOP_RELAY_ARTIFACT` /
+`NOLAND_DESKTOP_RELAY_SHA256`; Linux rental overrides never select the desktop
+executable. The native file's OS/architecture is validated before execution.
 
 1. **Explicit environment override:** both variables in the pair below must be
    present. A partial pair, empty path, invalid pin, missing/unreadable file,
@@ -24,9 +26,11 @@ Other desktop targets fail before looking for Linux defaults if no pair is set.
 2. **Debug builds only:** the compile-time `CARGO_MANIFEST_DIR` plus
    `target/host-dev-tools/streaming-artifacts/<filename>`. This is the existing
    ignored host-tool directory, independent of launch cwd and `CARGO_TARGET_DIR`.
-   The current checkout already has both pinned files, so provisioning artifact
-   installation and the local relay used by Provision and Play need no artifact
-   environment variables on Linux x86-64 after rebuilding the app.
+   If absent, debug builds also check the tracked
+   `streaming-images/vast-docker/artifacts/linux-x86_64/<filename>` directory.
+   Linux rental artifacts are included there; native macOS uses `macos-aarch64`.
+   No manual staging or environment
+   variables are required; both locations enforce the compiled checksum.
 3. **Packaged resources:**
    `<Tauri resource directory>/streaming-artifacts/linux-x86_64/<filename>`.
    `main.rs` already publishes Tauri's platform-specific resource directory as
@@ -42,6 +46,7 @@ release provisioning is supported.
 | --- | --- | --- | --- |
 | Patched Sunshine | `noland-sunshine-x11-fixed.deb` | `NOLAND_DOCKER_SUNSHINE_DEB` | `NOLAND_DOCKER_SUNSHINE_SHA256` |
 | Rental relay / Linux x86-64 desktop relay | `noland-docker-relay-diagnostics` | `NOLAND_DOCKER_RELAY_ARTIFACT` | `NOLAND_DOCKER_RELAY_SHA256` |
+| Apple Silicon desktop relay | `macos-aarch64/noland-docker-relay` | `NOLAND_DESKTOP_RELAY_ARTIFACT` | `NOLAND_DESKTOP_RELAY_SHA256` |
 
 ## Prepared Sunshine package
 
@@ -54,11 +59,10 @@ supported by these bytes. Rental NVIDIA driver/runtime access is still required.
 The approved package, relay binary, `SHA256SUMS` and README are tracked under
 `streaming-images/vast-docker/artifacts/linux-x86_64/`. An optional local handoff
 copy is at `dist/sunshine/noland-sunshine-x11-fixed.deb`; that output stays ignored.
-The original debug-resolver copy stays in `target/host-dev-tools/streaming-artifacts`
-under `src-tauri`. Provisioning does not scan either handoff directory automatically:
-on a fresh checkout, stage both tracked artifacts in the debug-resolver location or
-select it with the complete explicit path/pin override. These copies reuse the
-approved build rather than compiling a new one.
+Debug builds resolve both tracked artifacts directly if the corresponding original
+`src-tauri/target/host-dev-tools/streaming-artifacts` copy is absent. No environment
+override or copy is needed on a fresh checkout. The ignored `dist` handoff directory
+is not searched. These copies reuse the approved builds rather than compiling new ones.
 
 Provision uploads the verified package, checks its length/SHA-256 and `amd64`
 metadata remotely, then uses APT to install it and its runtime dependencies.
@@ -99,14 +103,15 @@ computed hash of arbitrary local contents.
 ## Packaging contract and limits
 
 The approved Sunshine `.deb` and relay binary are tracked in Git, not embedded in Rust.
-The default Tauri bundle config
-**does not currently ship these snapshots**. A packaging pipeline that explicitly
-approves them must stage the exact files and add resource mappings to these
-relative destinations, preserving all other bundle resources:
+The default Tauri bundle config includes both Linux artifacts and the native
+Apple Silicon relay as explicit resources. The resolver supports the normal
+`streaming-artifacts/<platform>` mappings and Tauri's `_up_/streaming-images/…`
+layout for these source files. The corresponding canonical destinations are:
 
 ```text
 streaming-artifacts/linux-x86_64/noland-sunshine-x11-fixed.deb
 streaming-artifacts/linux-x86_64/noland-docker-relay-diagnostics
+streaming-artifacts/macos-aarch64/noland-docker-relay
 ```
 
 Use Tauri `bundle.resources` source-to-destination mappings rather than bundling
@@ -114,7 +119,7 @@ Use Tauri `bundle.resources` source-to-destination mappings rather than bundling
 a packaged sidecar manifest cannot silently change it. Target paths refer to the
 **Linux x86-64 artifact target**. The relay also serves as the desktop default only
 on that matching OS/architecture. No ARM rental artifact is supplied here.
-A fresh checkout includes both artifacts but must stage/select them as above.
+A fresh debug checkout resolves both included artifacts automatically.
 The resolver neither fetches nor rebuilds either artifact.
 
 Both provisioning artifact reads and the native desktop relay loader now share
@@ -123,18 +128,47 @@ when these pinned local files are present. This removes an artifact-selection
 requirement, not the remaining SSH, provider, desktop-library, pairing, and stream
 health requirements; no end-to-end run is asserted by this change.
 
-Other desktop OS/architectures must explicitly select a trusted **native** relay
-and its pin. They never default to this Linux executable, even if its resource is
-present. Explicit pairs retain the existing operator responsibility to select a
-compatible executable. Existing platform limits remain: Windows private identity
-storage is not implemented and still fails closed. The shared env pair also
-continues to select the rental upload, so a non-Linux desktop executable is not
-thereby qualified for Linux rental installation.
+Apple Silicon macOS automatically uses its included native executable, not the
+Linux rental upload. Other desktop OS/architectures still need supported native
+artifacts; Windows private identity storage remains unimplemented and fails closed.
 
-The existing workflow installs Sunshine before resolving the rental relay; it
-does not validate both files atomically before the first upload or roll back
-earlier provisioning steps if the second artifact fails. Remote authorization,
-stage order, and Play call sites are unchanged.
+Provisioning validates both local artifacts during the initial verification stage,
+before waiting for SSH or changing the container. Those verified bytes are retained
+for the later uploads; neither artifact is compiled on the runtime host. A later
+remote installation failure does not roll back earlier provisioning steps. Remote
+authorization and Play call sites are unchanged.
+
+### Separate upload and installation stages
+
+Before both upload and installation, read-only checks inspect the live installed
+files. The Linux relay must match the exact pinned SHA-256 and safe ownership.
+Sunshine must have the expected executable hash (derived from the pinned `.deb`),
+an installed package status and a clean `dpkg --verify`. Matching installations
+skip upload and reinstallation; missing or changed files follow the normal path.
+Steam likewise skips APT update/install only when the live package database,
+i386 dependencies, managed launcher source and package verification all pass.
+PRoot and prerequisite setup already verify/reuse their installed files. Desktop
+configuration/startup remain idempotent and recheck the live session. Authentication,
+ownership, GPU health and ephemeral relay/pairing control checks still run: their
+results cannot safely be inferred from an old completed-stage flag.
+
+The timeline shows Upload Sunshine → Install Sunshine → Upload relay → Install
+relay. Each upload has a 300-second remote receive window and a 330-second SSH
+operation bound. It writes only to a fresh root-owned `0700` temporary directory,
+then checks the byte count and pinned SHA-256 before reporting upload completion.
+The receiver reads exactly the declared payload length rather than waiting for
+an extra byte or SSH EOF, so a proxy keeping stdin open cannot stall a complete
+upload. Trailing stream bytes are not part of the artifact and are never installed.
+The sender also explicitly closes its stdin pipe. Upload-only network interruptions,
+timeouts and truncated frames get up to three attempts with short backoff and fresh
+staging directories. Each attempt rechecks cancellation and account authorization;
+host-key, authentication, checksum, ownership and protocol failures are not retried.
+Package installation is never automatically retried.
+The separate installation command accepts no artifact stream and rechecks the
+staged file's ownership, permissions, link count, length and checksum before use.
+Failed uploads do not modify installed artifacts; installation cleans up its
+staging directory. Interrupted jobs can leave a private staging directory under
+`/tmp`; Resume creates a new verified upload rather than trusting an old one.
 
 ## Why the old selection error could occur with env vars present
 

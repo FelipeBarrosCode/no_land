@@ -76,6 +76,9 @@ int nl_video_renderer_platform_setup(nl_video_renderer_t* renderer, int video_fo
 void nl_video_renderer_platform_start(nl_video_renderer_t* renderer);
 void nl_video_renderer_platform_stop(nl_video_renderer_t* renderer);
 void nl_video_renderer_platform_cleanup(nl_video_renderer_t* renderer);
+#if defined(__APPLE__)
+void nl_video_renderer_platform_read_display_performance(nl_video_renderer_t* renderer, nl_performance_stats_t* output);
+#endif
 int nl_video_renderer_platform_submit_frame(nl_video_renderer_t* renderer, const void* decode_unit, const nl_video_frame_metadata_t* frame);
 void nl_video_renderer_platform_set_overlay_text(nl_video_renderer_t* renderer, const char* text);
 

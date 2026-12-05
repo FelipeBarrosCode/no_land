@@ -2,6 +2,10 @@
 
 Status: **first read-only increment implemented; full storage adaptation is not complete**. The user approved attempting this plan. That implementation does not authorize or perform remote storage-agent installation, credential handoff, uploads, restores, or home migration. See [runtime parity](../docker-runtime-parity.md) for the broader runtime status.
 
+For the file-by-file implementation, proposed native/RPC contracts, privilege
+boundary, PR sequence and test gates, see the
+[technical implementation specification](docker-shared-storage-technical.md).
+
 ## Implemented increment (2026-12-03)
 
 - Docker's library command now reads catalog metadata locally, instead of calling the KVM state-agent bootstrap. The existing KVM loader and Docker mutation guards remain intact.
@@ -101,3 +105,111 @@ Use one lifecycle reservation across restore and Play, with an internal already-
 ## Acceptance evidence before enabling storage
 
 Record account switch/cancellation/restart behavior, denied roots, symlink escapes, session-control exclusion, changed-file handling, cross-backend logical mapping, full+personal restore ordering, integrity verification and remote secret cleanup. Explicitly distinguish compiled code from actual disposable-target backup/restore evidence. No production storage testing is implied by this plan.
+
+## Cross-backend runtime integration design (2026-12-04)
+
+Status: **planning only**. This section refines the existing plan after the
+request to preserve feature scope across KVM and Docker. It does not enable
+remote storage, transfer credentials, or authorize a restore.
+
+### Portability contract: one storage format, backend-specific resolution
+
+The runtime must not impose an arbitrary saves-only ceiling on Shared Storage.
+Model saves/settings, full installations, Steam libraries and supported
+Wine/Proton environments in the design. Release them in qualified increments;
+never present an unsupported payload as portable merely because its paths map.
+
+Use the existing `LogicalRoot`/`LogicalRootMap` and encrypted bundle format.
+Resolve roots from native-validated session/runtime descriptors, rather than
+calling `LogicalRootMap::from_home` unchanged on Docker. That function currently
+derives conventional `.config` and `.local/share` paths; changing HOME alone
+does not describe the managed Docker session.
+
+| Logical root | KVM resolution | Docker resolution |
+| --- | --- | --- |
+| `$HOME` | Actual validated user's home | `/opt/noland/runtime/session` for the current managed session |
+| `$XDG_CONFIG_HOME` | Actual session setting or its validated default | `/opt/noland/runtime/session/config` |
+| `$XDG_DATA_HOME` | Actual session setting or its validated default | `/opt/noland/runtime/session/data` |
+| `$APP_INSTALL_ROOT:<app>` | Verified application installation | Explicitly approved, verified installation root; never infer it from an app name |
+| Steam library/userdata, Proton/Wine prefix | Verified per-library/per-title roots | Verified per-library/per-title roots, including runtime bindings where applicable |
+
+These are resolution examples, **not whole-root backup allowlists**. Store
+logical relative paths and stable app identities in portable payloads; absolute
+source locations are provenance, never authority for restore destinations.
+Old bundles must be classified as portable, runtime-specific, or unsupported.
+Do not rewrite absolute paths inside arbitrary app files. Paths embedded in
+launchers/configuration require an explicit reviewed per-app migration rule.
+
+### Native and nested-runtime namespaces
+
+Define one application descriptor containing backend, architecture, app identity,
+runtime kind/version, package/install evidence, and the verified logical roots.
+For nested runtimes, also describe the exact guest-root to outer-container
+mapping. A path seen by Steam/Wine inside PRoot is not automatically an outer
+filesystem path. Select one canonical storage source per root, avoid double
+counting bind aliases, and reject unresolved or external aliases.
+
+Do not snapshot `/opt/noland/runtime`, a whole runtime image, or a shared PRoot
+rootfs to work around missing mappings. Runtime binaries, provider drivers and
+system packages should be reproduced from pinned installation recipes. App
+payloads and personal overlays remain separate. Full-install restore requires
+runtime/ABI/package/launcher compatibility in addition to valid file paths.
+PRoot compatibility must not be represented as namespace security isolation.
+
+### Implementation milestones and gates
+
+1. **Capability/session API.** Add backend-neutral capability results for catalog,
+   discovery, personal snapshot, full-install snapshot, restore, launch and
+   automatic backup. Include coverage/unsupported reasons, account/allocation
+   and native session generation. Keep the existing Docker mutation guards until
+   each operation is implemented. No credential-bearing descriptor fields.
+2. **Verified root adapter.** Connect `docker_storage_scope.rs` planning metadata
+   to operation-scoped approval and native no-follow directory handles, ownership,
+   mount/alias validation and per-entry exclusions. Reuse shared policy rules;
+   grant only narrow app entries below the excluded managed tree. Keep global
+   `/opt/noland` exclusions and deny controls, socket/run directories, Xauthority,
+   pairing/SSH/cloud keys, caches and agent state. Revalidate at use time.
+3. **Container agent mode.** Reuse snapshot/crypto/publication/restore engines with
+   an explicit supervisor-managed service and actual managed HOME/XDG paths.
+   Split filesystem snapshot/reconciliation from eBPF observation, systemd and
+   VM lifecycle control. Health reports degraded tracking honestly. No host-wide
+   observer, privileged-container requirement, or insecure runtime fallback.
+4. **Explicit backup/restore.** Begin with an approved disposable app fixture.
+   Preview scope, exclusions, conflicts, consistency limits and estimated transfer;
+   require approval before credential/key handoff or writes. Verify integrity,
+   atomic publication and restore results; preserve divergent destination data.
+   Establish cross-backend personal-overlay tests before enabling app policies.
+5. **Full application/runtime integration.** Add qualified installation roots,
+   dependency/runtime recipes, launcher rewriting and Steam/prefix policies.
+   Preserve the ordering: complete installation, complete personal overlay,
+   revalidate target/environment, then launch. Share the Play/storage lifecycle
+   reservation without nesting independent locks or releasing it mid-restore.
+6. **Automation and rollout.** Add approved app/session-boundary backups, bounded
+   retries, interruption recovery and conflict UI only after manual operations
+   pass. Never stop/destroy a rental on assumed backup success. Roll out by
+   capability and app/runtime policy, retaining KVM behavior and explicit
+   unsupported states.
+
+### Required portability matrix
+
+Qualify KVM→KVM, KVM→Docker, Docker→KVM and Docker→Docker, including a new UID,
+different absolute home/XDG paths, changed session generation and a replacement
+rental. Cover personal-only and full-install+personal bundles separately.
+Include Steam libraries, approved prefix roots and nested-runtime path aliases
+only when those policies are implemented. Test corrupt/incomplete publication,
+missing dependencies, architecture/runtime mismatch, secret files, symlink and
+mount escapes, concurrent Play/restore, changed source files, cancellation,
+account switching, and interrupted credential cleanup.
+
+Pass criterion: the same logical app data restores to the correct destination
+with no managed secrets/control files and no silent overwrite or compatibility
+claim. A passing scope-planner unit test is not a passing remote round trip.
+
+### Decisions to settle before implementation
+
+- Choose one initial app/runtime fixture and authorized disposable source/target.
+- Confirm saves/settings-first rollout versus shipping the first full-install
+  policy in the same milestone; full-install support stays in the architecture.
+- Choose the approved credential/data-transfer execution boundary and cleanup
+  policy; reuse the existing repository key, never replace it to bypass errors.
+- Decide application quiescence and conflict policy, then opt-in automation.

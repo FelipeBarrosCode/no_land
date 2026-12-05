@@ -1145,6 +1145,7 @@ export interface SharedStorageObjectEntry {
   name: string;
   parentPath: string;
   isDir: boolean;
+  uploadUnavailableReason?: string;
 }
 
 export interface SharedStorageSyncSelectionRequest {

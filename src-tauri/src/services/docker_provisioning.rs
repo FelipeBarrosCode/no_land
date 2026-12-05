@@ -38,7 +38,9 @@ const INSTALL_DEFAULT_APPS: &str =
     include_str!("../../../streaming-images/vast-docker/install-default-apps.py");
 const DEFAULT_APPS_TIMEOUT: Duration = Duration::from_secs(1530);
 
-const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(370);
+const ARTIFACT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(330);
+const ARTIFACT_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+const ARTIFACT_UPLOAD_ATTEMPTS: usize = 3;
 const SCRIPT: &str = r#"
 set -f
 export LC_ALL=C
@@ -57,7 +59,9 @@ pub(crate) enum ProvisionStage {
     PrepareContainer,
     InstallCompatibilityRuntime,
     PrepareNvidia,
+    UploadSunshine,
     InstallSunshine,
+    UploadRelay,
     InstallRelay,
     ConfigureDesktop,
     StartSunshine,
@@ -71,7 +75,16 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     let context = &job.context;
     let snapshot = &job.initial;
     let instance_id = job.instance_id;
-    let instance = job.stage(ProvisionStage::VerifyRental, wait_for_rental(job)).await?;
+    let (instance, sunshine, relay) = job.stage(ProvisionStage::VerifyRental, async {
+        // Fail before remote setup if approved precompiled uploads are missing.
+        // Never compile Sunshine on a paid runtime container.
+        let sunshine = read_artifact(artifacts::Kind::Sunshine).await?;
+        let relay = read_artifact(artifacts::Kind::Relay).await?;
+        // Validate the local client before spending time changing the rental.
+        artifacts::read_desktop_relay().await?;
+        let instance = wait_for_rental(job).await?;
+        Ok((instance, sunshine, relay))
+    }).await?;
     let key = &snapshot.ssh.private_key_path;
     let data_dir = context
         .state_store
@@ -135,21 +148,27 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     }).await?;
     // Provision authorization permits uploading verified local artifacts. The
     // package step above establishes the per-rental SSH host pin.
+    let sunshine = job.stage(ProvisionStage::UploadSunshine, async {
+        job.check_authorization().await?;
+        upload_artifact(&remote, &known_hosts, instance_id, "sunshine", sunshine, job).await
+    }).await?;
     job.stage(ProvisionStage::InstallSunshine, async {
-    let sunshine = read_artifact(artifacts::Kind::Sunshine).await?;
     job.check_authorization().await?;
     measure(
         "docker_install_sunshine",
-        install_artifact(&remote, &known_hosts, instance_id, "sunshine", sunshine),
+        install_artifact(&remote, &known_hosts, instance_id, sunshine),
     )
     .await
     }).await?;
+    let relay = job.stage(ProvisionStage::UploadRelay, async {
+        job.check_authorization().await?;
+        upload_artifact(&remote, &known_hosts, instance_id, "relay", relay, job).await
+    }).await?;
     job.stage(ProvisionStage::InstallRelay, async {
-    let relay = read_artifact(artifacts::Kind::Relay).await?;
     job.check_authorization().await?;
     measure(
         "docker_install_relay",
-        install_artifact(&remote, &known_hosts, instance_id, "relay", relay),
+        install_artifact(&remote, &known_hosts, instance_id, relay),
     )
     .await
     }).await?;
@@ -191,8 +210,8 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
             &remote, &known_hosts, instance_id, "NOLAND_DEFAULT_APPS_V1",
             &script, DEFAULT_APPS_TIMEOUT,
         ).await.map_err(|error| match error {
-            AppError::Timeout(message) => AppError::Timeout(format!("Installing default apps (Steam and Bottles) timed out: {message}")),
-            other => AppError::Provisioning(format!("Installing default apps (Steam and Bottles) failed: {other}")),
+            AppError::Timeout(message) => AppError::Timeout(format!("Installing Steam timed out: {message}")),
+            other => AppError::Provisioning(format!("Installing Steam failed: {other}")),
         })
     }).await?;
     let mut cleanup = job.stage(ProvisionStage::StartRelay, async {
@@ -364,9 +383,8 @@ async fn run_scoped_step(
             return match result {
                 Some("started") if status.success() => Ok(()),
                 Some("invalid_scope") => Err(AppError::Provisioning("The installer could not confirm the container scope. Verify the rental's SSH endpoint before resuming.".into())),
-                Some("partial_failure") => Err(AppError::Provisioning("Only one default app completed installation. Partial downloads and installed apps were retained. Check the fixed status records in /opt/noland/runtime/default-apps/last-status.log, then Resume to retry.".into())),
                 Some("namespace_blocked") => Err(AppError::Provisioning("The rental denied a namespace operation needed by Flatpak during installation. Ask the provider about sandbox support; sandbox protections were not disabled. Existing desktop and Sunshine services were retained.".into())),
-                Some("install_failed") => Err(AppError::Provisioning("Neither default app completed installation. Check available disk space, access to Flathub, and the fixed status records in /opt/noland/runtime/default-apps/last-status.log, then Resume. Partial downloads were retained.".into())),
+                Some("install_failed" | "app_error" | "launcher_missing" | "steam_package_modified") => Err(AppError::Provisioning("Steam installation or launcher verification failed. Check available disk space, Ubuntu repository access, and /opt/noland/runtime/default-apps/last-status.log, then Resume. Existing downloads were retained.".into())),
                 Some("root_required") => Err(AppError::Provisioning("The default-app installer requires root SSH access before dropping privileges to the managed desktop user. Check the rental's SSH user, then Resume.".into())),
                 Some("managed_runtime_required") => Err(AppError::Provisioning("The expected managed NVIDIA Xorg desktop manifest was not found or did not match. Resume to revalidate desktop configuration before installing apps.".into())),
                 Some("wrong_rental") => Err(AppError::Provisioning("The application runtime belongs to a different rental or its ownership record changed. Existing data was retained; review the allocation and runtime manifests before resuming.".into())),
@@ -378,7 +396,7 @@ async fn run_scoped_step(
                 Some("gpg_missing") => Err(AppError::Provisioning("The GPG prerequisite is missing. Resume to rerun container preparation; signing-key validation was not bypassed.".into())),
                 Some("trust_verification_failed") => Err(AppError::Provisioning("Flathub signing-key fingerprints could not be verified. Review the managed Flatpak trust configuration before resuming.".into())),
                 Some("desktop_config_invalid") => Err(AppError::Provisioning("The managed user's desktop-directory setting is unsupported or outside the managed home. Existing settings were retained.".into())),
-                Some("menu_refresh_failed") => Err(AppError::Provisioning("Steam and Bottles were installed, but the KDE application-menu cache could not be refreshed. Resume to retry without removing installed apps.".into())),
+                Some("menu_refresh_failed") => Err(AppError::Provisioning("Steam was installed, but the KDE application-menu cache could not be refreshed. Resume to retry without removing installed apps.".into())),
                 Some("unsupported_arch") => Err(AppError::Provisioning("The default-app installer does not support this container architecture. Use a supported rental architecture; retrying this allocation unchanged will not resolve it.".into())),
                 Some("remote_download_failed") => Err(AppError::Provisioning("The official Flathub repository description could not be downloaded or validated. Check HTTPS access to flathub.org and dl.flathub.org, then Resume. No alternate repository was trusted.".into())),
                 Some("remote_conflict") => Err(AppError::Provisioning("The managed user's Flatpak remote configuration or signing key conflicts with the official Flathub definition. Review the existing remotes and trust keys before resuming; they were not overwritten.".into())),
@@ -389,7 +407,7 @@ async fn run_scoped_step(
                 Some("installer_error") => Err(AppError::Provisioning("The default-app installer encountered an internal error. Check the managed runtime and Flatpak prerequisites, then Resume. Exception text and raw command output were not exposed.".into())),
                 None if matches!(status.code(), Some(124 | 137)) => Err(AppError::Timeout("The remote default-app installer was terminated at its timeout boundary. Resume to revalidate the installation.".into())),
                 None if !status.success() => Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into())),
-                _ => Err(AppError::Provisioning("The installer did not return a verified successful result. Steam and Bottles installation is not confirmed.".into())),
+                _ => Err(AppError::Provisioning("The installer did not return a verified successful result. Steam installation is not confirmed.".into())),
             };
         }
         match result {
@@ -399,6 +417,9 @@ async fn run_scoped_step(
             Some("missing_tools") => Err(AppError::Provisioning("The container desktop dependencies were not installed completely.".into())),
             Some("wrong_rental" | "allocation_identity_required") => Err(AppError::Provisioning("The managed application runtime could not be bound to this authorized rental. Resume with this app build to revalidate the allocation; existing runtime data was retained.".into())),
             Some("app_runtime_conflict") => Err(AppError::Provisioning("The installed application compatibility helper differs from this build. Existing files were preserved; review the managed helper before replacing it.".into())),
+            Some("app_launcher_refresh_failed") => Err(AppError::Provisioning("Managed application launcher refresh failed before desktop startup. Check managed-user launcher directory ownership and permissions. Existing desktop services were not replaced.".into())),
+            Some("audio_configuration_changed" | "audio_migration_conflict") => Err(AppError::Provisioning("The managed audio files differ from a recognized configuration. Existing files were retained; review the private PipeWire configuration before resuming.".into())),
+            Some("pipewire_policy_unsupported") => Err(AppError::Provisioning("The managed PipeWire desktop requires WirePlumber's profile-based configuration (0.5 or newer). The provider audio session was not changed.".into())),
             Some("proot_probe_failed") => Err(AppError::Provisioning("PRoot could not run as the managed desktop user. Check container ptrace permissions and the pinned runtime; no root or native fallback was attempted.".into())),
             Some("invalid_edid" | "edid_required") => Err(AppError::Provisioning("A valid saved display EDID is required for the NVIDIA Xorg desktop. Regenerate it in Settings.".into())),
             Some("missing_nvidia_xorg") => Err(AppError::Provisioning("The assigned NVIDIA driver's Xorg modules are missing from the container. The host driver was not changed.".into())),
@@ -487,61 +508,229 @@ async fn read_artifact(kind: artifacts::Kind) -> AppResult<Artifact> {
     artifacts::read(kind).await
 }
 
-async fn install_artifact(
+struct UploadedArtifact {
+    nonce: String,
+    kind: &'static str,
+    byte_len: usize,
+    digest: String,
+    already_installed: bool,
+}
+
+struct ArtifactPhaseFailure {
+    error: AppError,
+    retryable: bool,
+}
+
+impl From<AppError> for ArtifactPhaseFailure {
+    fn from(error: AppError) -> Self {
+        Self { error, retryable: false }
+    }
+}
+
+async fn upload_artifact(
     remote: &RemoteExec,
     known_hosts: &Path,
     instance_id: u64,
     kind: &'static str,
     artifact: Artifact,
+    job: &jobs::Run,
+) -> AppResult<UploadedArtifact> {
+    job.check_boundary().await?;
+    let mut existing = UploadedArtifact {
+        nonce: uuid::Uuid::new_v4().simple().to_string(),
+        kind, byte_len: artifact.bytes.len(), digest: artifact.digest.clone(),
+        already_installed: false,
+    };
+    if artifact_is_current(remote, known_hosts, instance_id, &existing).await? {
+        existing.already_installed = true;
+        tracing::info!(kind, "Reusing live-verified installed Docker artifact");
+        return Ok(existing);
+    }
+    for attempt in 1..=ARTIFACT_UPLOAD_ATTEMPTS {
+        // Stop/account/destruction requests must prevent another upload attempt.
+        job.check_boundary().await?;
+        let uploaded = UploadedArtifact {
+            // A retry never trusts/reuses a partially received staging directory.
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            kind,
+            byte_len: artifact.bytes.len(),
+            digest: artifact.digest.clone(),
+            already_installed: false,
+        };
+        match artifact_phase(remote, known_hosts, instance_id, &uploaded, Some(&artifact.bytes)).await {
+            Ok(()) => return Ok(uploaded),
+            Err(failure) if failure.retryable && attempt < ARTIFACT_UPLOAD_ATTEMPTS => {
+                tracing::warn!(kind, attempt, "Retrying interrupted Docker artifact upload");
+                tokio::time::sleep(Duration::from_secs(2 * attempt as u64)).await;
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    }
+    unreachable!("every final upload attempt returns its result")
+}
+
+async fn install_artifact(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    artifact: UploadedArtifact,
 ) -> AppResult<()> {
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    if artifact.already_installed {
+        // Recheck across the stage boundary; never trust a stale earlier probe.
+        return if artifact_is_current(remote, known_hosts, instance_id, &artifact).await? {
+            Ok(())
+        } else {
+            Err(AppError::Provisioning(format!(
+                "The installed {} changed after verification. Resume to revalidate and upload it again.",
+                artifact.kind
+            )))
+        };
+    }
+    // Never automatically retry package installation or service mutations.
+    artifact_phase(remote, known_hosts, instance_id, &artifact, None).await.map_err(|failure| failure.error)
+}
+
+async fn artifact_is_current(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    artifact: &UploadedArtifact,
+) -> AppResult<bool> {
     let line = format!(
-        "sh -c '{}' noland-install {nonce} {instance_id} {kind} {} {}",
+        "sh -c '{}' noland-check {} {instance_id} {} {} {} check",
         INSTALL_ARTIFACT.replace('\'', "'\\''"),
-        artifact.bytes.len(),
+        artifact.nonce, artifact.kind, artifact.byte_len, artifact.digest,
+    );
+    let mut command = remote.pinned_automation_command(&line, known_hosts)?;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut child = command.spawn().map_err(|_| AppError::Command("Could not start artifact precheck".into()))?;
+        let stdout = child.stdout.take().ok_or_else(invalid_report)?;
+        let stderr = child.stderr.take().ok_or_else(invalid_report)?;
+        let (output, diagnostics) = tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+        if !child.wait().await.map_err(|_| invalid_report())?.success() {
+            return Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into()));
+        }
+        parse_artifact_precheck(&output, &artifact.nonce)
+    }).await.map_err(|_| AppError::Timeout("Docker artifact precheck timed out".into()))?
+}
+
+fn parse_artifact_precheck(output: &[u8], nonce: &str) -> AppResult<bool> {
+    let output = std::str::from_utf8(output).map_err(|_| invalid_report())?;
+    let marker = format!("NOLAND_DOCKER_INSTALL_V1 {nonce} ");
+    let mut rows = output.lines().filter_map(|line| line.strip_prefix(&marker));
+    match (rows.next(), rows.next()) {
+        (Some("current"), None) => Ok(true),
+        (Some("needs_install"), None) => Ok(false),
+        _ => Err(AppError::Provisioning("Artifact precheck could not verify the rental and installed files. Nothing was skipped.".into())),
+    }
+}
+
+async fn transmit_artifact(
+    mut stdin: tokio::process::ChildStdin,
+    bytes: Option<&[u8]>,
+) -> std::io::Result<()> {
+    let sent = if let Some(bytes) = bytes { stdin.write_all(bytes).await } else { Ok(()) };
+    let closed = stdin.shutdown().await;
+    // Closing a pipe explicitly guarantees EOF independently of future/drop
+    // scheduling while stdout and stderr are still being drained.
+    drop(stdin);
+    sent.and(closed)
+}
+
+async fn artifact_phase(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    artifact: &UploadedArtifact,
+    bytes: Option<&[u8]>,
+) -> Result<(), ArtifactPhaseFailure> {
+    let phase = if bytes.is_some() { "upload" } else { "install" };
+    let deadline = if bytes.is_some() { ARTIFACT_UPLOAD_TIMEOUT } else { ARTIFACT_INSTALL_TIMEOUT };
+    let line = format!(
+        "sh -c '{}' noland-install {} {instance_id} {} {} {} {phase}",
+        INSTALL_ARTIFACT.replace('\'', "'\\''"),
+        artifact.nonce,
+        artifact.kind,
+        artifact.byte_len,
         artifact.digest
     );
     let mut command = remote.pinned_automation_command(&line, known_hosts)?;
     command
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    tokio::time::timeout(ARTIFACT_TIMEOUT, async {
+    tokio::time::timeout(deadline, async {
         let mut child = command.spawn().map_err(|_| {
-            AppError::Command("Could not start managed SSH for artifact installation".into())
+            AppError::Command(format!("Could not start managed SSH for artifact {phase}"))
         })?;
-        let mut stdin = child.stdin.take().ok_or_else(invalid_report)?;
+        let stdin = child.stdin.take().ok_or_else(invalid_report)?;
         let stdout = child.stdout.take().ok_or_else(invalid_report)?;
         let stderr = child.stderr.take().ok_or_else(invalid_report)?;
-        let transmit = async move {
-            let result = stdin.write_all(&artifact.bytes).await;
-            let closed = stdin.shutdown().await;
-            Ok::<_, AppError>(result.and(closed))
-        };
+        let transmit = async move { Ok::<_, AppError>(transmit_artifact(stdin, bytes).await) };
         let (sent, buffer, diagnostics) =
             tokio::try_join!(transmit, read_ssh_output(stdout), read_ssh_output(stderr))?;
         if !child.wait().await.map_err(|_| invalid_report())?.success() {
-            return Err(AppError::Provisioning(
-                ssh_failure_hint(&diagnostics).into(),
-            ));
+            return Err(ArtifactPhaseFailure {
+                error: AppError::Provisioning(ssh_failure_hint(&diagnostics).into()),
+                retryable: bytes.is_some() && retryable_ssh_transfer(&diagnostics),
+            });
         }
-        parse_install_result(&buffer, &nonce, kind, sent.is_ok())
+        let result = if bytes.is_some() {
+            parse_artifact_result(&buffer, &artifact.nonce, artifact.kind, sent.is_ok(), "uploaded")
+        } else {
+            parse_install_result(&buffer, &artifact.nonce, artifact.kind, sent.is_ok())
+        };
+        result.map_err(|error| ArtifactPhaseFailure {
+            retryable: bytes.is_some() && retryable_upload_report(&buffer, &artifact.nonce),
+            error,
+        })
     })
     .await
-    .map_err(|_| AppError::Timeout(format!("Docker {kind} installation timed out")))?
+    .map_err(|_| ArtifactPhaseFailure {
+        error: AppError::Timeout(format!("Docker {} {phase} timed out", artifact.kind)),
+        retryable: bytes.is_some(),
+    })?
 }
 
+fn retryable_upload_report(output: &[u8], nonce: &str) -> bool {
+    let Ok(output) = std::str::from_utf8(output) else { return false; };
+    let marker = format!("NOLAND_DOCKER_INSTALL_V1 {nonce} ");
+    let mut rows = output.lines().filter_map(|line| line.strip_prefix(&marker));
+    matches!((rows.next(), rows.next()), (Some("transfer_failed" | "invalid_size"), None))
+}
+
+fn retryable_ssh_transfer(diagnostics: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(diagnostics).to_ascii_lowercase();
+    // Authentication/trust failures are never transient transport retries.
+    if text.contains("permission denied") || text.contains("host key verification failed")
+        || text.contains("remote host identification has changed") { return false; }
+    ["timed out", "connection reset", "connection closed", "broken pipe",
+     "connection refused", "could not resolve hostname", "kex_exchange_identification"]
+        .iter().any(|message| text.contains(message))
+}
 fn parse_install_result(
     output: &[u8],
     nonce: &str,
     kind: &str,
     transmitted: bool,
 ) -> AppResult<()> {
+    parse_artifact_result(output, nonce, kind, transmitted, "installed")
+}
+
+fn parse_artifact_result(
+    output: &[u8],
+    nonce: &str,
+    kind: &str,
+    transmitted: bool,
+    expected: &str,
+) -> AppResult<()> {
     let output = std::str::from_utf8(output).map_err(|_| invalid_report())?;
     let marker = format!("NOLAND_DOCKER_INSTALL_V1 {nonce} ");
     let mut rows = output.lines().filter_map(|line| line.strip_prefix(&marker));
     let reason = match rows.next().filter(|_| rows.next().is_none()) {
-        Some("installed") if transmitted => return Ok(()),
+        Some(result) if result == expected && transmitted => return Ok(()),
         Some("not_container" | "wrong_rental" | "needs_root") => "the remote container identity or install permissions could not be confirmed",
         Some("transfer_failed") => "SSH did not finish receiving the artifact within the transfer deadline; the installed artifact was not replaced",
         Some("invalid_size") => "SSH delivered a different byte count than the selected artifact; the installed artifact was not replaced",
@@ -551,10 +740,12 @@ fn parse_install_result(
         Some("apt_install") => "Apt could not install Sunshine and resolve its dependencies",
         Some("missing_binary") => "the installed package did not provide /opt/noland/sunshine-x11/bin/sunshine",
         Some("temp_failed" | "relay_install") => "could not write the container installation files",
+        Some("staging_missing") => "the verified upload staging file is missing or unsafe; Resume to upload it again",
         _ => "no verified installation result was returned",
     };
     Err(AppError::Provisioning(format!(
-        "Docker {kind} installation failed: {reason}."
+        "Docker {kind} {} failed: {reason}.",
+        if expected == "uploaded" { "upload" } else { "installation" }
     )))
 }
 
@@ -621,6 +812,89 @@ fn parse_setup_result(output: &[u8], nonce: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_precheck_requires_current_scoped_live_success() {
+        assert_eq!(parse_artifact_precheck(b"NOLAND_DOCKER_INSTALL_V1 run current\n", "run").unwrap(), true);
+        assert_eq!(parse_artifact_precheck(b"NOLAND_DOCKER_INSTALL_V1 run needs_install\n", "run").unwrap(), false);
+        for output in [
+            "NOLAND_DOCKER_INSTALL_V1 other current\n",
+            "NOLAND_DOCKER_INSTALL_V1 run current\nNOLAND_DOCKER_INSTALL_V1 run current\n",
+            "NOLAND_DOCKER_INSTALL_V1 run wrong_rental\n",
+            "NOLAND_DOCKER_INSTALL_V1 run uploaded\n",
+            "",
+        ] {
+            assert!(parse_artifact_precheck(output.as_bytes(), "run").is_err());
+        }
+    }
+
+    #[test]
+    fn upload_retries_only_transient_scoped_transfer_reports() {
+        for reason in ["transfer_failed", "invalid_size"] {
+            let line = format!("NOLAND_DOCKER_INSTALL_V1 run {reason}\n");
+            assert!(retryable_upload_report(line.as_bytes(), "run"));
+            assert!(!retryable_upload_report(line.as_bytes(), "other"));
+            assert!(!retryable_upload_report(format!("{line}{line}").as_bytes(), "run"));
+        }
+        for reason in ["invalid_digest", "wrong_rental", "needs_root", "staging_missing", "temp_failed", "uploaded", "installed"] {
+            assert!(!retryable_upload_report(
+                format!("NOLAND_DOCKER_INSTALL_V1 run {reason}\n").as_bytes(), "run"
+            ));
+        }
+        assert!(!retryable_upload_report(&[0xff], "run"));
+        assert_eq!(ARTIFACT_UPLOAD_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn upload_never_retries_ssh_authentication_or_host_identity_failures() {
+        for message in ["Connection timed out", "Connection reset by peer", "Broken pipe",
+                        "Connection closed by remote host", "Connection refused"] {
+            assert!(retryable_ssh_transfer(message.as_bytes()));
+        }
+        for message in ["Permission denied (publickey)", "Host key verification failed",
+                        "REMOTE HOST IDENTIFICATION HAS CHANGED", "",
+                        "Permission denied (publickey). Connection closed",
+                        "Host key verification failed. Connection reset"] {
+            assert!(!retryable_ssh_transfer(message.as_bytes()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn artifact_sender_closes_stdin_before_waiting_for_remote_output() {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "cat >/dev/null; printf 'received\\n'"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let payload = vec![42; 1024 * 1024];
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let transmit = async { Ok::<_, AppError>(transmit_artifact(stdin, Some(&payload)).await) };
+            tokio::try_join!(transmit, read_ssh_output(stdout), read_ssh_output(stderr))
+        }).await.expect("receiver must observe EOF without a transfer deadline");
+        let (sent, output, _) = result.unwrap();
+        assert!(sent.is_ok());
+        assert_eq!(output, b"received\n");
+        assert!(child.wait().await.unwrap().success());
+    }
+
+    #[test]
+    fn upload_acknowledgement_is_not_an_installation_result() {
+        let uploaded = b"NOLAND_DOCKER_INSTALL_V1 run uploaded\n";
+        let installed = b"NOLAND_DOCKER_INSTALL_V1 run installed\n";
+        assert!(parse_artifact_result(uploaded, "run", "sunshine", true, "uploaded").is_ok());
+        assert!(parse_artifact_result(uploaded, "other", "sunshine", true, "uploaded").is_err());
+        assert!(parse_artifact_result(uploaded, "run", "sunshine", false, "uploaded").is_err());
+        assert!(parse_artifact_result(installed, "run", "sunshine", true, "uploaded").is_err());
+        assert!(parse_install_result(uploaded, "run", "sunshine", true).is_err());
+        assert!(parse_install_result(installed, "run", "sunshine", true).is_ok());
+        assert!(parse_artifact_result(
+            &[uploaded.as_slice(), uploaded.as_slice()].concat(),
+            "run", "sunshine", true, "uploaded"
+        ).is_err());
+    }
 
     #[test]
     fn ssh_banner_timeout_is_not_reported_as_key_rejection() {

@@ -61,7 +61,7 @@ pub async fn run_seal(
             agent,
             &dirty.app_id,
             mode,
-            BackupPerformanceMode::Balanced,
+            BackupPerformanceMode::Fast,
             provider,
             master,
             None,

@@ -421,6 +421,8 @@ pub struct nl_performance_stats_t {
     pub reassembly_ms: f64,
     pub decode_ms: f64,
     pub render_queue_ms: f64,
+    pub displayed_fps: f64,
+    pub display_delay_ms: f64,
     pub width: u32,
     pub height: u32,
     pub video_format: u32,
