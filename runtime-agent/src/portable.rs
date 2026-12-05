@@ -364,7 +364,7 @@ fn copy_verified(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn bind_view(command: &mut Command, app: &App, view: &Path, data: &Path) -> Result<()> {
+fn prepare_mountpoint(app: &App, data: &Path) -> Result<()> {
     let source = app.file.parent().context("Missing source")?;
     let mountpoint = data.join(".noland-source");
     anyhow::ensure!(
@@ -377,6 +377,27 @@ pub(crate) fn bind_view(command: &mut Command, app: &App, view: &Path, data: &Pa
     }
     private_dir(&mountpoint)?;
     no_links(&mountpoint)?;
+    Ok(())
+}
+
+pub(crate) fn bind_spec(
+    spec: &mut crate::launch_spec::LaunchSpec,
+    app: &App,
+    view: &Path,
+    data: &Path,
+) -> Result<()> {
+    prepare_mountpoint(app, data)?;
+    let source = app.file.parent().context("Missing source")?;
+    let executable = Path::new("/app").join(app.file.file_name().context("Missing executable")?);
+    spec.bind(source, ASSET_MOUNT, true);
+    spec.bind(view, "/app", false);
+    spec.bind(&app.file, executable, true);
+    Ok(())
+}
+
+pub(crate) fn bind_view(command: &mut Command, app: &App, view: &Path, data: &Path) -> Result<()> {
+    prepare_mountpoint(app, data)?;
+    let source = app.file.parent().context("Missing source")?;
     let executable = Path::new("/app").join(app.file.file_name().context("Missing executable")?);
     command
         .arg("--ro-bind")
@@ -397,10 +418,10 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Store, App) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let store = Store {
+        let store = Store::from_paths(crate::store::StorePaths {
             data: root.join("data"),
             state: root.join("state"),
-        };
+        });
         store.init().unwrap();
         let source = root.join("game");
         fs::create_dir(&source).unwrap();

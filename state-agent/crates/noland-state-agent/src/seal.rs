@@ -89,7 +89,7 @@ pub(crate) async fn run_seal_for_operation(
             agent,
             &dirty.app_id,
             mode,
-            BackupPerformanceMode::Balanced,
+            BackupPerformanceMode::Fast,
             provider,
             master,
             Some(child_id),

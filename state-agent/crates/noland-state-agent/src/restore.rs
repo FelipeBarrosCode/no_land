@@ -616,6 +616,9 @@ fn steam_restore_prerequisites(
 }
 
 fn prepare_restore_roots(agent: &StateAgent, bundle: &BundleManifest) -> Result<LogicalRootMap> {
+    if agent.config.docker_session.is_some() {
+        return crate::docker_upload::restore_roots(agent, bundle);
+    }
     let mut roots = agent.roots.lock().clone();
     let Some(preferred_steamapps) = preferred_steamapps_dir(&roots) else {
         return Ok(roots);

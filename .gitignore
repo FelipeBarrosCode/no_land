@@ -86,3 +86,7 @@ runtime-contracts/target/
 scripts/runtime/__pycache__/
 src-tauri/src/mcp/__pycache__/
 scripts/ci/__pycache__/
+
+# Reproducible Sunshine downloads/build scratch; keep patches and build scripts.
+/streaming-images/vast-docker/sunshine-work/
+/streaming-images/vast-docker/__pycache__/

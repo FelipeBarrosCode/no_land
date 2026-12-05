@@ -1,0 +1,38 @@
+{
+  "manifestId": "noland-full-pipeline-v1",
+  "probeVersion": "noland-probe-v1",
+  "profile": {
+    "width": 1920,
+    "height": 1080,
+    "refreshHz": 60,
+    "codec": "hevc",
+    "hdr": true,
+    "microphone": false,
+    "settingsHash": "sha256:a825907629459f7c18e2d2d723d6e5cf6d967e457ddb4efd11baafe8d0b275ef",
+    "templateConfigHash": "sha256:e37df881bcec5126ca8bbc26476fdd6360efb73bd0701b568654ef919a2b0d74"
+  },
+  "requiredCheckIds": [
+    "assigned_nvidia_gpu",
+    "audio_playback",
+    "display_change_rollback",
+    "edid_xorg_requested_mode",
+    "hardware_opengl_vulkan",
+    "hdr_video_mode",
+    "live_observer_attribution",
+    "moonlight_frame_presentation",
+    "network_policy_effective",
+    "nvenc_requested_codec",
+    "nvfbc_frame_capture",
+    "observer_namespace_confinement",
+    "portable_runtime_nested",
+    "service_reconnect_without_duplicates",
+    "storage_integrity_round_trip",
+    "virtual_gamepad",
+    "virtual_keyboard_mouse",
+    "wireguard_handshake_routes"
+  ],
+  "profileHashes": {
+    "docker": "sha256:2e29faef8d461913f578916c99bd379f0c70e9c1ce5a22f57e180dcd556016a9",
+    "kvm": "sha256:c8b4ede81e88fcabbbaa5bf6d8faa569c1c1cc2e2569c02abef33e649a0898f1"
+  }
+}

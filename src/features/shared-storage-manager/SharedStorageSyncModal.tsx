@@ -15,6 +15,7 @@ interface Props {
   onClose: () => void;
   onLoadObjects: (instanceId: number) => Promise<SharedStorageObjectEntry[] | null>;
   onConfirmSync: (selectedPaths: string[]) => Promise<void>;
+  allowDeletion?: boolean;
 }
 
 function buildChildrenMap(entries: SharedStorageObjectEntry[]) {
@@ -41,7 +42,8 @@ export function SharedStorageSyncModal({
   busy,
   instanceId,
   onClose,
-  onConfirmSync
+  onConfirmSync,
+  allowDeletion = true,
 }: Props) {
   const browse = useStorageBrowse(open, instanceId, "cloud");
   const entries = browse.entries;
@@ -159,8 +161,8 @@ export function SharedStorageSyncModal({
         <div className="shrink-0 flex items-center justify-between border-t-2 border-[#3e4270] px-5 py-4">
           <p className="text-[1.1rem] text-[#9ec0e4]">{translate("generated.4c74fbd5d0a2bd1b")} {selectedPaths.length}</p>
           <div className="flex items-center gap-2">
-            <StorageDeleteAction instanceId={instanceId} target="cloud" selectedPaths={selectedPaths}
-              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error} onBusyChange={setLoading} onStarted={onClose} />
+            {allowDeletion && <StorageDeleteAction instanceId={instanceId} target="cloud" selectedPaths={selectedPaths}
+              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error} onBusyChange={setLoading} onStarted={onClose} />}
             <Button variant="ghost" onClick={onClose} disabled={busy || loading}>
               {translate("generated.19766ed6ccb2f4a3")}
             </Button>

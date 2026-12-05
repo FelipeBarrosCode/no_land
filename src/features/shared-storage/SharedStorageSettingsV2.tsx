@@ -107,6 +107,15 @@ export function SharedStorageSettingsV2({
   const connectedProfile = profiles.find((profile) => profile.active) ?? profiles[0] ?? null;
   const destinationReady = connectedProfile?.destinationReady === true;
   const profileTestResult = testResult?.profileId === connectedProfile?.id ? testResult : null;
+  const driveVerification = useRef<string | null>(null);
+  const driveVerificationKey = connectedProfile?.provider === "google_drive"
+    ? JSON.stringify([connectedProfile.id, connectedProfile.prefix]) : null;
+  useEffect(() => {
+    if (busy || !connectedProfile || !driveVerificationKey ||
+        driveVerification.current === driveVerificationKey) return;
+    driveVerification.current = driveVerificationKey;
+    void onTestConnection(connectedProfile.id, false);
+  }, [busy, connectedProfile, driveVerificationKey, onTestConnection]);
   const selectedProviderFields = selectedProvider?.fields ?? [];
   const destinationField = selectedProviderFields.find(
     (field) => ["bucket", "space_name", "container"].includes(field.key),
@@ -214,6 +223,10 @@ export function SharedStorageSettingsV2({
 
   async function handleDestinationAction(profile: ProfileReference) {
     try {
+      if (profile.provider === "google_drive") {
+        await onTestConnection(profile.id, !profile.destinationReady);
+        return;
+      }
       const target = [profile.bucket, profile.prefix].filter(Boolean).join("/");
       const action = profile.destinationReady
         ? translateSource("Verify backup access again")
@@ -372,7 +385,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
           </div>
 
           {!destinationReady && <p className="mb-3 text-sm text-gray-300">
-            {translateSource("Select or start a No Land instance, then create or verify the destination before starting a backup.")}
+            {translateSource("Create or verify the destination before starting a backup. Google Drive verification checks the configured folder and repository subfolders directly.")}
           </p>}
           <div className="flex gap-2 flex-wrap">
             <Button

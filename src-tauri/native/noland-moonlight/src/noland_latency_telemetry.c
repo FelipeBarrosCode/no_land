@@ -113,6 +113,8 @@ void nl_latency_telemetry_reset(nl_latency_telemetry_t* telemetry, bool enabled,
   telemetry->performance.host_processing_ms = -1;
   telemetry->performance.reassembly_ms = -1;
   telemetry->performance.decode_ms = -1;
+  telemetry->performance.displayed_fps = -1;
+  telemetry->performance.display_delay_ms = -1;
   telemetry->performance.render_queue_ms = -1;
   nl_telemetry_unlock(telemetry);
 }

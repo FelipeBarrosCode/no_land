@@ -1,9 +1,11 @@
 pub mod artifact;
 mod elf;
 pub mod engine;
+pub mod launch_spec;
 pub mod maintenance;
 pub mod portable;
 pub mod session;
+pub mod storage;
 pub mod store;
 pub mod workspace;
 

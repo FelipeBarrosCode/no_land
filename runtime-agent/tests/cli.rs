@@ -3,20 +3,28 @@ use std::{fs, process::Command};
 fn cli(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_noland-runtime"))
         .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
         .args(args)
         .output()
         .unwrap()
 }
 
 #[test]
-fn status_works_before_runtime_download_without_touching_parent_os() {
+fn status_works_without_a_user_store_without_touching_parent_os() {
     let home = tempfile::tempdir().unwrap();
     let output = cli(home.path(), &["status", "--json"]);
     assert!(output.status.success());
     let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(status["installed"], false);
+    // The same tests also run on rentals that already have a provisioned image.
+    assert_eq!(
+        status["installed"],
+        std::path::Path::new("/etc/noland-runtime/image.json").is_file()
+    );
     assert_eq!(status["compatibility"], "unvalidated");
     assert!(status["apps"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -53,10 +61,10 @@ fn configure_writes_cli_is_explicit_persistent_and_reports_private_policy() {
     fs::write(source.join("main"), b"fixture").unwrap();
     fs::create_dir(source.join("user")).unwrap();
     fs::write(source.join("user/save"), b"original").unwrap();
-    let store = noland_runtime::store::Store {
+    let store = noland_runtime::store::Store::from_paths(noland_runtime::store::StorePaths {
         data: home_path.join(".local/share/noland-runtime"),
         state: home_path.join(".local/state/noland-runtime"),
-    };
+    });
     store.init().unwrap();
     noland_runtime::store::atomic_json(
         &store.data.join("apps/fixture.json"),
@@ -330,10 +338,10 @@ fn reconcile_records_cli_repairs_only_an_approved_unchanged_legacy_import() {
     fs::write(source.join("main"), b"fixture-executable").unwrap();
     fs::set_permissions(source.join("main"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(source.join("user/save"), b"original-save").unwrap();
-    let store = noland_runtime::store::Store {
+    let store = noland_runtime::store::Store::from_paths(noland_runtime::store::StorePaths {
         data: root.join(".local/share/noland-runtime"),
         state: root.join(".local/state/noland-runtime"),
-    };
+    });
     store.init().unwrap();
     let registration = store.data.join("apps/fixture.json");
     noland_runtime::store::atomic_json(
@@ -444,10 +452,10 @@ fn registering_existing_legacy_record_does_not_implicitly_migrate_saves() {
     elf[18] = 62;
     fs::write(&file, elf).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-    let store = noland_runtime::store::Store {
+    let store = noland_runtime::store::Store::from_paths(noland_runtime::store::StorePaths {
         data: root.join(".local/share/noland-runtime"),
         state: root.join(".local/state/noland-runtime"),
-    };
+    });
     store.init().unwrap();
     noland_runtime::store::atomic_json(
         &store.data.join("apps/legacy.json"),

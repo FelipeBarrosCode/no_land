@@ -1,4 +1,6 @@
 //! Session identity contract shared by the parent display service and companion.
+pub mod session;
+pub mod storage;
 pub const PROFILE: &str = "ubuntu24-x86_64";
 pub const DISPLAY: &str = ":0";
 pub const XAUTHORITY: &str = "/etc/X11/.Xauthority-noland";

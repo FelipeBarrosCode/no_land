@@ -185,6 +185,7 @@ fn scope_binding(
         "selection": selection,
         "revision": revision,
         "target": target,
+        "docker": super::docker_upload::selected_in_state(state, instance_id),
         "instanceId": instance_id,
         "machineId": server.and_then(|server| server.machine_id.as_deref())
             .or_else(|| current.and_then(|instance| instance.machine_id.as_deref())),
@@ -195,6 +196,7 @@ fn scope_binding(
 }
 
 struct FrozenBrowse {
+    docker: bool,
     target: BrowseTarget,
     instance_id: u64,
     api_key: String,
@@ -219,6 +221,7 @@ impl FrozenBrowse {
             (None, None)
         };
         Ok(Self {
+            docker: super::docker_upload::selected_in_state(state, instance_id),
             target,
             instance_id,
             api_key: state.credentials.vast_api_key.clone(),
@@ -334,6 +337,7 @@ pub async fn list(
 /// this function. The existing verified installer requires an idle agent and
 /// changes only rclone, never an agent, service, repository or game file.
 pub async fn prepare_helper(context: &AppContext, instance_id: u64) -> AppResult<()> {
+    crate::services::runtime_backend::require_streaming_backend(context, instance_id).await?;
     let _action = crate::services::instance_lifecycle::InstanceLifecycleService::begin_action(
         context,
         instance_id,
@@ -386,6 +390,26 @@ async fn load_frozen(
     }
     let started = Instant::now();
     let remote = resolve_frozen_remote(context, frozen).await?;
+    if frozen.docker {
+        let params = if let Some(active) = &frozen.active {
+            let session = mint_ephemeral_session(
+                &active.profile.provider,
+                &active.credentials,
+                &active.provider_fields,
+                active.profile.bucket.as_deref(),
+                active.profile.prefix.as_deref(),
+                &active.remote_name,
+                &uuid::Uuid::new_v4().to_string(),
+            )?;
+            Some(json!({
+                "session": session,
+                "master_key_hex": hex::encode(frozen.master.as_ref().expect("cloud key").0.as_slice()),
+            }))
+        } else {
+            None
+        };
+        return super::docker_upload::browse(context, &remote, frozen.instance_id, params).await;
+    }
     tracing::info!(
         event = "shared_storage_browse_stage",
         request_id,
@@ -464,6 +488,31 @@ async fn resolve_frozen_remote(
     let instance = vast.get_instance(frozen.instance_id).await.map_err(|_| AppError::State(
         "This PC is unavailable for storage browsing. Start or reconnect it and refresh; last-known options have not been replaced.".into()
     ))?;
+    if frozen.docker {
+        crate::services::runtime_backend::require_docker_test_build()?;
+        if instance.execution_backend() != Some(crate::models::app_state::ExecutionBackend::Docker)
+            || context.state.read().await.credentials.vast_api_key != frozen.api_key
+        {
+            return Err(failure(BrowseFailure::ProfileChanged));
+        }
+        if instance.ssh_port == 0
+            || instance.ssh_host.is_empty()
+            || instance.ssh_host.starts_with('-')
+            || !instance
+                .ssh_host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c))
+        {
+            return Err(failure(BrowseFailure::AgentUnavailable));
+        }
+        return Ok(RemoteExec {
+            ssh_host: instance.ssh_host,
+            ssh_port: instance.ssh_port,
+            ssh_user: context.config.ssh_user.clone(),
+            private_key_path: frozen.ssh.private_key_path.clone(),
+            ssh_password: String::new(),
+        });
+    }
     let host = if instance.public_ip.trim().is_empty() {
         instance.ssh_host
     } else {
@@ -814,6 +863,7 @@ mod tests {
                 .refresh(before.scope.clone(), revision, |_| async {
                     Ok(vec![SharedStorageObjectEntry {
                         path: "/catalog/private".into(),
+                        upload_unavailable_reason: None,
                         name: "private".into(),
                         parent_path: "/catalog".into(),
                         is_dir: true,
@@ -859,6 +909,7 @@ mod tests {
             .refresh(before.scope.clone(), revision, |_| async {
                 Ok(vec![SharedStorageObjectEntry {
                     path: "/apps/private".into(),
+                    upload_unavailable_reason: None,
                     name: "last known".into(),
                     parent_path: "/apps".into(),
                     is_dir: true,

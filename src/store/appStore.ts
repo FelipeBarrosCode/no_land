@@ -85,6 +85,7 @@ import {
   cancelOauthAuthorization,
   completeOauthAuthorization,
   getInstanceLaunchLibrary,
+  cancelInstanceLaunchLibraryRead,
   launchInstanceSoftware as launchInstanceSoftwareCommand,
   getLaunchInstanceSoftwareJob,
   getSoftwareArtwork,
@@ -105,6 +106,7 @@ import type {
   ManualLocationInput,
   MoonlightPreferences,
   OfferCandidate,
+  OfferSearchCoverage,
   OfferCountryAvailability,
   OnboardingPayload,
   PlatformCredentialsUpdate,
@@ -153,6 +155,7 @@ import type {
 interface AppStore {
   appState: PersistedAppState | null;
   offers: OfferCandidate[];
+  offersCoverage: OfferSearchCoverage | null;
   rentedInstances: RentedInstanceSummary[];
   instancesStatus: "loading" | "known" | "unavailable";
   logs: ProvisioningEvent[];
@@ -188,7 +191,7 @@ interface AppStore {
   loadAvailableOfferCountries: () => Promise<
     OfferCountryAvailability[] | null
   >;
-  chooseOffer: (offerId: number, storageGb: number) => Promise<boolean>;
+  chooseOffer: (candidateKey: string, storageGb: number) => Promise<boolean>;
   startPlay: () => Promise<void>;
   resumeProvisioningExisting: (instanceId: number) => Promise<string | null>;
   startPlayExisting: (instanceId: number) => Promise<string | null>;
@@ -961,6 +964,39 @@ function shouldClearBlockingAction(
 
 export const useAppStore = create<AppStore>((set, get) => {
   let provisioningEventQueue: Promise<void> = Promise.resolve();
+  let launchLibraryGeneration = 0;
+  let launchLibraryRequestId: string | null = null;
+  let launchLibraryCancellation: Promise<void> = Promise.resolve();
+
+  const cancelLaunchLibraryRead = () => {
+    const requestId = launchLibraryRequestId;
+    launchLibraryRequestId = null;
+    if (requestId) {
+      launchLibraryCancellation = Promise.all([
+        launchLibraryCancellation,
+        cancelInstanceLaunchLibraryRead(requestId).catch(() => undefined),
+      ]).then(() => undefined);
+    }
+    return launchLibraryCancellation;
+  };
+
+  // Compare values, not appState identity: unrelated native updates replace appState too.
+  const getLaunchLibraryScope = () => {
+    const { appState, sharedStorageProfiles, sharedStorageSettings } = get();
+    const profileScope = (profiles: ProfileReference[] = []) => profiles.map(
+      ({ id, provider, bucket, prefix, active, destinationReady }) =>
+        [id, provider, bucket, prefix, active, destinationReady],
+    );
+    return JSON.stringify([
+      appState?.credentials.vastApiKey,
+      appState?.credentials.appUsername,
+      appState?.credentials.appPassword,
+      appState?.sharedStorage.settings,
+      sharedStorageSettings,
+      profileScope(appState?.sharedStorageProfiles),
+      profileScope(sharedStorageProfiles),
+    ]);
+  };
 
   const createCrashReport = async (
     reason = "error",
@@ -1129,13 +1165,14 @@ export const useAppStore = create<AppStore>((set, get) => {
   return {
     appState: null,
     offers: [],
+    offersCoverage: null,
     rentedInstances: [],
     instancesStatus: "loading",
     logs: [],
     loading: true,
     searching: false,
     offersPage: 1,
-    offersPageSize: 24,
+    offersPageSize: 9,
     offersHasNextPage: false,
     busy: false,
     blockingAction: null,
@@ -1278,6 +1315,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     runOnboarding: async (payload) => {
+      get().clearLaunchLibrary();
       await runBusyTask(
         {
           key: "onboarding.setup",
@@ -1317,15 +1355,16 @@ export const useAppStore = create<AppStore>((set, get) => {
       try {
         const state = get();
         const targetPage = Math.max(1, page ?? state.offersPage);
-        const offers = await searchOffers(targetPage, state.offersPageSize);
+        const result = await searchOffers(targetPage, state.offersPageSize);
         set({
-          offers,
+          offers: result.offers,
+          offersCoverage: result.coverage,
           offersPage: targetPage,
-          offersHasNextPage: offers.length === state.offersPageSize,
+          offersHasNextPage: result.hasNextPage,
           searching: false,
         });
       } catch (error) {
-        set({ searching: false, error: mapError(error) });
+        set({ offers: [], offersCoverage: null, offersHasNextPage: false, searching: false, error: mapError(error) });
       }
     },
 
@@ -1356,7 +1395,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
     },
 
-    chooseOffer: async (offerId, storageGb) => {
+    chooseOffer: async (candidateKey, storageGb) => {
       return runBusyTask(
         {
           key: "server.select",
@@ -1365,7 +1404,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           blocking: true,
         },
         async () => {
-          const appState = await selectOffer(offerId, storageGb);
+          const appState = await selectOffer(candidateKey, storageGb);
           set({ appState });
           return true;
         },
@@ -1456,6 +1495,23 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     loadInstanceLaunchLibrary: async (instanceId) => {
+      const generation = ++launchLibraryGeneration;
+      const previousCancellation = cancelLaunchLibraryRead();
+      const requestId = crypto.randomUUID();
+      launchLibraryRequestId = requestId;
+      const scope = getLaunchLibraryScope();
+      const isCurrentLoad = () => {
+        if (generation !== launchLibraryGeneration) {
+          return false;
+        }
+        if (scope !== getLaunchLibraryScope()) {
+          // Cached account/profile state may also change outside the setters below.
+          ++launchLibraryGeneration;
+          set({ launchLibrary: null, launchLibraryLoading: false });
+          return false;
+        }
+        return true;
+      };
       set({
         launchLibrary: null,
         launchLibraryLoading: true,
@@ -1464,12 +1520,26 @@ export const useAppStore = create<AppStore>((set, get) => {
         error: null,
       });
       try {
-        const launchLibrary = await getInstanceLaunchLibrary(instanceId);
+        await previousCancellation;
+        if (!isCurrentLoad()) {
+          return null;
+        }
+        const launchLibrary = await getInstanceLaunchLibrary(instanceId, requestId);
+        if (!isCurrentLoad()) {
+          return null;
+        }
         set({ launchLibrary, launchLibraryLoading: false });
         return launchLibrary;
       } catch (error) {
+        if (!isCurrentLoad()) {
+          return null;
+        }
         set({ launchLibraryLoading: false, error: mapError(error) });
         return null;
+      } finally {
+        if (launchLibraryRequestId === requestId) {
+          launchLibraryRequestId = null;
+        }
       }
     },
 
@@ -1548,6 +1618,8 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     clearLaunchLibrary: () => {
+      ++launchLibraryGeneration;
+      void cancelLaunchLibraryRead();
       set({
         launchLibrary: null,
         launchLibraryLoading: false,
@@ -1590,6 +1662,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     saveVastApiKey: async (apiKey) => {
+      get().clearLaunchLibrary();
       set({ busy: true, error: null });
       try {
         const appState = await updateVastApiKey(apiKey);
@@ -1628,6 +1701,7 @@ export const useAppStore = create<AppStore>((set, get) => {
 
 
     savePlatformCredentials: async (payload) => {
+      get().clearLaunchLibrary();
       set({ busy: true, error: null });
       try {
         const appState = await updatePlatformCredentials(payload);
@@ -1657,6 +1731,7 @@ export const useAppStore = create<AppStore>((set, get) => {
             minReliability: payload.minReliability ?? current.minReliability,
             storageGb: payload.storageGb ?? current.storageGb,
             templateHash: payload.templateHash ?? current.templateHash,
+            dockerTemplateHash: payload.dockerTemplateHash,
             maxHourlyPrice: payload.maxHourlyPrice ?? current.maxHourlyPrice,
             minHourlyPrice: payload.minHourlyPrice ?? current.minHourlyPrice,
             requireVerified: payload.requireVerified ?? current.requireVerified,
@@ -1953,6 +2028,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     saveSharedStorageSettings: async (payload) => {
+      get().clearLaunchLibrary();
       await runBusyTask(
         {
           key: "storage.settings.save",
@@ -1997,6 +2073,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       prefix,
       displayName,
     ) => {
+      get().clearLaunchLibrary();
       return await runBusyTask(
         {
           key: "storage.connect",
@@ -2046,6 +2123,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     setActiveStorageProfile: async (profileId) => {
+      get().clearLaunchLibrary();
       await runBusyTask(
         {
           key: "storage.profile.activate",
@@ -2060,6 +2138,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     disconnectStorageProfile: async (profileId) => {
+      get().clearLaunchLibrary();
       await runBusyTask(
         {
           key: "storage.disconnect",
@@ -2136,6 +2215,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     completeOauthFlow: async (sessionId) => {
+      get().clearLaunchLibrary();
       await runBusyTask(
         {
           key: "storage.oauth.complete",
@@ -2580,13 +2660,15 @@ export const useAppStore = create<AppStore>((set, get) => {
 
 
     rebootInstanceServices: async (instanceId) => {
+      const isDocker = get().rentedInstances.find((instance) => instance.instanceId === instanceId)?.executionBackend === "docker";
       return await runInstanceTask(
         {
           key: "instance.services.reboot",
           instanceId,
-          label: translate("generated.f87a66adc3a6aab5"),
-          detail:
-            translate("generated.3fd8445568ced854"),
+          label: isDocker ? translateSource("Restarting managed desktop") : translate("generated.f87a66adc3a6aab5"),
+          detail: isDocker
+            ? translateSource("Restarting and verifying No Land's KDE, audio, and Sunshine services. The container and provider host are not rebooted.")
+            : translate("generated.3fd8445568ced854"),
           blocking: true,
         },
         async () => await rebootInstanceServices(instanceId),

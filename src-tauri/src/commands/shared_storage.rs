@@ -111,6 +111,17 @@ pub async fn test_shared_storage_connection(
 ) -> Result<SharedStorageTestResult, FrontendError> {
     info!("Testing shared storage connection for profile: {profile_id}");
 
+    let profile = SharedStorageManager::resolve_profile(context.inner(), Some(&profile_id)).await?;
+    if profile.profile.provider == StorageProvider::GoogleDrive {
+        return crate::services::shared_storage::drive_destination::verify(
+            context.inner(),
+            Some(&profile_id),
+            prepare_destination.unwrap_or(false),
+        )
+        .await
+        .map_err(Into::into);
+    }
+
     let remote = match build_remote_exec_from_state(context.inner()).await {
         Ok(remote) => remote,
         Err(error) => {

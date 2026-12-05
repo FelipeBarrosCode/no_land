@@ -13,9 +13,11 @@ import type {
   MoonlightPairingSessionResponse,
 } from "../../lib/types";
 import { PostWireguardModal } from "./PostWireguardModal";
+import { DockerProvisioningStatus } from "./DockerProvisioningStatus";
 import { useLocalization, translate } from "../../lib/i18n";
 
 interface Props {
+  docker?: { instanceId?: string; checkViaSsh: boolean };
   appState: PersistedAppState;
   logs: ProvisioningEvent[];
   busy: boolean;
@@ -45,6 +47,7 @@ function formatTime(timestamp: string): string {
 }
 
 export function ProvisioningScreen({
+  docker,
   appState,
   logs,
   busy,
@@ -88,7 +91,7 @@ export function ProvisioningScreen({
     appState.orchestrationState === "MoonlightSunshinePaired" ||
     appState.orchestrationState === "Ready";
   const provisioningModalOpen =
-    provisioningModalRequested && !provisioningModalDismissed;
+    !docker && provisioningModalRequested && !provisioningModalDismissed;
 
   return (
     <main className="crt-surface min-h-dvh bg-hero-glow px-4 pb-8 pt-6 md:px-8">
@@ -108,7 +111,7 @@ export function ProvisioningScreen({
 
           <div className="flex items-center gap-2">
             <ArcadeSoundToggle />
-            {provisioningModalRequested && provisioningModalDismissed ? (
+            {!docker && provisioningModalRequested && provisioningModalDismissed ? (
               <Button variant="ghost" onClick={onReopenProvisioningModal}>
                 {t("provisioning.reopen")}
               </Button>
@@ -122,6 +125,7 @@ export function ProvisioningScreen({
           </div>
         </div>
 
+        {docker ? <DockerProvisioningStatus ownedInstanceId={docker.instanceId} checkViaSsh={docker.checkViaSsh} /> : (
         <section className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
           <Card className="pixel-frame">
             {blockingAction?.key === "provisioning.flow" && (
@@ -258,7 +262,7 @@ export function ProvisioningScreen({
               </div>
             </details>
           </Card>
-        </section>
+        </section>)}
       </div>
 
 

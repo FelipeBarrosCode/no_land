@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use noland_runtime::{artifact, engine, session::clean_command, store::Store, PROFILE};
+use noland_runtime::{artifact, engine, session::clean_command, storage, store::Store, PROFILE};
+use std::io::Read;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -15,6 +16,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    Storage {
+        #[command(subcommand)]
+        command: StorageAction,
+    },
     Gui,
     Status {
         #[arg(long)]
@@ -103,6 +108,29 @@ enum Action {
     },
 }
 
+#[derive(Subcommand)]
+enum StorageAction {
+    /// Report candidate roots without creating or migrating a store.
+    Describe {
+        #[arg(long)]
+        app_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist portable identity for an existing runtime registration.
+    Adopt {
+        #[arg(long)]
+        app_id: String,
+        #[arg(long)]
+        install_root: Option<PathBuf>,
+    },
+    /// Register already-restored local files; does not launch or transfer data.
+    Import {
+        #[arg(long, required = true)]
+        json_stdin: bool,
+    },
+}
+
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
@@ -110,8 +138,35 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let store = Store::open()?;
+    let store = if matches!(
+        &cli.command,
+        Action::Status { .. }
+            | Action::Plan { .. }
+            | Action::Storage {
+                command: StorageAction::Describe { .. }
+            }
+    ) {
+        Store::inspect()?
+    } else {
+        Store::open()?
+    };
     match cli.command {
+        Action::Storage { command } => match command {
+            StorageAction::Describe { app_id, .. } => {
+                print_json(&storage::describe(&store, &app_id)?)
+            }
+            StorageAction::Adopt {
+                app_id,
+                install_root,
+            } => print_json(&storage::adopt(&store, &app_id, install_root.as_deref())?),
+            StorageAction::Import { .. } => {
+                let mut bytes = Vec::new();
+                std::io::stdin().take(65537).read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len() <= 65536, "Runtime import request is too large");
+                let request = serde_json::from_slice(&bytes)?;
+                print_json(&storage::import(&store, request)?)
+            }
+        },
         Action::Gui => gui(&store),
         Action::Status { .. } => print_json(&engine::status(&store)?),
         Action::Doctor { .. } => print_json(&engine::doctor(&store)?),
@@ -197,9 +252,11 @@ fn gui(store: &Store) -> Result<()> {
     // Keep this guard alive for the lifetime of the parent-side GTK window.
     let session = noland_runtime::session::Session::discover(store)?;
     session.refresh_authority()?;
-    let status = clean_command("/usr/bin/python3")
+    let mut command = clean_command("/usr/bin/python3");
+    noland_runtime::session::inherit_store_environment(&mut command);
+    let status = command
         .env("HOME", std::env::var("HOME")?)
-        .env("DISPLAY", noland_runtime::DISPLAY)
+        .env("DISPLAY", &session.descriptor.display)
         .env("XAUTHORITY", &session.authority)
         .args(["-c", include_str!("gui.py")])
         .arg(std::env::current_exe()?)

@@ -1,8 +1,14 @@
+use noland_network_contracts::runtime_qualification::{
+    is_sha256, manifest, valid_image, ExecutionBackend,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const LEGACY_POLICY_VERSION: &str = "1";
+pub const CURRENT_POLICY_VERSION: &str = "2";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeedbackProgramState {
     pub schema_version: u32,
@@ -16,6 +22,9 @@ pub struct FeedbackProgramState {
     pub privacy_version: Option<String>,
     pub terms_version: Option<String>,
     pub consented_at: Option<String>,
+    // Written only after the acknowledgement of an explicit v2 acceptance.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub v2_participation_accepted: bool,
     pub optional_context_enabled: bool,
     pub pending_control_action: Option<FeedbackControl>,
     #[serde(default)]
@@ -48,6 +57,7 @@ impl Default for FeedbackProgramState {
             privacy_version: None,
             terms_version: None,
             consented_at: None,
+            v2_participation_accepted: false,
             optional_context_enabled: false,
             pending_control_action: None,
             enrollment_request_id: None,
@@ -74,7 +84,18 @@ pub struct FeedbackControl {
     pub withdraw_after_acknowledgement: bool,
 }
 
+impl FeedbackControl {
+    pub fn is_v2_acceptance(&self) -> bool {
+        self.kind == "accept_v2"
+    }
+}
+
 impl FeedbackProgramState {
+    pub fn current_policy(&self) -> bool {
+        self.privacy_version.as_deref() == Some(CURRENT_POLICY_VERSION)
+            && self.terms_version.as_deref() == Some(CURRENT_POLICY_VERSION)
+    }
+
     pub fn enrolled(&self) -> bool {
         self.schema_version == 1
             && self.enrollment_status == "enrolled"
@@ -87,12 +108,38 @@ impl FeedbackProgramState {
                 .deletion_code_ref
                 .as_deref()
                 .is_some_and(valid_reference)
-            && self.privacy_version.as_deref() == Some("1")
-            && self.terms_version.as_deref() == Some("1")
+            && (self.current_policy()
+                || (self.privacy_version.as_deref() == Some(LEGACY_POLICY_VERSION)
+                    && self.terms_version.as_deref() == Some(LEGACY_POLICY_VERSION)))
             && self
                 .consented_at
                 .as_ref()
                 .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+    }
+
+    pub fn accepted_collection_policy(&self) -> bool {
+        self.enrolled() && (!self.current_policy() || self.v2_participation_accepted)
+    }
+
+    pub fn rental_enrollment(&self) -> bool {
+        self.enabled
+            && self.enrolled()
+            && self.current_policy()
+            && self.v2_participation_accepted
+            && self.credential_ref != self.deletion_code_ref
+            && self.enrollment_request_id.is_none()
+            && self.enrollment_proof_ref.is_none()
+            && self.enrollment_started_at.is_none()
+            && self.receipt_id.is_none()
+            && self.receipt_status.is_none()
+            && self.receipt_token_ref.is_none()
+            && self.pending_control_action.as_ref().is_none_or(|control| {
+                // An optional-context-only change need not wait for the network.
+                control.kind == "consent"
+                    && control.enabled
+                    && !control.withdraw_after_acknowledgement
+                    && control.expected_epoch == self.consent_epoch
+            })
     }
 
     pub fn validated(self) -> Self {
@@ -132,9 +179,11 @@ impl FeedbackProgramState {
                 .any(|r| r.as_deref().is_some_and(|r| !valid_reference(r)))
             || (self.enabled && !self.enrolled())
             || self.pending_control_action.as_ref().is_some_and(|c| {
-                !matches!(c.kind.as_str(), "consent" | "delete")
+                !matches!(c.kind.as_str(), "consent" | "accept_v2" | "delete")
                     || Uuid::parse_str(&c.request_id).is_err()
-                    || (c.expected_epoch == 0 && c.kind != "delete")
+                    || (c.kind != "delete"
+                        && (c.expected_epoch == 0 || c.expected_epoch != self.consent_epoch))
+                    || (c.is_v2_acceptance() && (!c.enabled || !self.enrolled()))
                     || (c.kind == "delete" && (c.enabled || c.optional_context_enabled))
             })
         {
@@ -142,6 +191,10 @@ impl FeedbackProgramState {
         }
         self
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn valid_reference(value: &str) -> bool {
@@ -174,9 +227,91 @@ pub struct EnrollmentRequest {
     pub optional_profile: Value,
 }
 
+/// Exact scope for an advisory lookup. A missing environment stays null, not an inferred digest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeCompatibilityScope {
+    pub execution_backend: ExecutionBackend,
+    pub required_profile_id: String,
+    pub required_profile_hash: String,
+    pub image_digest: Option<String>,
+    pub probe_version: String,
+    pub environment_fingerprint: Option<String>,
+}
+
+impl RuntimeCompatibilityScope {
+    pub fn valid(&self) -> bool {
+        self.required_profile_id == manifest().id
+            && self.probe_version == manifest().probe_version
+            && is_sha256(&self.required_profile_hash)
+            && valid_image(self.execution_backend, self.image_digest.as_deref())
+            && self
+                .environment_fingerprint
+                .as_deref()
+                .is_none_or(is_sha256)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rental_requires_current_explicit_enabled_acceptance_but_not_collection_health() {
+        let mut state = FeedbackProgramState {
+            enrollment_status: "enrolled".into(),
+            enabled: true,
+            installation_id: Some(Uuid::new_v4().to_string()),
+            user_id: Some(Uuid::new_v4().to_string()),
+            credential_ref: Some(format!("secure-store://feedback/{}", Uuid::new_v4())),
+            deletion_code_ref: Some(format!("secure-store://feedback/{}", Uuid::new_v4())),
+            consent_epoch: 1,
+            consented_at: Some("2026-12-02T12:00:00Z".into()),
+            privacy_version: Some("1".into()),
+            terms_version: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(state.accepted_collection_policy());
+        assert!(!state.rental_enrollment());
+        state.privacy_version = Some("2".into());
+        state.terms_version = Some("2".into());
+        assert!(!state.rental_enrollment());
+        state.v2_participation_accepted = true;
+        state.collection_paused = true;
+        assert!(state.rental_enrollment());
+        assert!(serde_json::from_value::<FeedbackProgramState>(
+            serde_json::to_value(&state).unwrap()
+        )
+        .unwrap()
+        .validated()
+        .rental_enrollment());
+        state.enabled = false;
+        assert!(!state.rental_enrollment());
+        state.enabled = true;
+        let mut scope = FeedbackControl {
+            kind: "consent".into(),
+            request_id: Uuid::new_v4().to_string(),
+            expected_epoch: 1,
+            enabled: true,
+            optional_context_enabled: false,
+            withdraw_after_acknowledgement: false,
+        };
+        state.pending_control_action = Some(scope.clone());
+        assert!(state.rental_enrollment());
+        scope.withdraw_after_acknowledgement = true;
+        state.pending_control_action = Some(scope.clone());
+        assert!(!state.rental_enrollment());
+        for kind in ["consent", "delete", "accept_v2"] {
+            scope.kind = kind.into();
+            scope.withdraw_after_acknowledgement = false;
+            scope.enabled = kind == "accept_v2";
+            state.pending_control_action = Some(scope.clone());
+            assert!(!state.rental_enrollment(), "pending {kind}");
+        }
+        state.pending_control_action = None;
+        state.terms_version = Some("1".into());
+        assert!(!state.rental_enrollment());
+    }
+
     #[test]
     fn malformed_or_future_consent_cannot_enable_feedback() {
         for value in [

@@ -280,7 +280,11 @@ mod context {
     use super::*;
     #[derive(Clone)]
     pub struct AppContext { pub(super) state: Arc<Lock<PersistedAppState>>, pub(super) state_store: Arc<Store>, pub(super) feedback: Arc<Feedback> }
-    impl AppContext { ${methods} }
+    impl AppContext {
+        fn invalidate_docker_test_cache(&self, _: &PersistedAppState, _: &PersistedAppState) {}
+        fn invalidate_storage_catalog(&self, _: &PersistedAppState, _: &PersistedAppState) {}
+        ${methods}
+    }
 }
 struct Noop;
 impl Wake for Noop { fn wake(self: Arc<Self>) {} }

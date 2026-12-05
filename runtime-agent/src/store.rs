@@ -13,6 +13,81 @@ use std::{
 pub struct Store {
     pub data: PathBuf,
     pub state: PathBuf,
+    system_images: bool,
+}
+
+/// Resolves both directories together so a legacy application's private home is
+/// not silently replaced by an empty XDG store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorePaths {
+    pub data: PathBuf,
+    pub state: PathBuf,
+}
+
+impl StorePaths {
+    pub fn resolve(home: &Path, data: Option<&Path>, state: Option<&Path>) -> Result<Self> {
+        for path in [Some(home), data, state].into_iter().flatten() {
+            anyhow::ensure!(
+                path.is_absolute()
+                    && !path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "Runtime store paths must be absolute without parent traversal"
+            );
+        }
+        let legacy = Self {
+            data: home.join(".local/share/noland-runtime"),
+            state: home.join(".local/state/noland-runtime"),
+        };
+        let xdg = Self {
+            data: data
+                .map(|p| p.join("noland-runtime"))
+                .unwrap_or_else(|| legacy.data.clone()),
+            state: state
+                .map(|p| p.join("noland-runtime"))
+                .unwrap_or_else(|| legacy.state.clone()),
+        };
+        let mut legacy_present = false;
+        let mut xdg_present = false;
+        for (old, new) in [(&legacy.data, &xdg.data), (&legacy.state, &xdg.state)] {
+            if old != new {
+                legacy_present |= path_present(old)?;
+                xdg_present |= path_present(new)?;
+            }
+        }
+        anyhow::ensure!(
+            !(legacy_present && xdg_present),
+            "STORE_LOCATION_CONFLICT: both legacy and XDG runtime stores exist"
+        );
+        Ok(if legacy_present { legacy } else { xdg })
+    }
+
+    pub fn from_env() -> Result<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is required")?);
+        let data = xdg_path("XDG_DATA_HOME");
+        let state = xdg_path("XDG_STATE_HOME");
+        Self::resolve(&home, data.as_deref(), state.as_deref())
+    }
+}
+
+pub fn xdg_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn path_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "Runtime store must be a directory, not a symlink"
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,15 +121,31 @@ pub struct Progress {
 }
 
 impl Store {
+    /// An explicitly selected store does not borrow the machine's active image.
+    /// Useful when inspecting/importing another store during portability work.
+    pub fn from_paths(paths: StorePaths) -> Self {
+        Self {
+            data: paths.data,
+            state: paths.state,
+            system_images: false,
+        }
+    }
     pub fn open() -> Result<Self> {
-        let home = PathBuf::from(std::env::var("HOME").context("HOME is required")?);
-        anyhow::ensure!(home.is_absolute(), "HOME must be absolute");
-        let store = Self {
-            data: home.join(".local/share/noland-runtime"),
-            state: home.join(".local/state/noland-runtime"),
-        };
+        let store = Self::inspect()?;
         store.init()?;
         Ok(store)
+    }
+    /// Status/describe must not create directories or change permissions.
+    pub fn inspect() -> Result<Self> {
+        let paths = StorePaths::from_env()?;
+        for path in [&paths.data, &paths.state] {
+            path_present(path)?;
+        }
+        Ok(Self {
+            data: paths.data,
+            state: paths.state,
+            system_images: true,
+        })
     }
     pub fn init(&self) -> Result<()> {
         for dir in [
@@ -64,6 +155,8 @@ impl Store {
             self.data.join("apps"),
             self.data.join("cache"),
             self.data.join("app-data"),
+            self.data.join("bindings"),
+            self.data.join("installations"),
         ] {
             private_dir(&dir)?;
         }
@@ -77,7 +170,7 @@ impl Store {
     }
     pub fn activation(&self) -> Result<Activation> {
         let mut activation: Activation = read_or_default(&self.data.join("activation.json"))?;
-        if activation.current.is_none() {
+        if activation.current.is_none() && self.system_images {
             if let Some(system) = system_image()? {
                 activation.current = Some(system.id);
                 activation.previous = system.previous;
@@ -103,7 +196,12 @@ impl Store {
     }
     pub fn apps(&self) -> Result<Vec<App>> {
         let mut apps = Vec::new();
-        for entry in fs::read_dir(self.data.join("apps"))? {
+        let entries = match fs::read_dir(self.data.join("apps")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(apps),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let path = entry?.path();
             if path.extension().and_then(|v| v.to_str()) == Some("json") {
                 apps.push(read_json(&path)?);
@@ -138,7 +236,7 @@ impl Store {
         // Updated system images remain immutable and available for user-level
         // rollback after the global default receipt has advanced.
         let root = Path::new("/opt/noland/runtime/images").join(id);
-        if id.starts_with("ubuntu24-") && protected_system_root(&root) {
+        if self.system_images && id.starts_with("ubuntu24-") && protected_system_root(&root) {
             crate::artifact::validate_root(&root)?;
             return Ok(root);
         }

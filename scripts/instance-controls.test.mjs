@@ -96,6 +96,155 @@ test('storage allocation uses the selected card capacity without rounding above 
   }
   for (const input of ['30', '50', '80']) assert.equal(storage.isValidStorageAllocation(input, 80), true);
   assert.equal(storage.isValidStorageAllocation('30', 29), false);
+  assert.equal(storage.isValidStorageAllocation('31', 80, 32), false);
+  assert.equal(storage.isValidStorageAllocation('32', 80, 32), true);
+});
+
+test('Docker and KVM share the card and confirmation but only submit to their own backend', async () => {
+  const calls = [];
+  const hooks = [];
+  const renderedRentals = [];
+  let openedProvisioning = false;
+  const candidate = (executionBackend, id = 42) => ({ executionBackend, candidateKey: `vast:${executionBackend}:${id}:on-demand`,
+    gpuName: `GPU ${id}`, hourlyPrice: 0.185, gpuRamMb: 8192, reliability: 0.98, availableStorageGb: 200 });
+  const market = { marketId: 'market', storageGb: 100, minimumStorageGb: 32, totalOffers: 25, coverage: { partitions: [] },
+    availableCountries: [{ code: 'BR', offerCount: 3 }, { code: 'US', offerCount: 0 }] };
+  const quote = (storageGb) => ({ quoteId: `quote-${storageGb}`, storageGb, hourlyMicrousd: 185_000 + storageGb,
+    templateHash: 'template', launchMode: 'jupyter' });
+  const selectedCountries = [];
+  let cursor = 0;
+  let resolveRental;
+  let enrollment = 'required';
+  let dockerPage = 1;
+  let pricedStorage = 100;
+  let quoteRequest;
+  let preferredCountry = 'GLOBAL';
+  function useState(initial) {
+    const i = cursor++;
+    if (!(i in hooks)) hooks[i] = initial;
+    return [hooks[i], (next) => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next; }];
+  }
+  const { ServerPickerModal } = compile(read('src/features/servers/ServerPickerModal.tsx'), {
+    react: { useState, useRef: (current) => useState({ current })[0], useMemo: (run) => run(), useEffect(run, deps) {
+      const i = cursor++;
+      if (!hooks[i] || deps.some((value, j) => !Object.is(value, hooks[i].deps[j]))) {
+        hooks[i]?.cleanup?.();
+        hooks[i] = { deps, cleanup: run() };
+      }
+    } },
+    '../../components/ui/Button': { Button: 'button' }, '../../components/ui/Card': { Card: 'article' },
+    '../../components/ui/ModalFrame': { ModalFrame: 'div', ModalBody: 'div' },
+    '../../components/ui/AIPromptHelper': { AIPromptHelper: 'span' },
+    '../../components/ui/Dropdown': { Dropdown: 'dropdown', DropdownOption: 'country-option' },
+    '../../prompts/appPrompts': { APP_PROMPTS: {} },
+    '../../lib/i18n': { translate: (key) => key, translateSource: (text) => text },
+    '../../lib/feedbackModel': { feedbackMachineId: () => null },
+    '../../lib/storageAllocation': storage,
+    '../feedback/MachineFeedback': { MachineFeedback: 'span' },
+    '../feedback/MachineReviewsModal': { MachineReviewsModal: 'div' },
+    '../feedback/FeedbackProgramModal': { FeedbackProgramModal: 'feedback-dialog' },
+    '../feedback/feedbackStore': { useFeedbackStore: (select) => select({ status: { rentalEnrollment: enrollment } }) },
+    '../feedback/useFeedbackSummaries': { useFeedbackSummaries: () => ({ summaries: {} }) },
+    './useDockerTestOffers': {
+      useDockerTestOffers: () => ({ available: true, page: dockerPage, setPage: (next) => { dockerPage = next; }, refresh() {},
+        market: { ...market, page: dockerPage, hasNextPage: dockerPage === 1,
+          offers: [{ hourlyMicrousd: 185_000, offer: candidate('docker', 41 + dockerPage) }] } }),
+      useDockerStorageQuote: (request) => {
+        quoteRequest = request;
+        const matched = request?.storageGb === pricedStorage;
+        return { quote: matched ? quote(pricedStorage) : null, loading: !!request && !matched };
+      },
+    },
+    '../../lib/tauri': { invokeSafe: (command, payload) => {
+      if (command === 'list_market_country_codes') return Promise.resolve(['GB', 'IS', 'US']);
+      calls.push({ command, payload });
+      return new Promise((resolve) => { resolveRental = resolve; });
+    } },
+  }, { window: { addEventListener() {}, removeEventListener() {} } });
+  const render = () => {
+    cursor = 0;
+    return ServerPickerModal({ open: true, offers: [candidate('kvm')],
+      availableCountries: [{ code: 'IS', offerCount: 2 }, { code: 'US', offerCount: 0 }], offersPage: 1,
+      serverPreferences: { dockerTemplateHash: 'template', storageGb: 100, geolocationCountryCode: preferredCountry }, busy: false,
+      onManualLocationSave: async () => {}, onUpdateServerPreferences: async ({ geolocationCountryCode }) => { preferredCountry = geolocationCountryCode; selectedCountries.push(geolocationCountryCode); },
+      onSearchOffers: async (page) => { assert.equal(page, 1); }, onSelectOffer: async (key, disk) => { calls.push({ key, disk }); },
+      onDockerTestRent: (request) => {
+        openedProvisioning = true;
+        void request.then((id) => renderedRentals.push(id));
+      } });
+  };
+  function find(node, predicate) {
+    if (Array.isArray(node)) return node.map((child) => find(child, predicate)).find(Boolean);
+    return predicate(node) ? node : node?.props && find(node.props.children, predicate);
+  }
+  const button = (tree, label) => find(tree, (node) => node?.type === 'button' && node.props.children === label).props;
+  const badge = (tree, label) => find(tree, (node) => node?.type === 'article' &&
+    find(node.props.children, (child) => child?.type === 'span' && child.props.children === label));
+  const review = 'generated.8187bebd12c29bf6';
+  const approve = 'offers.rental.confirm';
+  assert.ok(badge(render(), 'runtime.kvm'));
+  await new Promise(setImmediate);
+  const dropdown = (tree) => find(tree, (node) => node?.type === 'dropdown');
+  assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'IS'));
+  assert.equal(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'US'), undefined);
+  dropdown(render()).props.onValueChange('IS');
+  await new Promise(setImmediate);
+  assert.deepEqual(selectedCountries, ['IS']);
+  button(render(), review).onClick();
+  assert.equal(button(render(), approve).disabled, true);
+  button(render(), approve).onClick();
+  assert.equal(calls.length, 0);
+  button(render(), 'feedback.program.review').onClick();
+  find(render(), (node) => node?.type === 'feedback-dialog').props.onClose();
+  enrollment = 'ready';
+  button(render(), approve).onClick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [{ key: 'vast:kvm:42:on-demand', disk: 100 }]);
+
+  enrollment = 'required';
+  button(render(), 'runtime.docker').onClick();
+  assert.ok(badge(render(), 'runtime.docker'));
+  assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'BR'));
+  assert.equal(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'IS'), undefined);
+  const next = 'generated.6ead5dfdc11ef7da';
+  const previous = 'generated.8af9987aebfb5adf';
+  assert.equal(button(render(), next).disabled, false);
+  button(render(), next).onClick();
+  assert.equal(dockerPage, 2);
+  assert.equal(button(render(), next).disabled, true);
+  assert.equal(button(render(), previous).disabled, false);
+  button(render(), review).onClick();
+  assert.equal(calls.length, 1);
+  const volume = (tree) => find(tree, (node) => node?.type === 'input' && node.props['aria-describedby'] === 'storage-allocation-range').props;
+  assert.equal(volume(render()).min, 32);
+  assert.notEqual(volume(render()).readOnly, true);
+  volume(render()).onChange({ target: { value: '31' } });
+  assert.equal(button(render(), approve).disabled, true);
+  assert.equal(quoteRequest, null);
+  volume(render()).onChange({ target: { value: '150' } });
+  assert.equal(button(render(), approve).disabled, true);
+  assert.equal(quoteRequest.storageGb, 150);
+  assert.equal(quoteRequest.candidateKey, 'vast:docker:43:on-demand');
+  pricedStorage = 150;
+  for (const status of ['required', 'pending', 'unavailable']) {
+    enrollment = status;
+    assert.equal(button(render(), approve).disabled, false, `Docker does not require feedback enrollment: ${status}`);
+    assert.equal(find(render(), (node) => node?.type === 'button' && node.props.children === 'feedback.program.review'), undefined);
+  }
+  const confirm = button(render(), approve);
+  assert.equal(confirm.disabled, false);
+  confirm.onClick();
+  confirm.onClick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].command, 'rent_docker_test_offer');
+  assert.equal(calls[1].payload.quoteId, 'quote-150');
+  assert.equal(calls[1].payload.candidateKey, 'vast:docker:43:on-demand');
+  assert.equal(calls[1].payload.storageGb, undefined); // Native approval, not a client-supplied paid override.
+  assert.equal(openedProvisioning, true, 'open provisioning before the paid request settles');
+  assert.deepEqual(renderedRentals, []);
+  resolveRental('81');
+  await new Promise(setImmediate);
+  assert.deepEqual(renderedRentals, ['81']);
 });
 
 function terminalHarness(open) {
@@ -220,23 +369,159 @@ test('rental inventory maps every Vast row without a readiness filter', () => {
   assert.doesNotMatch(command, /\binstances\.(?:retain|remove|pop|truncate)\(/);
 });
 
-test('stopped and exited rentals can be removed but not used for remote actions', () => {
+test('stopped and unqualified rentals keep safe management actions but cannot launch', () => {
   const { InstanceCardActions } = compile(read('src/features/shared-storage-manager/InstanceCardActions.tsx'), {
     react: { useState: (initial) => [initial, () => {}] },
-    '../../lib/i18n': { useLocalization: () => ({ t: (key) => key }), translate: (key) => key },
+    '../../lib/i18n': { useLocalization: () => ({ t: (key) => key }), translate: (key) => key, translateSource: (text) => text },
     '../../components/ui/Button': { Button: 'button' },
     '../../components/ui/SpriteIcon': { SpriteIcon: 'icon' },
     '../../store/appStore': { useAppStore: (select) => select({ destroyingInstanceId: null }) },
     '../feedback/DestroyFeedbackConfirmation': { DestroyFeedbackConfirmation: 'confirm' },
   });
   for (const status of ['stopped', 'exited', 'running']) {
-    const row = InstanceCardActions({ instance: { instanceId: 1, status } });
-    const buttons = row.props.children.slice(0, 3).flatMap((group) => group.props.children);
+    const row = InstanceCardActions({ instance: { instanceId: 1, status, executionBackend: 'kvm' } });
+    const buttons = row.props.children.filter((group) => group?.type === 'div').flatMap((group) => group.props.children);
     assert.equal(buttons.length, 7);
     for (const button of buttons.slice(0, -1)) {
       assert.equal(button.props.disabled, status !== 'running', status);
     }
     assert.equal(buttons.at(-1).props.disabled, false, 'Destroy remains available for the rental');
+  }
+  const resumed = [];
+  const synced = [];
+  const docker = InstanceCardActions({ instance: { instanceId: 2, status: 'running', executionBackend: 'docker' },
+    onProvisioning: (id) => resumed.push(id), onSyncStorage: (id) => synced.push(id) });
+  const dockerActions = docker.props.children.filter((group) => group?.type === 'div').flatMap((group) => group.props.children);
+  assert.deepEqual(Array.from(dockerActions, (action) => !!action.props.disabled), [false, true, false, false, false, false, false]);
+  dockerActions[0].props.onClick();
+  dockerActions[3].props.onClick();
+  assert.deepEqual(resumed, [2]);
+  assert.deepEqual(synced, [2]);
+});
+
+test('Docker startup waits for the owned container and provider SSH metadata', () => {
+  const { dockerStartupState } = compile(read('src/features/provisioning/DockerProvisioningStatus.tsx'), {
+    '../../components/ui/Card': {}, '../../lib/backend': {}, '../../lib/i18n': {}, '../../lib/tauri': {}, './dockerProvisioning': {},
+    '../../components/ui/Button': {}, '../../components/ui/BlockingLoaderOverlay': {},
+    '../../components/ui/ModalFrame': {}, '../../store/appStore': {},
+  });
+  const rental = { executionBackend: 'docker', status: 'running', sshHost: 'provider-host', sshPort: 2222 };
+  assert.equal(dockerStartupState(undefined), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, status: 'loading' }), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, sshPort: 0 }), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, executionBackend: null }), 'waiting');
+  assert.equal(dockerStartupState({ ...rental, executionBackend: 'kvm' }), 'unconfirmed');
+  assert.equal(dockerStartupState({ ...rental, status: 'exited' }), 'stopped');
+  assert.equal(dockerStartupState(rental), 'available');
+});
+
+test('Docker export shows unmapped apps and submits only available apps through fresh browsing', async () => {
+  const entries = [
+    { path: '/apps/desktop:game', parentPath: '/', name: 'Game', isDir: false },
+    { path: '/apps/desktop:firefox', parentPath: '/', name: 'Firefox', isDir: false,
+      uploadUnavailableReason: 'Installation paths need mapping' },
+  ];
+  let index = 0;
+  const states = [false, ['/apps/desktop:game'], {}, null];
+  const { SharedStorageExportModal } = compile(read('src/features/shared-storage-manager/SharedStorageExportModal.tsx'), {
+    react: {
+      useState: () => [states[index++], () => {}],
+      useEffect() {},
+      useMemo: (fn) => fn(),
+    },
+    '../../lib/i18n': { translate: (key) => key, translateSource: (text) => text },
+    '../../components/ui/Button': { Button: 'button' },
+    '../../components/ui/ModalFrame': { ModalFrame: 'modal', ModalBody: 'body' },
+    '../../components/ui/BlockingLoaderOverlay': { BlockingLoaderOverlay: 'loader' },
+    './StorageDeleteAction': { StorageDeleteAction: 'delete-action' },
+    './StorageBrowseStatus': { StorageBrowseStatus: 'browse-status' },
+    './useStorageBrowse': { useStorageBrowse: () => ({
+      entries, snapshot: { scope: 'docker', freshness: 'fresh' },
+      refreshing: false, preparingHelper: false, error: null, reload() {}, prepareHelper() {},
+    }) },
+  });
+  const calls = [];
+  const tree = SharedStorageExportModal({
+    open: true, busy: false, instanceId: 1, syncBeforeUpload: true,
+    onConfirmExport: async (...args) => calls.push(args),
+    onLoadObjects: async () => entries, onClose() {},
+  });
+  const nodes = [];
+  function visit(node) {
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (!node?.props) return;
+    nodes.push(node);
+    visit(node.props.children);
+  }
+  visit(tree);
+  const checkboxes = nodes.filter((node) => node.type === 'input');
+  assert.equal(checkboxes.length, 2);
+  assert.equal(checkboxes.find((node) => node.props['aria-label'] === 'Game').props.disabled, false);
+  assert.equal(checkboxes.find((node) => node.props['aria-label'] === 'Firefox').props.disabled, true);
+  assert.equal(nodes.some((node) => node.type === 'select'), false);
+  const submit = nodes.find((node) => node.type === 'button' &&
+    node.props.loadingText === 'storage.games.upload…');
+  assert.equal(submit.props.disabled, false);
+  await submit.props.onClick();
+  assert.equal(calls[0].length, 1);
+  assert.deepEqual(Array.from(calls[0][0]), ['/apps/desktop:game']);
+});
+
+test('Docker provisioning shows allocation and job progress in a dismissible spinner modal', () => {
+  const source = read('src/features/provisioning/DockerProvisioningStatus.tsx');
+  const names = ['verifyRental', 'waitForSsh', 'prepareContainer', 'installCompatibilityRuntime', 'prepareNvidia', 'uploadSunshine', 'installSunshine', 'uploadRelay', 'installRelay',
+    'configureDesktop', 'startSunshine', 'installDefaultApps', 'startRelay', 'pairMoonlight', 'complete'];
+  function render({ allocation = null, job, error, dismissed = false } = {}) {
+    let stateIndex = 0;
+    const { DockerProvisioningStatus } = compile(source, {
+      react: { useEffect() {}, useState: (initial) => [stateIndex++ === 0 ? dismissed : typeof initial === 'function' ? initial() : initial, () => {}] },
+      '../../components/ui/Card': { Card: 'card' }, '../../components/ui/Button': { Button: 'button' },
+      '../../components/ui/ModalFrame': { ModalFrame: 'modal', ModalBody: 'body' },
+      '../../components/ui/BlockingLoaderOverlay': { BlockingLoaderOverlay: 'loader' },
+      '../../store/appStore': { useAppStore: (select) => select({ rentedInstances: [], appState: { credentials: {} } }) },
+      '../../lib/i18n': { translate: (key) => key, translateSource: (text) => text },
+      './dockerProvisioning': {
+        dockerJobActive: (value) => ['running', 'stopRequested'].includes(value?.status),
+        useDockerProvisioning: (select) => select({ allocation, jobs: job ? { 42: job } : {}, errors: { 42: error }, inventoryErrors: {}, requesting: {} }),
+      },
+    });
+    const nodes = [];
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (node?.props) { nodes.push(node); visit(node.props.children); }
+    }
+    visit(DockerProvisioningStatus({ ownedInstanceId: allocation ? undefined : '42', checkViaSsh: true }));
+    return nodes;
+  }
+  for (const [index, name] of names.entries()) {
+    for (const failed of [false, true]) {
+      const nodes = render({ job: { status: failed ? 'failed' : 'running', stage: name,
+        completedStages: names.slice(0, index), operationId: 'op', updatedAt: new Date().toISOString() } });
+      const rows = nodes.filter((node) => node.type === 'li');
+      assert.deepEqual(rows.map((row) => row.props['data-stage']), names);
+      assert.deepEqual(rows.map((row) => row.props['data-status']), names.map((_, i) =>
+        i < index ? 'completed' : i === index ? (failed ? 'failed' : 'current') : 'pending'));
+      assert.equal(nodes.some((node) => node.props.children === 'provisioning.docker.installComplete'), false);
+      assert.equal(nodes.some((node) => node.type === 'modal'), !failed);
+      const loader = nodes.find((node) => node.type === 'loader');
+      if (!failed) assert.equal(loader.props.action.stage, name);
+    }
+  }
+  const success = render({ job: { status: 'succeeded', stage: 'complete', completedStages: names, updatedAt: new Date().toISOString() } });
+  assert.ok(success.filter((node) => node.type === 'li').every((row) => row.props['data-status'] === 'completed'));
+  assert.ok(success.some((node) => node.props.children === 'provisioning.docker.installComplete'));
+  assert.equal(success.some((node) => node.type === 'modal'), false);
+  const allocation = render({ allocation: { phase: 'allocating' } });
+  assert.equal(allocation.find((node) => node.type === 'loader').props.action.mode, 'indeterminate');
+  assert.equal(render({ allocation: { phase: 'allocating' }, dismissed: true }).some((node) => node.type === 'modal'), false);
+  assert.equal(render({ error: 'read failed' }).some((node) => node.type === 'modal'), false);
+  assert.doesNotMatch(source, /runtime\.docker\.unqualified/);
+  const keys = [...source.matchAll(/"(provisioning\.docker\.[^"]+)"/g)].map((match) => match[1]);
+  for (const locale of ['en-US', 'pt-BR', 'es', 'fr', 'de', 'it', 'ja', 'ko', 'zh-CN']) {
+    const labels = JSON.parse(read(`src/locales/${locale}.json`));
+    for (const key of keys) assert.ok(labels[key], `${locale}: ${key}`);
+    assert.doesNotMatch(labels['provisioning.docker.installComplete'], /video|stream|stopped|not wired|test/i);
+    assert.match(labels['provisioning.docker.installComplete'], /QUIC.*authenticated.*pairing completed.*app list/);
   }
 });
 

@@ -1,6 +1,7 @@
 // Native owns persistence and credentials; these are read-only frontend mirrors.
 export interface FeedbackControl {
-  kind: "consent" | "delete";
+  kind: "consent" | "accept_v2" | "delete";
+  withdrawAfterAcknowledgement?: boolean;
   requestId: string;
   expectedEpoch: number;
   enabled: boolean;
@@ -19,6 +20,7 @@ export interface FeedbackProgramState {
   privacyVersion: string | null;
   termsVersion: string | null;
   consentedAt: string | null;
+  v2ParticipationAccepted: boolean;
   optionalContextEnabled: boolean;
   pendingControlAction: FeedbackControl | null;
   enrollmentRequestId: string | null;
@@ -35,10 +37,11 @@ export interface FeedbackProgramStatus extends FeedbackProgramState {
   supported: boolean;
   statusMessage: string | null;
   pendingSessions: number;
+  rentalEnrollment: "required" | "pending" | "unavailable" | "ready" | null;
 }
 
 export interface FeedbackProgramDocument {
-  schemaVersion: 1;
+  schemaVersion: 2;
   available: boolean;
   collectionPaused: boolean;
   privacyVersion: string;

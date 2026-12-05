@@ -5,7 +5,29 @@ use serde::{Deserialize, Serialize};
 pub struct LaunchLibraryResponse {
     pub instance_id: u64,
     pub launch_pc_available: bool,
+    pub cloud_catalog_state: LaunchCloudCatalogState,
+    #[serde(default)]
+    pub catalog_read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_unavailable_reason: Option<String>,
     pub items: Vec<LaunchLibraryItem>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchCloudCatalogState {
+    NotChecked,
+    Available,
+    Empty,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchTargetState {
+    Verified,
+    Missing,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -15,6 +37,7 @@ pub struct LaunchLibraryItem {
     pub display_name: String,
     pub aliases: Vec<String>,
     pub installed: bool,
+    pub target_state: LaunchTargetState,
     pub in_shared_storage: bool,
     pub latest_bundle_id: Option<String>,
     pub source_labels: Vec<String>,

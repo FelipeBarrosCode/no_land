@@ -534,6 +534,9 @@ async fn ensure_network_agent_for_stream(context: &AppContext, instance_id: u64)
 
 async fn start_network_monitor(app: &AppHandle, target_host: String, host_id: &str) {
     let state = app.state::<AppContext>().load_state().await;
+    if persisted_docker_host(&state, host_id) {
+        return;
+    }
     let instance_id = resolve_instance_id_for_embedded_host(&state, host_id);
     let monitor = app.state::<NetworkMonitor>().inner().clone();
     if let Err(error) = monitor
@@ -554,6 +557,16 @@ async fn stop_active_stream_if_needed(
     app: &AppHandle,
     moonlight: &MoonlightManager,
 ) -> Result<(), FrontendError> {
+    cancel_docker_play(None);
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
+    stop_active_stream_locked(app, moonlight).await
+}
+
+// Caller holds DOCKER_PLAY_LOCK; never reacquire it from cleanup/reconnect.
+async fn stop_active_stream_locked(
+    app: &AppHandle,
+    moonlight: &MoonlightManager,
+) -> Result<(), FrontendError> {
     stop_network_monitor(app).await;
     let state = moonlight
         .runtime
@@ -561,15 +574,13 @@ async fn stop_active_stream_if_needed(
         .await
         .map_err(moonlight_frontend_error)?;
 
-    if matches!(state, SessionState::Idle) {
-        return Ok(());
+    if !matches!(state, SessionState::Idle) {
+        moonlight
+            .runtime
+            .stop()
+            .await
+            .map_err(moonlight_frontend_error)?;
     }
-
-    moonlight
-        .runtime
-        .stop()
-        .await
-        .map_err(moonlight_frontend_error)?;
     moonlight
         .runtime
         .detach_surface()
@@ -580,6 +591,7 @@ async fn stop_active_stream_if_needed(
         *active_preferences = None;
     }
     close_stream_window(app).map_err(moonlight_frontend_error)?;
+    stop_tracked_docker_relay().await;
     Ok(())
 }
 
@@ -639,6 +651,30 @@ fn resolve_instance_id_for_embedded_host(state: &PersistedAppState, host_id: &st
         .or_else(|| parse_instance_id_from_embedded_host_id(host_id))
 }
 
+fn persisted_docker_host(state: &PersistedAppState, host_id: &str) -> bool {
+    resolve_instance_id_for_embedded_host(state, host_id).is_some_and(|instance_id| {
+        state.provisioned_servers.iter().any(|server| {
+            server.instance_id == instance_id
+                && server.execution_backend
+                    == Some(crate::models::app_state::ExecutionBackend::Docker)
+        })
+    })
+}
+
+async fn docker_play_instance(context: &AppContext, instance_id: u64) -> AppResult<bool> {
+    let state = context.load_state().await;
+    match state
+        .provisioned_servers
+        .iter()
+        .find(|server| server.instance_id == instance_id)
+        .and_then(|server| server.execution_backend)
+    {
+        Some(crate::models::app_state::ExecutionBackend::Docker) => Ok(true),
+        Some(crate::models::app_state::ExecutionBackend::Kvm) => Ok(false),
+        None => crate::services::docker_play::is_docker(context, instance_id).await,
+    }
+}
+
 fn stream_start_error_is_repairable(error: &crate::moonlight::domain::MoonlightError) -> bool {
     matches!(
         error,
@@ -654,6 +690,9 @@ async fn repair_stream_connection_after_failure(
     failure: &str,
 ) -> AppResult<bool> {
     let state = context.load_state().await;
+    if persisted_docker_host(&state, host_id) {
+        return Ok(false);
+    }
     let Some(instance_id) = resolve_instance_id_for_embedded_host(&state, host_id) else {
         return Ok(false);
     };
@@ -676,7 +715,7 @@ async fn repair_stream_connection_after_failure(
             warn!(instance_id, %error, "SSH preparation unavailable during stream repair; trying tunnel control");
         }
     }
-    ConnectionManager::repair(context, instance_id).await?;
+    Box::pin(ConnectionManager::repair(context, instance_id)).await?;
     Ok(true)
 }
 
@@ -684,9 +723,60 @@ async fn start_runtime_with_connection_repair(
     context: &AppContext,
     moonlight: &MoonlightManager,
     host_id: &str,
-    request: NativeStartRequest,
+    mut request: NativeStartRequest,
+    transport_profile: crate::moonlight::runtime::StreamTransportProfile,
 ) -> Result<(), FrontendError> {
-    let instance_id = resolve_instance_id_for_embedded_host(&context.load_state().await, host_id);
+    let state = context.load_state().await;
+    if persisted_docker_host(&state, host_id)
+        || matches!(
+            &transport_profile,
+            crate::moonlight::runtime::StreamTransportProfile::DockerQuic(_)
+        )
+    {
+        if !persisted_docker_host(&state, host_id) {
+            return Err(AppError::InvalidInput(
+                "Docker host backend changed during stream preparation".into(),
+            )
+            .into());
+        }
+        // Never let Sunshine's advertised public RTSP authority escape the relay.
+        let address = request
+            .host_address
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .filter(|address| address.is_loopback())
+            .ok_or_else(|| {
+                AppError::InvalidInput("Docker streaming requires a relay loopback address".into())
+            })?;
+        if let Some(session_url) = request.session_url.as_mut() {
+            let (scheme, rest) = session_url
+                .split_once("://")
+                .filter(|(scheme, _)| matches!(*scheme, "rtsp" | "rtspenc"))
+                .ok_or_else(|| AppError::InvalidInput("Invalid Docker RTSP session URL".into()))?;
+            let suffix = rest
+                .find(['/', '?', '#'])
+                .map(|index| &rest[index..])
+                .unwrap_or("");
+            *session_url = format!("{scheme}://{address}:48010{suffix}");
+        }
+        request.feedback_frames_allowed = None;
+        // Docker has no WireGuard connection, repair worker, or microphone owner.
+        if !matches!(
+            &transport_profile,
+            crate::moonlight::runtime::StreamTransportProfile::DockerQuic(_)
+        ) {
+            return Err(AppError::InvalidInput(
+                "Docker streaming requires a fresh authenticated transport profile".into(),
+            )
+            .into());
+        }
+        return moonlight
+            .runtime
+            .start_with_transport(request, transport_profile)
+            .await
+            .map_err(moonlight_frontend_error);
+    }
+    let instance_id = resolve_instance_id_for_embedded_host(&state, host_id);
     if let Some(instance_id) = instance_id {
         if let Ok(mut active_instance) = moonlight.active_stream_instance_id.lock() {
             *active_instance = Some(instance_id);
@@ -708,16 +798,19 @@ async fn start_runtime_with_connection_repair(
         Err(error) => error,
     };
 
-    let repaired =
-        repair_stream_connection_after_failure(context, host_id, &first_error.to_string())
-            .await
-            .map_err(|repair_error| {
-                context.set_stream_network_active(false);
-                clear_active_stream_instance(moonlight, instance_id);
-                AppError::Command(format!(
+    let repaired = Box::pin(repair_stream_connection_after_failure(
+        context,
+        host_id,
+        &first_error.to_string(),
+    ))
+    .await
+    .map_err(|repair_error| {
+        context.set_stream_network_active(false);
+        clear_active_stream_instance(moonlight, instance_id);
+        AppError::Command(format!(
             "Stream startup failed ({first_error}); connection repair also failed: {repair_error}"
         ))
-            })?;
+    })?;
     if !repaired {
         context.set_stream_network_active(false);
         clear_active_stream_instance(moonlight, instance_id);
@@ -787,6 +880,7 @@ fn schedule_failed_start_repair(
             return;
         }
 
+        let _serial = DOCKER_PLAY_LOCK.lock().await;
         // A manual close clears the active instance before stopping. Never
         // resurrect a stream the user intentionally closed.
         let still_requested = active_stream_instance_id
@@ -797,11 +891,11 @@ fn schedule_failed_start_repair(
             return;
         }
 
-        if let Err(error) = repair_stream_connection_after_failure(
+        if let Err(error) = Box::pin(repair_stream_connection_after_failure(
             &context,
             &host_id,
             "stream did not reach the streaming state",
-        )
+        ))
         .await
         {
             warn!(instance_id, %error, "one-shot failed-start connection repair did not complete");
@@ -1335,6 +1429,9 @@ async fn feedback_frame_permission(
     host_id: &str,
 ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
     let state = context.load_state().await;
+    if persisted_docker_host(&state, host_id) {
+        return None;
+    }
     let instance = resolve_instance_id_for_embedded_host(&state, host_id)?;
     context
         .feedback
@@ -1470,6 +1567,9 @@ async fn schedule_microphone_for_game_stream(
     moonlight: &MoonlightManager,
     host_id: &str,
 ) {
+    if persisted_docker_host(&context.load_state().await, host_id) {
+        return;
+    }
     let instance_id = MicPassthroughService::instance_id_for_game_stream(context, host_id).await;
     let previous_instance_id =
         moonlight
@@ -1533,6 +1633,8 @@ async fn prepare_performance_overlay(
     host_id: &str,
     preferences: &mut StreamPreferences,
 ) -> Result<(), FrontendError> {
+    // This is a local renderer preference only, including for Docker. Do not
+    // attach VM observers or remote performance agents here.
     let default_enabled = context
         .state
         .read()
@@ -1606,26 +1708,69 @@ async fn start_embedded_stream_for_host(
     moonlight: &MoonlightManager,
     host_id: String,
     app_id: u32,
+    launch_input: Option<&MoonlightStartStreamInput>,
+    transport_profile: crate::moonlight::runtime::StreamTransportProfile,
 ) -> Result<MoonlightStartStreamResponse, FrontendError> {
-    ensure_embedded_identity_ready_for_explicit_action(context, moonlight)
-        .await
-        .map_err(moonlight_frontend_error)?;
+    let docker = matches!(
+        &transport_profile,
+        crate::moonlight::runtime::StreamTransportProfile::DockerQuic(_)
+    ) || persisted_docker_host(&context.load_state().await, &host_id);
+    if docker {
+        let configuration = moonlight
+            .repository
+            .snapshot()
+            .map_err(moonlight_frontend_error)?;
+        let host = configuration
+            .hosts
+            .get(&host_id)
+            .ok_or_else(|| AppError::InvalidInput("Prepared Docker host is missing".into()))?;
+        let address = crate::moonlight::domain::select_active_address(host, None)
+            .map_err(moonlight_frontend_error)?
+            .address;
+        if !address
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+        {
+            return Err(AppError::InvalidInput(
+                "Docker launch must use the prepared relay loopback host".into(),
+            )
+            .into());
+        }
+    }
+    if !docker {
+        ensure_embedded_identity_ready_for_explicit_action(context, moonlight)
+            .await
+            .map_err(moonlight_frontend_error)?;
+    }
     let client = ReqwestGameStreamHttpClient::new(moonlight.secret_store.clone())
         .map_err(moonlight_frontend_error)?;
-    let mut prepared = match moonlight_launch::start_stream_request(
-        moonlight.repository.as_ref(),
-        moonlight.secret_store.as_ref(),
-        &client,
-        &host_id,
-        app_id,
-        None,
-        false,
-    )
-    .await
-    {
+    let prepared_result = if docker {
+        crate::services::docker_play::prepare_stream_start(
+            moonlight,
+            &host_id,
+            app_id,
+            launch_input.and_then(|input| input.session_preferences.as_ref()),
+            launch_input.is_some_and(|input| input.replace_existing),
+            None,
+        )
+        .await
+    } else {
+        moonlight_launch::start_stream_request(
+            moonlight.repository.as_ref(),
+            moonlight.secret_store.as_ref(),
+            &client,
+            &host_id,
+            app_id,
+            launch_input.and_then(|input| input.session_preferences.as_ref()),
+            launch_input.is_some_and(|input| input.replace_existing),
+        )
+        .await
+    };
+    let mut prepared = match prepared_result {
         Ok(prepared) => prepared,
         Err(error)
-            if parse_instance_id_from_embedded_host_id(&host_id).is_some()
+            if !docker
+                && parse_instance_id_from_embedded_host_id(&host_id).is_some()
                 && is_missing_embedded_host_error(&error, &host_id) =>
         {
             let instance_id = parse_instance_id_from_embedded_host_id(&host_id)
@@ -1655,10 +1800,13 @@ async fn start_embedded_stream_for_host(
             .await
             .map_err(moonlight_frontend_error)?
         }
-        Err(error) if stream_start_error_is_repairable(&error) => {
-            let repaired =
-                repair_stream_connection_after_failure(context, &host_id, &error.to_string())
-                    .await?;
+        Err(error) if !docker && stream_start_error_is_repairable(&error) => {
+            let repaired = Box::pin(repair_stream_connection_after_failure(
+                context,
+                &host_id,
+                &error.to_string(),
+            ))
+            .await?;
             if !repaired {
                 return Err(moonlight_frontend_error(error));
             }
@@ -1707,6 +1855,24 @@ async fn start_embedded_stream_for_host(
         &prepared.host_address,
     )
     .map_err(moonlight_frontend_error)?;
+    if docker {
+        // Capture this Play's token, not the global slot: an old window event
+        // must never cancel a later Play generation.
+        let cancelled = DOCKER_PLAY_ACTIVE
+            .lock()
+            .ok()
+            .and_then(|active| active.as_ref().map(|active| active.cancelled.clone()));
+        if let Some(cancelled) = cancelled {
+            stream_window.on_window_event(move |event| {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                ) {
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+    }
     info!("Moonlight native stream window created or reused");
     set_native_stream_input_debug_overlay_enabled(
         app.state::<AppContext>()
@@ -1740,7 +1906,7 @@ async fn start_embedded_stream_for_host(
         *active_preferences = Some(prepared.preferences.clone());
     }
 
-    if let Err(error) = start_runtime_with_connection_repair(
+    if let Err(error) = Box::pin(start_runtime_with_connection_repair(
         context,
         moonlight,
         &host_id,
@@ -1759,7 +1925,8 @@ async fn start_embedded_stream_for_host(
             remote_input_iv: prepared.remote_input_iv,
             session_generation: 0,
         },
-    )
+        transport_profile,
+    ))
     .await
     {
         context.set_stream_network_active(false);
@@ -1947,13 +2114,21 @@ pub async fn set_os_location(
     Ok(next_state)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferSearchPage {
+    pub(crate) offers: Vec<OfferCandidate>,
+    coverage: crate::services::vast_api::OfferSearchCoverage,
+    has_next_page: bool,
+}
+
 #[tauri::command]
 pub async fn search_offers(
     limit: Option<usize>,
     page: Option<usize>,
     page_size: Option<usize>,
     context: State<'_, AppContext>,
-) -> Result<Vec<crate::models::app_state::OfferCandidate>, FrontendError> {
+) -> Result<OfferSearchPage, FrontendError> {
     let state_snapshot = context.state.read().await.clone();
     if state_snapshot.credentials.vast_api_key.trim().is_empty() {
         return Err(AppError::InvalidInput(
@@ -2000,8 +2175,8 @@ pub async fn search_offers(
             Some(country_code.as_str())
         };
 
-    let offers = vast
-        .search_offers(
+    let search = vast
+        .search_offers_with_coverage(
             state_snapshot.server_preferences.min_reliability,
             fetch_limit,
             state_snapshot.server_preferences.storage_gb,
@@ -2009,13 +2184,19 @@ pub async fn search_offers(
             state_snapshot.server_preferences.require_verified,
             state_snapshot.server_preferences.require_datacenter,
             state_snapshot.server_preferences.require_avx,
+            crate::models::app_state::ExecutionBackend::Kvm,
         )
         .await?;
+    if context.load_state().await.credentials.vast_api_key
+        != state_snapshot.credentials.vast_api_key
+    {
+        return Err(AppError::Cancelled.into());
+    }
 
     let selector = OfferSelector {
         scoring: context.config.scoring.clone(),
     };
-    let ranked = selector.rank_offers(offers, &state_snapshot.location);
+    let ranked = selector.rank_offers(search.offers, &state_snapshot.location);
 
     let filtered: Vec<_> = ranked
         .into_iter()
@@ -2040,10 +2221,101 @@ pub async fn search_offers(
         })
         .await?;
 
-    Ok(paged)
+    Ok(OfferSearchPage {
+        offers: paged,
+        coverage: search.coverage,
+        has_next_page: filtered.len() > page_start.saturating_add(requested_page_size),
+    })
 }
 
-fn offer_matches_server_preferences(
+#[tauri::command]
+pub(crate) async fn search_docker_test_offers(
+    page: Option<usize>,
+    page_size: Option<usize>,
+    refresh: Option<bool>,
+    context: State<'_, AppContext>,
+) -> Result<Option<crate::services::docker_test_rental::TestOffers>, FrontendError> {
+    crate::services::docker_test_rental::search(
+        context.inner(),
+        page.unwrap_or(1),
+        page_size.unwrap_or(9).clamp(1, 100),
+        refresh.unwrap_or(false),
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(crate) async fn quote_docker_test_offer(
+    market_id: uuid::Uuid,
+    candidate_key: String,
+    storage_gb: u32,
+    context: State<'_, AppContext>,
+) -> Result<crate::services::docker_test_rental::RentalQuote, FrontendError> {
+    crate::services::docker_test_rental::quote_offer(
+        context.inner(),
+        market_id,
+        &candidate_key,
+        storage_gb,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(crate) async fn prepare_docker_container(
+    app: AppHandle,
+    instance_id: String,
+    action: Option<crate::services::docker_provisioning::jobs::Action>,
+    operation_id: Option<String>,
+    context: State<'_, AppContext>,
+) -> Result<crate::services::docker_provisioning::jobs::Snapshot, FrontendError> {
+    let id = instance_id
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| AppError::InvalidInput("Invalid Docker rental ID".into()))?;
+    crate::services::docker_provisioning::jobs::command(
+        app,
+        context.inner().clone(),
+        id,
+        action.unwrap_or(crate::services::docker_provisioning::jobs::Action::Status),
+        operation_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(crate) fn list_market_country_codes() -> Vec<&'static str> {
+    crate::services::location::market_country_codes().collect()
+}
+
+#[tauri::command]
+pub(crate) async fn rent_docker_test_offer(
+    app: AppHandle,
+    quote_id: uuid::Uuid,
+    candidate_key: String,
+    context: State<'_, AppContext>,
+) -> Result<String, FrontendError> {
+    let provider_key = context.load_state().await.credentials.vast_api_key;
+    let instance_id =
+        crate::services::docker_test_rental::rent(context.inner(), quote_id, &candidate_key)
+            .await?;
+    if let Ok(id) = instance_id.parse::<u64>() {
+        crate::services::docker_provisioning::jobs::after_rental(
+            app,
+            context.inner().clone(),
+            id,
+            &provider_key,
+        )
+        .await;
+    }
+    // Setup admission failure never turns a confirmed paid allocation into a retryable rental.
+    Ok(instance_id)
+}
+
+pub(crate) fn offer_matches_server_preferences(
     offer: &OfferCandidate,
     preferences: &ServerPreferences,
 ) -> bool {
@@ -2152,7 +2424,8 @@ pub async fn list_available_offer_countries(
 
 #[tauri::command]
 pub async fn select_offer(
-    offer_id: u64,
+    offer_id: Option<u64>,
+    candidate_key: Option<String>,
     storage_gb: u32,
     context: State<'_, AppContext>,
 ) -> Result<PersistedAppState, FrontendError> {
@@ -2162,7 +2435,11 @@ pub async fn select_offer(
 
     let selected = {
         let cache = context.offer_cache.read().await;
-        cache.iter().find(|offer| offer.id == offer_id).cloned()
+        let mut offers = cache.iter().filter(|offer| match candidate_key.as_deref() {
+            Some(key) => offer.candidate_key() == key && offer_id.is_none_or(|id| offer.id == id),
+            None => offer_id == Some(offer.id),
+        });
+        offers.next().filter(|_| offers.next().is_none()).cloned()
     }
     .ok_or_else(|| {
         AppError::NotFound(
@@ -2170,6 +2447,7 @@ pub async fn select_offer(
         )
     })?;
 
+    crate::services::runtime_backend::require_new_rental(selected.execution_backend)?;
     if storage_gb > selected.available_storage_gb.min(10000) {
         return Err(AppError::InvalidInput(format!(
             "Storage must be between 30GB and {}GB for this offer",
@@ -2218,6 +2496,16 @@ pub async fn start_play_flow(
         .into());
     }
 
+    let snapshot = context.load_state().await;
+    if let Some(attempt) = &snapshot.pending_provider_creation {
+        crate::services::provider_creation::require_kvm_recovery(attempt)?;
+    } else if let Some(offer) = &snapshot.selected_offer {
+        crate::services::runtime_backend::require_new_rental(offer.execution_backend)?;
+        context
+            .feedback
+            .require_rental_enrollment(context.inner(), offer.execution_backend)
+            .await?;
+    }
     stop_active_stream_if_needed(&app, moonlight.inner()).await?;
     OrchestrationService::start_play_flow(app, context.inner().clone()).await?;
     Ok(())
@@ -2436,6 +2724,7 @@ pub async fn start_play_existing_instance(
     app: AppHandle,
     instance_id: u64,
 ) -> Result<String, FrontendError> {
+    // Heap boundaries limit nested debug async poll frames instead of growing thread stacks.
     #[cfg(target_os = "windows")]
     {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -2447,12 +2736,12 @@ pub async fn start_play_existing_instance(
                 let result = tauri::async_runtime::block_on(async {
                     let context = worker_app.state::<AppContext>();
                     let moonlight = worker_app.state::<MoonlightManager>();
-                    start_launch_pc_for_instance(
+                    Box::pin(start_launch_pc_for_instance(
                         &worker_app,
                         instance_id,
                         context.inner(),
                         moonlight.inner(),
-                    )
+                    ))
                     .await
                 });
                 let _ = sender.send(result);
@@ -2476,7 +2765,712 @@ pub async fn start_play_existing_instance(
     {
         let context = app.state::<AppContext>();
         let moonlight = app.state::<MoonlightManager>();
-        start_launch_pc_for_instance(&app, instance_id, context.inner(), moonlight.inner()).await
+        Box::pin(start_launch_pc_for_instance(
+            &app,
+            instance_id,
+            context.inner(),
+            moonlight.inner(),
+        ))
+        .await
+    }
+}
+
+// All command-level stream replacement/teardown shares this gate. Cancellation
+// is published BEFORE waiting for it; no standard mutex is held across an await.
+static DOCKER_PLAY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Logical Play replacements, advanced under the command gate after retiring the
+// old window. Native startup/reconnect attempts do not change close ownership.
+static STREAM_START_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DOCKER_PLAY_ACTIVE: std::sync::Mutex<Option<ActiveDockerPlay>> = std::sync::Mutex::new(None);
+// Invalidate pending Play calls as well as the currently installed scope. A
+// per-rental teardown conservatively invalidates queued (not active) other Plays.
+static DOCKER_PLAY_REQUEST_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+struct ActiveDockerPlay {
+    instance_id: u64,
+    generation: uuid::Uuid,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    relay: Option<crate::services::docker_stream_transport::RelaySession>,
+    admission: crate::services::docker_play::PlayAdmission,
+}
+
+pub(super) fn docker_play_diagnostics(
+    instance_id: u64,
+) -> Option<crate::services::docker_stream_transport::RelaySessionDiagnostics> {
+    let relay = {
+        let active = DOCKER_PLAY_ACTIVE.lock().ok()?;
+        let active = active.as_ref().filter(|active| {
+            active.instance_id == instance_id
+                && !active.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        })?;
+        active.relay.clone()?
+    };
+    relay.diagnostics()
+}
+
+fn cancel_docker_play(instance_id: Option<u64>) -> u64 {
+    let active = DOCKER_PLAY_ACTIVE.lock();
+    let generation = DOCKER_PLAY_REQUEST_GENERATION
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
+    if let Ok(active) = active {
+        if let Some(active) = active
+            .as_ref()
+            .filter(|active| instance_id.is_none_or(|id| id == active.instance_id))
+        {
+            active
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    generation
+}
+
+async fn stop_tracked_docker_relay() {
+    let active = DOCKER_PLAY_ACTIVE
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take());
+    if let Some(active) = active {
+        active
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let cleanup = if let Some(relay) = active.relay {
+            relay.stop().await
+        } else {
+            // Cancellation can drop preparation before it transfers its relay.
+            // The command gate and admission lease exclude a newer registry owner;
+            // wait for that in-flight startup's cleanup rather than only its Drop task.
+            crate::services::docker_stream_transport::stop(active.instance_id).await
+        };
+        if let Err(error) = cleanup {
+            warn!(instance_id = active.instance_id, %error, "Docker relay cleanup failed");
+        }
+        // Taking the slot must not reopen provisioning while its relay is stopping.
+        drop(active.admission);
+    }
+}
+
+enum StreamWindowCloseOwner {
+    Docker(uuid::Uuid),
+    Native(u64),
+}
+
+/// Capture intent synchronously in the window hook, before an async task can be
+/// delayed behind feedback, reconnect, or a replacement Play.
+pub(crate) fn request_stream_window_close(app: AppHandle) {
+    let owner = {
+        let Ok(active) = DOCKER_PLAY_ACTIVE.lock() else {
+            warn!("Stream close could not acquire the Docker Play ownership lock");
+            return;
+        };
+        DOCKER_PLAY_REQUEST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(active) = active.as_ref() {
+            active
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            StreamWindowCloseOwner::Docker(active.generation)
+        } else {
+            StreamWindowCloseOwner::Native(
+                STREAM_START_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+    };
+    tauri::async_runtime::spawn(async move {
+        let _serial = DOCKER_PLAY_LOCK.lock().await;
+        let context = app.state::<AppContext>();
+        let moonlight = app.state::<MoonlightManager>();
+        let still_owned = DOCKER_PLAY_ACTIVE
+            .lock()
+            .ok()
+            .is_some_and(|active| match owner {
+                StreamWindowCloseOwner::Docker(generation) => active
+                    .as_ref()
+                    .is_some_and(|active| active.generation == generation),
+                StreamWindowCloseOwner::Native(generation) => {
+                    active.is_none()
+                        && STREAM_START_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+                            == generation
+                }
+            });
+        // A supervisor may already have cleaned up, or another Play may own the
+        // window now. In either case this old close task has no teardown rights.
+        if !still_owned {
+            return;
+        }
+        stop_network_monitor(&app).await;
+        context.set_stream_network_active(false);
+        let _ = moonlight.runtime.stop().await;
+        let _ = moonlight.runtime.detach_surface().await;
+        moonlight.input.end_capture();
+        if let Ok(mut preferences) = moonlight.active_session_preferences.lock() {
+            *preferences = None;
+        }
+        let mic_instance_id = moonlight
+            .active_stream_instance_id
+            .lock()
+            .ok()
+            .and_then(|mut instance| instance.take());
+        let _ = close_stream_window(&app);
+        stop_tracked_docker_relay().await;
+        if let Some(instance_id) = mic_instance_id {
+            if let Err(error) =
+                MicPassthroughService::stop_for_game_stream(context.inner(), instance_id).await
+            {
+                warn!(instance_id, %error, "Microphone stop failed while closing the stream window");
+            }
+        }
+    });
+}
+
+struct DockerPlayScope {
+    instance_id: u64,
+    generation: uuid::Uuid,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    api_key: String,
+    trust: MoonlightConfiguration,
+    stop_generation: u64,
+}
+
+impl DockerPlayScope {
+    fn owns_slot(&self) -> bool {
+        DOCKER_PLAY_ACTIVE.lock().ok().is_some_and(|active| {
+            active
+                .as_ref()
+                .is_some_and(|active| active.generation == self.generation)
+        })
+    }
+
+    async fn check(
+        &self,
+        context: &AppContext,
+        moonlight: &MoonlightManager,
+    ) -> Result<(), FrontendError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let host_id = embedded_moonlight_host_id(self.instance_id);
+        let api_key = context.load_state().await.credentials.vast_api_key;
+        let current = moonlight
+            .repository
+            .snapshot()
+            .map_err(moonlight_frontend_error)?;
+        if !self.owns_slot()
+            || self.cancelled.load(SeqCst)
+            || context.cancel_requested.load(SeqCst)
+            || context.quit_rental_cleanup.load(SeqCst)
+            || moonlight.runtime.stop_request_generation() != self.stop_generation
+            || api_key != self.api_key
+            || current.identity != self.trust.identity
+            || current
+                .hosts
+                .get(&host_id)
+                .and_then(|host| host.pairing.as_ref())
+                != self
+                    .trust
+                    .hosts
+                    .get(&host_id)
+                    .and_then(|host| host.pairing.as_ref())
+        {
+            self.cancelled.store(true, SeqCst);
+            return Err(AppError::Cancelled.into());
+        }
+        if let Err(error) = InstanceLifecycleService::ensure_not_destroying(self.instance_id) {
+            self.cancelled.store(true, SeqCst);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    async fn run<T>(
+        &self,
+        context: &AppContext,
+        moonlight: &MoonlightManager,
+        work: impl std::future::Future<Output = Result<T, FrontendError>>,
+    ) -> Result<T, FrontendError> {
+        self.check(context, moonlight).await?;
+        tokio::select! {
+            biased;
+            error = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if let Err(error) = self.check(context, moonlight).await { break error; }
+                }
+            } => Err(error),
+            result = tokio::time::timeout(Duration::from_secs(120), work) => {
+                // Keep the result alive through the scope check: a prepared relay
+                // owns a drop guard until it has been transferred to our slot.
+                let result = result.map_err(|_| AppError::Timeout("Docker Play attempt timed out".into()))?;
+                self.check(context, moonlight).await?;
+                result
+            }
+        }
+    }
+
+    fn track_prepared_relay(
+        &self,
+        prepared: crate::services::docker_play::PreparedDockerPlay,
+    ) -> Result<(String, crate::moonlight::runtime::StreamTransportProfile), FrontendError> {
+        let mut active = DOCKER_PLAY_ACTIVE
+            .lock()
+            .map_err(|_| AppError::State("Docker Play lock unavailable".into()))?;
+        let active = active
+            .as_mut()
+            .filter(|active| active.generation == self.generation)
+            .filter(|active| !active.cancelled.load(std::sync::atomic::Ordering::SeqCst))
+            .ok_or(AppError::Cancelled)?;
+        // Keep the preparation's drop guard until the matching slot can take
+        // ownership; a rejected transfer must not leak a registry-owned relay.
+        let (host_id, profile, relay) = prepared.into_parts();
+        active.relay = Some(relay);
+        Ok((host_id, profile))
+    }
+}
+
+async fn start_docker_play(
+    app: &AppHandle,
+    context: &AppContext,
+    moonlight: &MoonlightManager,
+    instance_id: u64,
+    launch_input: Option<&MoonlightStartStreamInput>,
+) -> Result<MoonlightStartStreamResponse, FrontendError> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::InvalidInput(
+            "Docker Play is only available in development builds".into(),
+        )
+        .into());
+    }
+    let request_generation = cancel_docker_play(None);
+    let api_key = context.load_state().await.credentials.vast_api_key;
+    let trust = moonlight
+        .repository
+        .snapshot()
+        .map_err(moonlight_frontend_error)?;
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
+    if DOCKER_PLAY_REQUEST_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+        != request_generation
+        || context.load_state().await.credentials.vast_api_key != api_key
+    {
+        return Err(AppError::Cancelled.into());
+    }
+    stop_active_stream_locked(app, moonlight).await?;
+    STREAM_START_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut active) = moonlight.active_stream_instance_id.lock() {
+        *active = None;
+    }
+    context.set_stream_network_active(false);
+    let scope = DockerPlayScope {
+        instance_id,
+        generation: uuid::Uuid::new_v4(),
+        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        api_key,
+        trust,
+        stop_generation: moonlight.runtime.stop_request_generation(),
+    };
+    let admission = crate::services::docker_play::reserve_play(context, scope.generation).await?;
+    {
+        let mut active = DOCKER_PLAY_ACTIVE
+            .lock()
+            .map_err(|_| AppError::State("Docker Play lock unavailable".into()))?;
+        if DOCKER_PLAY_REQUEST_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+            != request_generation
+        {
+            return Err(AppError::Cancelled.into());
+        }
+        *active = Some(ActiveDockerPlay {
+            instance_id,
+            generation: scope.generation,
+            cancelled: scope.cancelled.clone(),
+            relay: None,
+            admission,
+        });
+    }
+    // Subscribe before native start so even an immediate connect/terminate pair
+    // cannot be mistaken for a startup failure or an intentional idle state.
+    let events = moonlight.runtime.subscribe_events();
+    // Box before run captures work; boxing inside its async body retains the large input future.
+    let result = scope
+        .run(
+            context,
+            moonlight,
+            Box::pin(async {
+                let prepared = Box::pin(crate::services::docker_play::prepare_with_transport(
+                    context,
+                    moonlight,
+                    instance_id,
+                    &scope.api_key,
+                    scope.generation,
+                ))
+                .await?;
+                let (host_id, profile) = scope.track_prepared_relay(prepared)?;
+                scope.check(context, moonlight).await?;
+                let host = moonlight
+                    .repository
+                    .get_host(&host_id)
+                    .map_err(moonlight_frontend_error)?;
+                let apps: Vec<_> = host
+                    .apps_cache
+                    .into_iter()
+                    .flat_map(|cache| cache.items)
+                    .map(|app| crate::moonlight::domain::RemoteApp {
+                        id: app.id,
+                        name: app.name,
+                        hdr_supported: app.hdr_supported,
+                    })
+                    .collect();
+                let app_id = match launch_input {
+                    Some(input) => apps.iter().find(|app| app.id == input.app_id),
+                    None => preferred_embedded_app(&apps),
+                }
+                .ok_or_else(|| {
+                    AppError::InvalidInput(
+                        "The requested Sunshine application is unavailable for this Docker rental"
+                            .into(),
+                    )
+                })?
+                .id;
+                let response = Box::pin(start_embedded_stream_for_host(
+                    app,
+                    context,
+                    moonlight,
+                    host_id,
+                    app_id,
+                    launch_input,
+                    profile,
+                ))
+                .await?;
+                let preferences = moonlight
+                    .active_session_preferences
+                    .lock()
+                    .ok()
+                    .and_then(|value| value.clone())
+                    .ok_or_else(|| {
+                        AppError::State("Docker session preferences unavailable".into())
+                    })?;
+                context
+                    .update_state(|state| {
+                        if state.credentials.vast_api_key == scope.api_key {
+                            state.moonlight.configured = true;
+                            state.moonlight.session_state = response.state.clone();
+                            state.moonlight.last_error = None;
+                        }
+                    })
+                    .await?;
+                Ok((response, app_id, preferences))
+            }),
+        )
+        .await;
+    match result {
+        Ok((response, app_id, preferences)) => {
+            let native_generation = moonlight.runtime.latest_statistics().session_generation;
+            let app = app.clone();
+            tauri::async_runtime::spawn(Box::pin(supervise_docker_play(
+                app,
+                scope,
+                app_id,
+                preferences,
+                native_generation,
+                events,
+            )));
+            Ok(response)
+        }
+        Err(error) => {
+            // A cancelled start may already be queued in the runtime actor. Stop
+            // is a FIFO barrier before releasing the command serialization gate.
+            let _ = moonlight.runtime.stop().await;
+            let _ = stop_active_stream_locked(app, moonlight).await;
+            stop_tracked_docker_relay().await;
+            Err(error)
+        }
+    }
+}
+
+async fn reconnect_docker_play(
+    app: &AppHandle,
+    context: &AppContext,
+    moonlight: &MoonlightManager,
+    scope: &DockerPlayScope,
+    app_id: u32,
+    preferences: &StreamPreferences,
+) -> Result<(), FrontendError> {
+    let old_relay = DOCKER_PLAY_ACTIVE.lock().ok().and_then(|active| {
+        active
+            .as_ref()
+            .filter(|active| active.generation == scope.generation)
+            .and_then(|active| active.relay.clone())
+    });
+    if let Some(relay) = old_relay {
+        relay.stop().await?;
+    }
+    // Re-resolves ownership, running status, provider UDP mapping, SSH pins and
+    // authenticated pairing. Never install, repair, re-pair, or reuse a profile.
+    let prepared = Box::pin(crate::services::docker_play::prepare_with_transport(
+        context,
+        moonlight,
+        scope.instance_id,
+        &scope.api_key,
+        scope.generation,
+    ))
+    .await?;
+    let (host_id, profile) = scope.track_prepared_relay(prepared)?;
+    scope.check(context, moonlight).await?;
+    let prepared = crate::services::docker_play::prepare_stream_start(
+        moonlight,
+        &host_id,
+        app_id,
+        None,
+        false,
+        Some(preferences),
+    )
+    .await
+    .map_err(moonlight_frontend_error)?;
+    scope.check(context, moonlight).await?;
+    // Do not recreate a window the user closed, reset close interception, or
+    // replace a different remote app that became active since the first launch.
+    let window = app
+        .get_window(crate::moonlight::platform::STREAM_WINDOW_LABEL)
+        .ok_or_else(|| FrontendError::from(AppError::Cancelled))?;
+    let surface = stream_window_surface_descriptor(&window).map_err(moonlight_frontend_error)?;
+    moonlight
+        .runtime
+        .attach_surface(surface)
+        .await
+        .map_err(moonlight_frontend_error)?;
+    scope.check(context, moonlight).await?;
+    Box::pin(start_runtime_with_connection_repair(
+        context,
+        moonlight,
+        &host_id,
+        NativeStartRequest {
+            feedback_frames_allowed: None,
+            host_id: host_id.clone(),
+            app_id,
+            host_address: prepared.host_address,
+            app_version: prepared.app_version,
+            gfe_version: prepared.gfe_version,
+            session_url: prepared.launch_result.rtsp_session_url,
+            server_codec_mode_support: prepared.server_codec_mode_support,
+            preferences: preferences.clone(),
+            supported_video_formats: prepared.supported_video_formats,
+            remote_input_key: prepared.remote_input_key,
+            remote_input_iv: prepared.remote_input_iv,
+            session_generation: 0,
+        },
+        profile,
+    ))
+    .await
+}
+
+async fn supervise_docker_play(
+    app: AppHandle,
+    mut scope: DockerPlayScope,
+    app_id: u32,
+    preferences: StreamPreferences,
+    mut native_generation: u64,
+    mut events: tokio::sync::broadcast::Receiver<crate::moonlight::runtime::RuntimeEventMessage>,
+) {
+    let context = app.state::<AppContext>();
+    let moonlight = app.state::<MoonlightManager>();
+    let mut connected = false;
+    let mut unexpected = false;
+    let mut attempted = false;
+    let mut connecting_since = std::time::Instant::now();
+    let mut failure = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if scope
+            .check(context.inner(), moonlight.inner())
+            .await
+            .is_err()
+        {
+            break;
+        }
+        // Query through the actor before draining events. Sampling the state
+        // watch afterwards can see Idle just before its terminal event arrives.
+        let state = match scope
+            .run(context.inner(), moonlight.inner(), async {
+                moonlight
+                    .runtime
+                    .get_state()
+                    .await
+                    .map_err(moonlight_frontend_error)
+            })
+            .await
+        {
+            Ok(state) => state,
+            Err(_) => break,
+        };
+        let mut lost_events = false;
+        loop {
+            match events.try_recv() {
+                Ok(event)
+                    if event.session_generation == native_generation && native_generation != 0 =>
+                {
+                    match event.kind.as_str() {
+                        "connected" => {
+                            connected = true;
+                            if attempted {
+                                let _ = app.emit("moonlight://docker-reconnect", serde_json::json!({
+                                    "instanceId": scope.instance_id, "state": "reconnected", "attempt": 1,
+                                }));
+                            }
+                        }
+                        "terminated" => unexpected |= connected && event.code != 0,
+                        // The runtime's video-stall watchdog stops native streaming
+                        // without publishing a separate terminated event.
+                        "error" if event.code == -4100 => unexpected |= connected,
+                        "stageFailed" => unexpected = false,
+                        _ => {}
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(_) => {
+                    lost_events = true;
+                    break;
+                }
+            }
+        }
+        if lost_events {
+            failure = Some(
+                "Docker reconnect cancelled because runtime event continuity was lost".to_owned(),
+            );
+            break;
+        }
+        if state != SessionState::Idle {
+            if !connected && connecting_since.elapsed() > Duration::from_secs(30) {
+                failure = Some("Docker stream did not connect within 30 seconds; start Play explicitly to retry".to_owned());
+                break;
+            }
+            continue;
+        }
+        if native_generation == 0 {
+            failure = Some(
+                "Docker reconnect stopped because the native session generation is unavailable"
+                    .to_owned(),
+            );
+            break;
+        }
+        if !unexpected
+            || attempted
+            || !preferences.reconnection.enabled
+            || preferences.reconnection.maximum_attempts == 0
+            || !preferences.latency.auto_reconnect_on_unexpected_termination
+        {
+            if unexpected {
+                failure = Some("Docker stream disconnected; automatic reconnect is disabled or its one-attempt budget is exhausted".to_owned());
+            }
+            break;
+        }
+        attempted = true;
+        let delay = preferences
+            .reconnection
+            .initial_delay_ms
+            .min(preferences.reconnection.maximum_delay_ms)
+            .clamp(500, 5_000);
+        info!(
+            instance_id = scope.instance_id,
+            "Docker stream terminated unexpectedly; preparing one fresh authenticated reconnect"
+        );
+        let _ = app.emit("moonlight://docker-reconnect", serde_json::json!({
+            "instanceId": scope.instance_id, "state": "reconnecting", "attempt": 1, "maximumAttempts": 1,
+        }));
+        if scope
+            .run(context.inner(), moonlight.inner(), async {
+                tokio::time::sleep(Duration::from_millis(u64::from(delay))).await;
+                Ok(())
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let _serial = DOCKER_PLAY_LOCK.lock().await;
+        if scope
+            .check(context.inner(), moonlight.inner())
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let result = scope
+            .run(
+                context.inner(),
+                moonlight.inner(),
+                Box::pin(reconnect_docker_play(
+                    &app,
+                    context.inner(),
+                    moonlight.inner(),
+                    &scope,
+                    app_id,
+                    &preferences,
+                )),
+            )
+            .await;
+        match result {
+            Ok(()) => {
+                native_generation = moonlight.runtime.latest_statistics().session_generation;
+                connected = false;
+                unexpected = false;
+                connecting_since = std::time::Instant::now();
+            }
+            Err(error) => {
+                if scope
+                    .check(context.inner(), moonlight.inner())
+                    .await
+                    .is_ok()
+                {
+                    failure = Some(format!(
+                        "Docker automatic reconnect stopped: {}. Explicit Play/repair is required",
+                        error.message
+                    ));
+                }
+                // Flush any in-flight native Start before another command can run.
+                // Discount only our own stop; an additional user stop still
+                // invalidates this scope and suppresses stale failure feedback.
+                scope.stop_generation = scope.stop_generation.wrapping_add(1);
+                let _ = moonlight.runtime.stop().await;
+                break;
+            }
+        }
+    }
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
+    if !scope.owns_slot() {
+        return;
+    }
+    // A manual stop/account change wins over an error observed just before it.
+    if scope
+        .check(context.inner(), moonlight.inner())
+        .await
+        .is_err()
+    {
+        failure = None;
+    }
+    scope
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = moonlight.runtime.stop().await;
+    let _ = stop_active_stream_locked(&app, moonlight.inner()).await;
+    stop_tracked_docker_relay().await;
+    if let Some(message) = failure {
+        warn!(instance_id = scope.instance_id, %message, "Docker stream ended");
+        let mut saved = false;
+        let _ = context
+            .update_state(|state| {
+                if state.credentials.vast_api_key == scope.api_key {
+                    state.moonlight.session_state = "idle".into();
+                    state.moonlight.last_error = Some(message.clone());
+                    saved = true;
+                }
+            })
+            .await;
+        if saved {
+            let _ = app.emit(
+                "moonlight://docker-reconnect",
+                serde_json::json!({
+                    "instanceId": scope.instance_id, "state": "stopped", "message": message,
+                }),
+            );
+        }
     }
 }
 
@@ -2486,7 +3480,22 @@ pub(super) async fn start_launch_pc_for_instance(
     context: &AppContext,
     moonlight: &MoonlightManager,
 ) -> Result<String, FrontendError> {
-    stop_active_stream_if_needed(app, moonlight).await?;
+    if docker_play_instance(context, instance_id).await? {
+        Box::pin(start_docker_play(
+            app,
+            context,
+            moonlight,
+            instance_id,
+            None,
+        ))
+        .await?;
+        return Ok("embedded".to_string());
+    }
+    crate::services::runtime_backend::require_streaming_backend(context, instance_id).await?;
+    cancel_docker_play(None);
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
+    stop_active_stream_locked(app, moonlight).await?;
+    STREAM_START_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     ensure_network_agent_for_stream(context, instance_id).await;
     context
         .update_state(|state| {
@@ -2572,8 +3581,16 @@ pub(super) async fn start_launch_pc_for_instance(
             retryable: true,
         })?;
 
-        let response =
-            start_embedded_stream_for_host(app, context, moonlight, host_id, target_app.id).await?;
+        let response = start_embedded_stream_for_host(
+            app,
+            context,
+            moonlight,
+            host_id,
+            target_app.id,
+            None,
+            crate::moonlight::runtime::StreamTransportProfile::Default,
+        )
+        .await?;
         context
             .update_state(|state| {
                 state.moonlight.configured = true;
@@ -2832,6 +3849,20 @@ pub async fn get_rented_instances(
     let list_result = vast.list_instances().await;
     let instances_source = match list_result {
         Ok(instances) => {
+            if context.load_state().await.credentials.vast_api_key != state.credentials.vast_api_key
+            {
+                return Err(AppError::Cancelled.into());
+            }
+            if let Err(error) =
+                crate::services::provider_creation::ProviderCreationService::reconcile_docker_test(
+                    context.inner(),
+                    &instances,
+                    &state.credentials.vast_api_key,
+                )
+                .await
+            {
+                warn!(%error, "Could not reconcile the pending Docker test; showing the Vast account list");
+            }
             if let Err(error) = InstanceLifecycleService::reconcile_owned_instances(
                 context.inner(),
                 &instances,
@@ -2868,7 +3899,10 @@ pub async fn get_rented_instances(
                 .provisioned_servers
                 .iter()
                 .find(|record| record.instance_id == instance.id);
-            let embedded_enabled = true;
+            let backend = crate::services::runtime_backend::effective_backend(
+                &instance,
+                server.and_then(|record| record.execution_backend),
+            );
             let host_id = server
                 .map(|record| record.embedded_moonlight_host_id.as_str())
                 .filter(|host_id| !host_id.trim().is_empty())
@@ -2878,7 +3912,14 @@ pub async fn get_rented_instances(
                 moonlight.repository.as_ref(),
                 &host_id,
             ));
+            let embedded_enabled =
+                if backend == Some(crate::models::app_state::ExecutionBackend::Docker) {
+                    cfg!(debug_assertions) && server.is_some() && paired == Some(true)
+                } else {
+                    true
+                };
             RentedInstanceSummary {
+                execution_backend: backend,
                 provider_instance_id: instance.id.to_string(),
                 machine_id: instance.machine_id.clone(),
                 performance_overlay_enabled:
@@ -3055,6 +4096,18 @@ pub async fn update_server_preferences(
     let min_reliability = payload.min_reliability;
     let storage_gb = payload.storage_gb;
     let template_hash = payload.template_hash.trim().to_string();
+    let docker_template_hash = payload
+        .docker_template_hash
+        .as_deref()
+        .map(|hash| {
+            crate::models::app_state::normalize_docker_template_hash(hash).ok_or_else(|| {
+                AppError::InvalidInput(
+                    "Enter a 32-character hexadecimal Docker template hash, or leave it blank."
+                        .into(),
+                )
+            })
+        })
+        .transpose()?;
     let max_hourly_price = payload.max_hourly_price.max(0.0);
     let min_hourly_price = payload.min_hourly_price.max(0.0);
     let require_verified = payload.require_verified;
@@ -3076,6 +4129,9 @@ pub async fn update_server_preferences(
             state.server_preferences.min_reliability = min_reliability;
             state.server_preferences.storage_gb = storage_gb;
             state.server_preferences.template_hash = template_hash.clone();
+            if let Some(hash) = docker_template_hash {
+                state.server_preferences.docker_template_hash = hash;
+            }
             state.server_preferences.max_hourly_price = max_hourly_price;
             state.server_preferences.min_hourly_price = min_hourly_price;
             state.server_preferences.require_verified = require_verified;
@@ -3098,16 +4154,39 @@ pub async fn update_server_preferences(
     Ok(next_state)
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonlightDecoderSelectionSupport {
+    pub decoder_selection_supported: bool,
+}
+
+#[tauri::command]
+pub fn moonlight_get_decoder_selection_support() -> MoonlightDecoderSelectionSupport {
+    MoonlightDecoderSelectionSupport {
+        decoder_selection_supported:
+            crate::moonlight::application::preferences::decoder_selection_supported(),
+    }
+}
+
 #[tauri::command]
 pub async fn update_moonlight_preferences(
     payload: MoonlightPreferences,
     context: State<'_, AppContext>,
 ) -> Result<PersistedAppState, FrontendError> {
     let moonlight_preferences = payload;
+    let mut embedded_defaults = StreamPreferences::default();
+    crate::moonlight::application::preferences::apply_shared_video_audio_defaults(
+        &mut embedded_defaults,
+        &moonlight_preferences,
+    )
+    .map_err(moonlight_frontend_error)?;
+    crate::moonlight::domain::validate_preferences(&embedded_defaults, None)
+        .map_err(moonlight_frontend_error)?;
 
     let next_state = context
         .update_state(|state| {
             state.moonlight_preferences = moonlight_preferences.clone();
+            state.moonlight_preferences_apply_to_embedded = true;
             state.last_error = None;
         })
         .await?;
@@ -4479,6 +5558,17 @@ pub(crate) async fn teardown_local_instance_session(
     moonlight: &MoonlightManager,
     instance_id: u64,
 ) {
+    cancel_docker_play(Some(instance_id));
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
+    let docker_active = DOCKER_PLAY_ACTIVE.lock().ok().is_some_and(|active| {
+        active
+            .as_ref()
+            .is_some_and(|active| active.instance_id == instance_id)
+    });
+    if docker_active {
+        let _ = stop_active_stream_locked(app, moonlight).await;
+        stop_tracked_docker_relay().await;
+    }
     let active_instance_id = context.load_state().await.instance.instance_id;
     if active_instance_id == Some(instance_id) {
         crate::services::feedback::before_teardown(app, context).await;
@@ -4623,6 +5713,18 @@ pub async fn get_instance_display_status(
     context: State<'_, AppContext>,
     instance_id: u64,
 ) -> Result<InstanceDisplayStatus, FrontendError> {
+    if docker_play_instance(context.inner(), instance_id).await? {
+        let state = context.load_state().await;
+        let (profile, edid) = desired_display_profile(&state)?;
+        return crate::services::docker_display::status(
+            context.inner(),
+            instance_id,
+            profile,
+            &edid,
+        )
+        .await
+        .map_err(Into::into);
+    }
     let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
     let state = context.load_state().await;
     let (profile, edid) = desired_display_profile(&state)?;
@@ -4640,6 +5742,21 @@ pub async fn apply_instance_display_mode(
     let _action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "display apply")
             .await?;
+    if docker_play_instance(context.inner(), instance_id).await? {
+        let state = context.load_state().await;
+        let (profile, edid) = desired_display_profile(&state)?;
+        return crate::services::docker_display::apply(
+            context.inner(),
+            instance_id,
+            profile,
+            &edid,
+            mode,
+        )
+        .await
+        .map_err(Into::into);
+    }
+    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
+        .await?;
     let result = async {
         let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
         let state = context.load_state().await;
@@ -4694,6 +5811,13 @@ pub async fn reboot_instance_services(
 ) -> Result<String, FrontendError> {
     let _action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "reboot").await?;
+    if docker_play_instance(context.inner(), instance_id).await? {
+        return crate::services::docker_display::restart(context.inner(), instance_id)
+            .await
+            .map_err(Into::into);
+    }
+    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
+        .await?;
     let result = async {
         let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
         let target_user = context.config.audio_target_user.clone();
@@ -5464,6 +6588,25 @@ pub async fn moonlight_start_stream(
     moonlight: State<'_, MoonlightManager>,
     input: MoonlightStartStreamInput,
 ) -> Result<MoonlightStartStreamResponse, FrontendError> {
+    let state = context.load_state().await;
+    if let Some(instance_id) = resolve_instance_id_for_embedded_host(&state, &input.host_id) {
+        if docker_play_instance(context.inner(), instance_id).await? {
+            return Box::pin(start_docker_play(
+                &app,
+                context.inner(),
+                moonlight.inner(),
+                instance_id,
+                Some(&input),
+            ))
+            .await;
+        }
+        crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
+            .await?;
+    }
+    cancel_docker_play(None);
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
+    stop_active_stream_locked(&app, moonlight.inner()).await?;
+    STREAM_START_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     ensure_embedded_identity_ready_for_explicit_action(context.inner(), moonlight.inner())
         .await
         .map_err(moonlight_frontend_error)?;
@@ -5482,11 +6625,11 @@ pub async fn moonlight_start_stream(
     let mut prepared = match prepared_result {
         Ok(prepared) => prepared,
         Err(error) if stream_start_error_is_repairable(&error) => {
-            let repaired = repair_stream_connection_after_failure(
+            let repaired = Box::pin(repair_stream_connection_after_failure(
                 context.inner(),
                 &input.host_id,
                 &error.to_string(),
-            )
+            ))
             .await?;
             if !repaired {
                 return Err(moonlight_frontend_error(error));
@@ -5558,7 +6701,7 @@ pub async fn moonlight_start_stream(
         *active_preferences = Some(prepared.preferences.clone());
     }
 
-    if let Err(error) = start_runtime_with_connection_repair(
+    if let Err(error) = Box::pin(start_runtime_with_connection_repair(
         context.inner(),
         moonlight.inner(),
         &input.host_id,
@@ -5578,7 +6721,8 @@ pub async fn moonlight_start_stream(
             remote_input_iv: prepared.remote_input_iv,
             session_generation: 0,
         },
-    )
+        crate::moonlight::runtime::StreamTransportProfile::Default,
+    ))
     .await
     {
         context.set_stream_network_active(false);
@@ -5648,6 +6792,8 @@ pub async fn moonlight_disconnect_stream(
     context: State<'_, AppContext>,
     moonlight: State<'_, MoonlightManager>,
 ) -> Result<MoonlightSessionStateResponse, FrontendError> {
+    cancel_docker_play(None);
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
     stop_network_monitor(&app).await;
     context.set_stream_network_active(false);
     moonlight
@@ -5665,6 +6811,7 @@ pub async fn moonlight_disconnect_stream(
         *active_preferences = None;
     }
     close_stream_window(&app).map_err(moonlight_frontend_error)?;
+    stop_tracked_docker_relay().await;
     let mic_instance_id = moonlight
         .active_stream_instance_id
         .lock()
@@ -5834,6 +6981,12 @@ pub async fn moonlight_quit_remote_app(
     moonlight: State<'_, MoonlightManager>,
     host_id: String,
 ) -> Result<(), FrontendError> {
+    if let Some(instance_id) =
+        resolve_instance_id_for_embedded_host(&context.load_state().await, &host_id)
+    {
+        cancel_docker_play(Some(instance_id));
+    }
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
     ensure_embedded_identity_ready_for_explicit_action(context.inner(), moonlight.inner())
         .await
         .map_err(moonlight_frontend_error)?;
@@ -5950,14 +7103,10 @@ pub async fn moonlight_update_preferences(
     moonlight: State<'_, MoonlightManager>,
     defaults: StreamPreferences,
 ) -> Result<MoonlightConfiguration, FrontendError> {
-    crate::moonlight::infrastructure::persistence::MoonlightStateRepository::update(
-        moonlight.repository.as_ref(),
-        |configuration| {
-            configuration.defaults = defaults;
-            Ok(configuration.clone())
-        },
-    )
-    .map_err(moonlight_frontend_error)
+    moonlight
+        .repository
+        .update_defaults(defaults)
+        .map_err(moonlight_frontend_error)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

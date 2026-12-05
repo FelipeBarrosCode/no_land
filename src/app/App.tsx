@@ -1,22 +1,18 @@
 import { translate, translateSource, useLocalization } from "../lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { appQuitDialogReady, cancelAppQuit, confirmAppExit as exitApp, takeAppQuitRequest } from "../lib/backend";
 import { mcpStatus } from "../lib/mcp";
 import { BlockingLoaderOverlay } from "../components/ui/BlockingLoaderOverlay";
+import { HashRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { CloudStorageActivity } from "../features/shared-storage-manager/CloudStorageActivity";
-import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ModalBody, ModalFrame } from "../components/ui/ModalFrame";
 import { SocialLinks } from "../components/ui/SocialLinks";
-import { DashboardScreen } from "../features/dashboard/DashboardScreen";
 import { FeedbackProgramEntry } from "../features/feedback/FeedbackProgramEntry";
-import { OnboardingScreen } from "../features/onboarding/OnboardingScreen";
-import { ProvisioningScreen } from "../features/provisioning/ProvisioningScreen";
-import { SettingsScreen } from "../features/settings/SettingsScreen";
 import { StreamWindowScreen } from "../features/moonlight/StreamWindowScreen";
 import { McpApprovals } from "../features/settings/McpApprovals";
 import { useMcpUiBridge } from "../lib/useMcpUiBridge";
@@ -29,6 +25,11 @@ import { notifyInstancesNeedAttention } from "../lib/instanceNotifications";
 import { notifySpendAlert } from "../lib/spendNotifications";
 import { createSpendAlertQueue } from "../lib/spendAlertQueue";
 
+const DashboardScreen = lazy(() => import("../features/dashboard/DashboardScreen").then((module) => ({ default: module.DashboardScreen })));
+const OnboardingScreen = lazy(() => import("../features/onboarding/OnboardingScreen").then((module) => ({ default: module.OnboardingScreen })));
+const ProvisioningScreen = lazy(() => import("../features/provisioning/ProvisioningScreen").then((module) => ({ default: module.ProvisioningScreen })));
+const SettingsScreen = lazy(() => import("../features/settings/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
+
 import {
   checkForAppUpdate,
   installPendingAppUpdate,
@@ -40,6 +41,7 @@ function RootRoute() {
   const appState = useAppStore((state) => state.appState);
   const busy = useAppStore((state) => state.busy);
   const offers = useAppStore((state) => state.offers);
+  const offersCoverage = useAppStore((state) => state.offersCoverage);
   const rentedInstances = useAppStore((state) => state.rentedInstances);
   const embeddedMoonlightStatus = useAppStore(
     (state) => state.embeddedMoonlightStatus,
@@ -195,6 +197,7 @@ function RootRoute() {
     <DashboardScreen
       appState={appState}
       offers={offers}
+      offersCoverage={offersCoverage}
       rentedInstances={rentedInstances}
       embeddedMoonlightStatus={embeddedMoonlightStatus}
       searchingOffers={searchingOffers}
@@ -252,6 +255,11 @@ function RootRoute() {
 }
 
 function ProvisioningRoute() {
+  const location = useLocation();
+  const docker = location.state?.backend === "docker" ? {
+    instanceId: typeof location.state.instanceId === "string" ? location.state.instanceId : undefined,
+    checkViaSsh: location.state.checkViaSsh === true,
+  } : undefined;
   const appState = useAppStore((state) => state.appState);
   const logs = useAppStore((state) => state.logs);
   const busy = useAppStore((state) => state.busy);
@@ -306,6 +314,7 @@ function ProvisioningRoute() {
 
   return (
     <ProvisioningScreen
+      docker={docker}
       appState={appState}
       logs={logs}
       busy={busy}
@@ -1018,9 +1027,13 @@ export function App() {
 
       <CloudStorageActivity />
 
-      <FeedbackProgramEntry />
+      <FeedbackProgramEntry onboardingComplete={appState?.onboardingCompleted === true} />
       <McpApprovals />
       <HashRouter>
+        <Suspense fallback={<div role="status" aria-busy="true" className="flex min-h-dvh items-center justify-center">
+          <span aria-hidden="true" className="h-10 w-10 animate-spin rounded-full border-[3px] border-neon-cyan border-t-transparent" />
+          <span className="sr-only">{translate("generated.47d2a515ef2f05b8")}</span>
+        </div>}>
         <Routes>
           <Route path="/" element={<RootRoute />} />
           <Route path="/provisioning" element={<ProvisioningRoute />} />
@@ -1066,6 +1079,7 @@ export function App() {
           />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </Suspense>
       </HashRouter>
     </>
   );

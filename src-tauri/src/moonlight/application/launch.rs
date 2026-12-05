@@ -107,6 +107,9 @@ pub async fn start_stream_request(
     })?;
     let params = build_launch_parameters(app_id, operation, &merged, &crypto);
 
+    // Linux applies the requested decoder policy through its additive start API.
+    // Audio renderers retain buffer preferences but use fixed queue thresholds.
+    // Keep configured values distinct from negotiated/applied settings in diagnostics.
     tracing::info!(
         host_id,
         app_id,
@@ -114,6 +117,15 @@ pub async fn start_stream_request(
         host_address = %select_active_address(&host, None)?.address,
         resolution = %format!("{}x{}x{}", merged.video.width, merged.video.height, merged.video.fps),
         bitrate_kbps = merged.video.bitrate_kbps,
+        codec_preference = ?merged.video.codec_preference,
+        negotiated_codec = ?negotiated.codec,
+        negotiated_bit_depth = ?negotiated.bit_depth,
+        negotiated_chroma = ?negotiated.chroma,
+        configured_decoder_preference = ?merged.video.decoder_preference,
+        decoder_preference_applied = cfg!(target_os = "linux"),
+        configured_audio_target_buffer_ms = merged.audio.target_buffer_ms,
+        configured_audio_maximum_buffer_ms = merged.audio.maximum_buffer_ms,
+        audio_buffer_preferences_applied = false,
         audio_configuration = ?merged.audio.configuration,
         play_audio_on_host = merged.audio.play_on_host,
         packet_size = merged.network.packet_size,

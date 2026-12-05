@@ -1,0 +1,25 @@
+{
+  "id": "noland-full-pipeline-v1",
+  "probeVersion": "noland-probe-v1",
+  "required": [
+    "assigned_nvidia_gpu",
+    "edid_xorg_requested_mode",
+    "hardware_opengl_vulkan",
+    "nvfbc_frame_capture",
+    "nvenc_requested_codec",
+    "moonlight_frame_presentation",
+    "display_change_rollback",
+    "audio_playback",
+    "virtual_keyboard_mouse",
+    "virtual_gamepad",
+    "wireguard_handshake_routes",
+    "network_policy_effective",
+    "live_observer_attribution",
+    "observer_namespace_confinement",
+    "portable_runtime_nested",
+    "storage_integrity_round_trip",
+    "service_reconnect_without_duplicates"
+  ],
+  "hdr": "hdr_video_mode",
+  "microphone": "microphone_forwarding"
+}

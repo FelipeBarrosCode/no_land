@@ -5,7 +5,7 @@ use tracing::warn;
 
 use crate::{
     errors::{AppError, FrontendError},
-    models::app_state::{ConnectionPreference, InstanceNetworkState},
+    models::app_state::{ConnectionPreference, ExecutionBackend, InstanceNetworkState},
     services::{
         app_context::AppContext,
         cloudflare_turn::{
@@ -13,6 +13,7 @@ use crate::{
             CloudflareTurnTestResult,
         },
         connection_manager::ConnectionManager,
+        docker_stream_transport::RelaySessionDiagnostics,
         network_agent::NetworkAgentProvisioner,
     },
 };
@@ -24,6 +25,7 @@ pub struct InstanceConnectionStatusResponse {
     pub network: InstanceNetworkState,
     pub manual_turn_switching_enabled: bool,
     pub automatic_selection_enabled: bool,
+    pub docker_relay: Option<RelaySessionDiagnostics>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -33,6 +35,23 @@ pub struct SetConnectionPreferenceRequest {
     pub preference: ConnectionPreference,
 }
 
+/// Admission is local and side-effect-free: unknown is never treated as KVM.
+pub(super) fn require_kvm_backend(
+    backend: Option<ExecutionBackend>,
+    instance_id: u64,
+    operation: &str,
+) -> Result<(), AppError> {
+    match backend {
+        Some(ExecutionBackend::Kvm) => Ok(()),
+        Some(ExecutionBackend::Docker) => Err(AppError::InvalidInput(format!(
+            "{operation} is not supported for Docker rental {instance_id}. Docker uses a socket-only streaming relay, not the KVM agents."
+        ))),
+        None => Err(AppError::InvalidInput(format!(
+            "{operation} requires a confirmed KVM backend for rental {instance_id}. Refresh rental details before retrying."
+        ))),
+    }
+}
+
 async fn deactivate_turn_allocations(context: &AppContext) -> Result<(), FrontendError> {
     let active_turn_instances = context
         .load_state()
@@ -40,8 +59,9 @@ async fn deactivate_turn_allocations(context: &AppContext) -> Result<(), Fronten
         .provisioned_servers
         .into_iter()
         .filter(|server| {
-            server.network.active_transport
-                == Some(noland_network_contracts::state::TransportKind::CloudflareTurn)
+            server.execution_backend == Some(ExecutionBackend::Kvm)
+                && server.network.active_transport
+                    == Some(noland_network_contracts::state::TransportKind::CloudflareTurn)
         })
         .map(|server| server.instance_id)
         .collect::<Vec<_>>();
@@ -58,7 +78,10 @@ async fn deactivate_turn_allocations(context: &AppContext) -> Result<(), Fronten
         .await
         .provisioned_servers
         .into_iter()
-        .filter(|server| server.network.cloudflare_turn.enabled)
+        .filter(|server| {
+            server.execution_backend == Some(ExecutionBackend::Kvm)
+                && server.network.cloudflare_turn.enabled
+        })
         .map(|server| server.instance_id)
         .collect::<Vec<_>>();
     for instance_id in turn_instances {
@@ -75,18 +98,44 @@ pub async fn get_instance_connection_status(
     context: State<'_, AppContext>,
 ) -> Result<InstanceConnectionStatusResponse, FrontendError> {
     let state = context.load_state().await;
-    let turn_credentials_available = tokio::task::spawn_blocking(cloudflare_turn::load_secret)
-        .await
-        .map_err(|error| AppError::State(format!("Secure storage task failed: {error}")))??
-        .is_some();
     let server = state
         .provisioned_servers
         .iter()
         .find(|server| server.instance_id == instance_id)
         .ok_or_else(|| AppError::NotFound(format!("Instance {instance_id} is not provisioned")))?;
+    if server.execution_backend == Some(ExecutionBackend::Docker) {
+        // This schema describes KVM paths, not Docker QUIC. Do not expose stale
+        // VM endpoints/profiles or consult the credential vault for this read.
+        let mut network = InstanceNetworkState {
+            client_revision: server.network.client_revision,
+            updated_at: server.network.updated_at.clone(),
+            ..InstanceNetworkState::default()
+        };
+        network.direct.availability =
+            noland_network_contracts::state::PathAvailability::Unavailable;
+        network.cloudflare_turn.availability =
+            noland_network_contracts::state::PathAvailability::Unavailable;
+        return Ok(InstanceConnectionStatusResponse {
+            instance_id,
+            network,
+            manual_turn_switching_enabled: false,
+            automatic_selection_enabled: false,
+            docker_relay: super::docker_play_diagnostics(instance_id),
+        });
+    }
+    require_kvm_backend(
+        server.execution_backend,
+        instance_id,
+        "VM connection status",
+    )?;
+    let turn_credentials_available = tokio::task::spawn_blocking(cloudflare_turn::load_secret)
+        .await
+        .map_err(|error| AppError::State(format!("Secure storage task failed: {error}")))??
+        .is_some();
     Ok(InstanceConnectionStatusResponse {
         instance_id,
         network: server.network.clone(),
+        docker_relay: None,
         manual_turn_switching_enabled: state.cloudflare_turn.enabled && turn_credentials_available,
         automatic_selection_enabled:
             crate::services::connection_manager::automatic_selection_enabled(),
@@ -98,6 +147,17 @@ pub async fn repair_instance_connection(
     instance_id: u64,
     context: State<'_, AppContext>,
 ) -> Result<InstanceConnectionStatusResponse, FrontendError> {
+    let state = context.load_state().await;
+    let server = state
+        .provisioned_servers
+        .iter()
+        .find(|server| server.instance_id == instance_id)
+        .ok_or_else(|| AppError::NotFound(format!("Instance {instance_id} is not provisioned")))?;
+    require_kvm_backend(
+        server.execution_backend,
+        instance_id,
+        "VM connection repair",
+    )?;
     let remote = super::build_remote_exec_for_instance(context.inner(), instance_id).await?;
     NetworkAgentProvisioner::ensure(&remote, instance_id).await?;
     let network = ConnectionManager::repair(context.inner(), instance_id).await?;
@@ -109,6 +169,7 @@ pub async fn repair_instance_connection(
     Ok(InstanceConnectionStatusResponse {
         instance_id,
         network,
+        docker_relay: None,
         manual_turn_switching_enabled: state.cloudflare_turn.enabled && credentials_available,
         automatic_selection_enabled:
             crate::services::connection_manager::automatic_selection_enabled(),
@@ -121,17 +182,21 @@ pub async fn set_instance_connection_preference(
     context: State<'_, AppContext>,
 ) -> Result<InstanceConnectionStatusResponse, FrontendError> {
     let current = context.load_state().await;
-    if !current
+    let server = current
         .provisioned_servers
         .iter()
-        .any(|server| server.instance_id == payload.instance_id)
-    {
-        return Err(AppError::NotFound(format!(
-            "Instance {} is not provisioned",
-            payload.instance_id
-        ))
-        .into());
-    }
+        .find(|server| server.instance_id == payload.instance_id)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Instance {} is not provisioned",
+                payload.instance_id,
+            ))
+        })?;
+    require_kvm_backend(
+        server.execution_backend,
+        payload.instance_id,
+        "VM connection switching",
+    )?;
     if payload.preference == ConnectionPreference::CloudflareTurn {
         if !current.cloudflare_turn.enabled {
             return Err(AppError::InvalidInput(
@@ -217,6 +282,7 @@ pub async fn set_instance_connection_preference(
     Ok(InstanceConnectionStatusResponse {
         instance_id,
         network,
+        docker_relay: None,
         manual_turn_switching_enabled: turn_enabled
             && tokio::task::spawn_blocking(cloudflare_turn::load_secret)
                 .await
@@ -302,10 +368,18 @@ pub async fn save_cloudflare_turn_settings(
             for server in &mut state.provisioned_servers {
                 server.network.client_revision = server.network.client_revision.saturating_add(1);
                 server.network.updated_at = Some(validated_at.clone());
-                server.network.cloudflare_turn.enabled = enabled;
+                let instance_turn_enabled =
+                    enabled && server.execution_backend == Some(ExecutionBackend::Kvm);
+                server.network.cloudflare_turn.enabled = instance_turn_enabled;
                 server.network.cloudflare_turn.credential_ref =
-                    enabled.then(|| cloudflare_turn::credential_ref().to_string());
-                if !enabled && server.network.preference == ConnectionPreference::CloudflareTurn {
+                    instance_turn_enabled.then(|| cloudflare_turn::credential_ref().to_string());
+                if server.execution_backend != Some(ExecutionBackend::Kvm) {
+                    server.network.cloudflare_turn.availability =
+                        noland_network_contracts::state::PathAvailability::Unavailable;
+                }
+                if !instance_turn_enabled
+                    && server.network.preference == ConnectionPreference::CloudflareTurn
+                {
                     server.network.preference = ConnectionPreference::Auto;
                 }
             }

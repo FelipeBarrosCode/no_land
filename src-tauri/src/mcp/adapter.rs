@@ -138,10 +138,12 @@ impl Backend for DesktopBackend {
         if tool == "instance_create" {
             let state = self.context.load_state().await;
             let cache = self.context.offer_cache.read().await;
-            let offer = cache
+            let mut matches = cache
                 .iter()
-                .find(|o| Some(o.id) == args["offer_id"].as_u64())
-                .ok_or("Search offers again before renting")?;
+                .filter(|offer| Some(offer.id) == args["offer_id"].as_u64());
+            let offer = matches.next().filter(|_| matches.next().is_none()).ok_or(
+                "Search offers again before renting; the offer ID must identify one candidate",
+            )?;
             if crate::services::app_context::rental_fingerprint(offer, &state)
                 != text(args, "offer_fingerprint")?
             {
@@ -326,6 +328,7 @@ impl Backend for DesktopBackend {
                     .await
                     .map_err(|e| e.details.unwrap_or(e.message))?;
                 Ok(json!(offers
+                    .offers
                     .iter()
                     .map(|offer| {
                         let mut value = json!(offer);
@@ -344,11 +347,10 @@ impl Backend for DesktopBackend {
                 let offer = args["offer_id"].as_u64().ok_or("offer_id required")?;
                 let gb = args["storage_gb"].as_u64().ok_or("storage_gb required")? as u32;
                 let cache = self.context.offer_cache.read().await;
-                let candidate = cache
-                    .iter()
-                    .find(|o| o.id == offer)
+                let mut matches = cache.iter().filter(|candidate| candidate.id == offer);
+                let candidate = matches.next().filter(|_| matches.next().is_none())
                     .cloned()
-                    .ok_or("Search offers again before renting")?;
+                    .ok_or("Search offers again before renting; the offer ID must identify one candidate")?;
                 drop(cache);
                 OrchestrationService::start_approved_rental(
                     app.clone(),

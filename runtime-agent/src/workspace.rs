@@ -921,10 +921,10 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Store, App, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let store = Store {
+        let store = Store::from_paths(crate::store::StorePaths {
             data: root.join("data"),
             state: root.join("state"),
-        };
+        });
         store.init().unwrap();
         let source = root.join("software");
         fs::create_dir_all(source.join("user")).unwrap();

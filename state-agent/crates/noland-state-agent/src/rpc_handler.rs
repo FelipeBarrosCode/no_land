@@ -61,7 +61,11 @@ impl AgentRpc {
                 let unfinished = agent.db.unfinished_operation_count_for_health()?;
                 let observer = agent.observer.status(agent.hub.queue.dropped());
                 let mut health = serde_json::to_value(HealthStatus {
-                    status: if observer.state == crate::observer::ObserverCapabilityState::Active {
+                    status: if matches!(
+                        observer.state,
+                        crate::observer::ObserverCapabilityState::Active
+                            | crate::observer::ObserverCapabilityState::OnDemand
+                    ) {
                         "ok".into()
                     } else {
                         "degraded".into()
@@ -85,6 +89,11 @@ impl AgentRpc {
                     json!(agent.operations.running_snapshots().len()),
                 );
                 fields.insert("observer".into(), serde_json::to_value(observer)?);
+                if agent.config.docker_session.is_some() {
+                    fields.insert("storage_mode".into(), "docker-on-demand".into());
+                    fields.insert("pre_upload_sync_required".into(), true.into());
+                    fields.insert("scoped_restore_supported".into(), true.into());
+                }
                 Ok(health)
             }
             "ListApps" => {
@@ -97,6 +106,40 @@ impl AgentRpc {
                 let apps = apps
                     .iter()
                     .map(serialize_app_identity)
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(serde_json::Value::Array(apps))
+            }
+            "GetUploadPreparation" if agent.config.docker_session.is_some() => {
+                let app_id = AppId(req_str(&request.params, "app_id")?);
+                let mode = BackupMode::parse(
+                    request
+                        .params
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("complete_application"),
+                );
+                crate::docker_upload::preparation(agent, &app_id, mode)
+            }
+            "ListDockerUploadApps" if agent.config.docker_session.is_some() => {
+                agent.discover()?;
+                let session = agent.config.docker_session.as_ref().expect("Docker mode");
+                let scan = noland_discovery::discover_container(&agent.config.home, &session.data);
+                let apps = scan
+                    .apps
+                    .into_iter()
+                    .map(|app| {
+                        let mut value = serialize_app_identity(&app)?;
+                        let preparation = crate::docker_upload::preparation(
+                            agent,
+                            &app.app_id,
+                            BackupMode::CompleteApplication,
+                        );
+                        value["upload_ready"] = preparation.is_ok().into();
+                        if let Err(error) = preparation {
+                            value["upload_unavailable_reason"] = error.to_string().into();
+                        }
+                        Ok(value)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(serde_json::Value::Array(apps))
             }
@@ -182,6 +225,11 @@ impl AgentRpc {
                     .get("app_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("*");
+                if agent.config.docker_session.is_some() && matches!(app_id_raw, "*" | "_all") {
+                    return Err(StateError::Invalid(
+                        "Select an app for Docker's sync-before-upload operation".into(),
+                    ));
+                }
                 let mode = if legacy_selection {
                     BackupMode::parse(
                         request
@@ -1926,6 +1974,57 @@ fn decode_hex_key(hex: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn docker_initial_inventory_includes_apps_before_upload_mapping() {
+        let root = std::env::temp_dir().join(format!("docker-list-{}", Uuid::new_v4()));
+        let mut config = crate::AgentConfig::isolated(root.clone());
+        let data = config.home.join("data");
+        config.docker_session = Some(LogicalSessionPaths {
+            home: config.home.clone(),
+            config: config.home.join("config"),
+            data: data.clone(),
+            cache: config.home.join("cache"),
+        });
+        std::fs::create_dir_all(data.join("applications")).unwrap();
+        std::fs::write(
+            data.join("applications/unmapped-game.desktop"),
+            "[Desktop Entry]\nName=Unmapped Game\nExec=vglrun /opt/unmapped-game/game\n",
+        )
+        .unwrap();
+        let id = Uuid::new_v4();
+        let registrations = data.join("noland-runtime/apps");
+        std::fs::create_dir_all(&registrations).unwrap();
+        std::fs::write(
+            registrations.join(format!("{id}.json")),
+            json!({
+                "id":id,"name":"Registered Game","file":"/opt/registered/game",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let agent = Arc::new(StateAgent::boot(config).unwrap());
+        let rpc = AgentRpc(agent);
+        let response = rpc
+            .handle(&RpcRequest {
+                id: "inventory".into(),
+                method: "ListDockerUploadApps".into(),
+                params: json!({}),
+            })
+            .await
+            .unwrap();
+        let rows = response.as_array().unwrap();
+        for app_id in [
+            "desktop:unmapped-game".to_owned(),
+            format!("noland:runtime:{id}"),
+        ] {
+            let app = rows.iter().find(|app| app["app_id"] == app_id).unwrap();
+            assert_eq!(app["upload_ready"], false);
+            assert!(app["upload_unavailable_reason"].as_str().is_some());
+        }
+        assert!(rows.iter().all(|app| app["app_id"] != "*"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn browsing_reads_the_committed_index_without_synchronous_discovery() {

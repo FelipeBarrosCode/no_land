@@ -9,6 +9,7 @@ import type {
 } from "./feedbackTypes";
 
 export const FEEDBACK_CACHE_TTL_MS = 60_000;
+const CURRENT_POLICY = "2";
 const MAX_PROVIDER_ID = "9223372036854775807";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const uuid = (value: unknown): boolean => typeof value === "string" && UUID.test(value);
@@ -45,7 +46,7 @@ export function defaultFeedbackProgram(): FeedbackProgramState {
     schemaVersion: 1, enabled: false, enrollmentStatus: "not_enrolled",
     installationId: null, userId: null, credentialRef: null, deletionCodeRef: null,
     consentEpoch: 0, privacyVersion: null, termsVersion: null, consentedAt: null,
-    optionalContextEnabled: false, pendingControlAction: null,
+    v2ParticipationAccepted: false, optionalContextEnabled: false, pendingControlAction: null,
     enrollmentRequestId: null, enrollmentProofRef: null, enrollmentStartedAt: null,
     receiptId: null, receiptStatus: null, receiptTokenRef: null, collectionPaused: false,
   };
@@ -57,10 +58,11 @@ export function normalizeFeedbackProgram(value: unknown): FeedbackProgramState {
     (state.collectionPaused !== undefined && typeof state.collectionPaused !== "boolean")) return defaultFeedbackProgram();
   const control = object(state.pendingControlAction);
   const pending: FeedbackControl | null = state.pendingControlAction === null ? null :
-    (control.kind === "consent" || control.kind === "delete") && uuid(control.requestId) &&
+    (control.kind === "consent" || control.kind === "accept_v2" || control.kind === "delete") && uuid(control.requestId) &&
     count(control.expectedEpoch) > 0 && typeof control.enabled === "boolean" && typeof control.optionalContextEnabled === "boolean"
       ? { kind: control.kind, requestId: control.requestId as string, expectedEpoch: count(control.expectedEpoch),
-        enabled: control.enabled, optionalContextEnabled: control.optionalContextEnabled } : null;
+        enabled: control.enabled, optionalContextEnabled: control.optionalContextEnabled,
+        ...(control.withdrawAfterAcknowledgement === true ? { withdrawAfterAcknowledgement: true } : {}) } : null;
   if (state.pendingControlAction !== null && pending === null) return defaultFeedbackProgram();
   if ([state.credentialRef, state.deletionCodeRef, state.enrollmentProofRef, state.receiptTokenRef]
     .some((value) => value !== null && value !== undefined && !reference(value))) return defaultFeedbackProgram();
@@ -71,6 +73,7 @@ export function normalizeFeedbackProgram(value: unknown): FeedbackProgramState {
     credentialRef: text(state.credentialRef), deletionCodeRef: text(state.deletionCodeRef),
     consentEpoch: count(state.consentEpoch), privacyVersion: text(state.privacyVersion),
     termsVersion: text(state.termsVersion), consentedAt: text(state.consentedAt),
+    v2ParticipationAccepted: state.v2ParticipationAccepted === true,
     optionalContextEnabled: state.optionalContextEnabled === true, pendingControlAction: pending,
     enrollmentRequestId: text(state.enrollmentRequestId), enrollmentProofRef: text(state.enrollmentProofRef),
     enrollmentStartedAt: text(state.enrollmentStartedAt), receiptId: text(state.receiptId), receiptStatus: text(state.receiptStatus),
@@ -89,8 +92,16 @@ export function normalizeFeedbackStatus(value: unknown): FeedbackProgramStatus {
   const state = normalizeFeedbackProgram(value);
   const configured = raw.configured === true;
   const supported = raw.supported === true;
+  const enrollment = raw.rentalEnrollment;
+  const rentalEnrollment = raw.schemaVersion !== 1 ? null :
+    enrollment === "required" || enrollment === "pending" || enrollment === "unavailable" ? enrollment :
+    enrollment === "ready" && state.v2ParticipationAccepted && state.enrollmentStatus === "enrolled" &&
+      state.privacyVersion === CURRENT_POLICY && state.termsVersion === CURRENT_POLICY &&
+      uuid(state.installationId) && uuid(state.userId) && reference(state.credentialRef) && reference(state.deletionCodeRef) &&
+      state.credentialRef !== state.deletionCodeRef && state.consentEpoch > 0 && date(state.consentedAt) ? "ready" : null;
   return {
-    ...state, enabled: state.enabled && configured && supported,
+    ...state, rentalEnrollment,
+    enabled: state.enabled && configured && supported,
     configured, supported, pendingSessions: count(raw.pendingSessions),
     statusMessage: text(raw.statusMessage),
   };
@@ -113,13 +124,13 @@ export function feedbackPolicyUrl(value: unknown): string | null {
 
 export function parseFeedbackDocument(value: unknown): FeedbackProgramDocument {
   const raw = object(value);
-  if (raw.schemaVersion !== 1 || typeof raw.available !== "boolean" ||
-    typeof raw.collectionPaused !== "boolean" || !text(raw.privacyVersion) || !text(raw.termsVersion)) {
+  if (raw.schemaVersion !== 2 || raw.privacyVersion !== CURRENT_POLICY || raw.termsVersion !== CURRENT_POLICY ||
+    typeof raw.available !== "boolean" || typeof raw.collectionPaused !== "boolean") {
     throw new Error("The feedback service returned an unsupported program document.");
   }
   return {
-    schemaVersion: 1, available: raw.available, collectionPaused: raw.collectionPaused,
-    privacyVersion: raw.privacyVersion as string, termsVersion: raw.termsVersion as string,
+    schemaVersion: 2, available: raw.available, collectionPaused: raw.collectionPaused,
+    privacyVersion: raw.privacyVersion, termsVersion: raw.termsVersion,
     privacyUrl: feedbackPolicyUrl(raw.privacyUrl) ?? "", termsUrl: feedbackPolicyUrl(raw.termsUrl) ?? "",
     deletionUrl: feedbackPolicyUrl(raw.deletionUrl) ?? "", contact: text(raw.contact) ?? "",
     disclosure: text(raw.disclosure) ?? "", metrics: Array.isArray(raw.metrics) ? raw.metrics : [],
@@ -127,8 +138,9 @@ export function parseFeedbackDocument(value: unknown): FeedbackProgramDocument {
 }
 
 export function canJoinFeedback(status: FeedbackProgramStatus, document: FeedbackProgramDocument | null): boolean {
-  return status.configured && status.supported && !status.collectionPaused && status.pendingControlAction === null &&
-    document !== null && document.available && !document.collectionPaused &&
+  return status.rentalEnrollment === "required" && status.configured && status.supported && status.pendingControlAction === null &&
+    document?.schemaVersion === 2 && document.privacyVersion === CURRENT_POLICY && document.termsVersion === CURRENT_POLICY &&
+    document.available && !document.collectionPaused &&
     !!document.privacyUrl && !!document.termsUrl && !!document.deletionUrl && !!document.contact && !!document.disclosure;
 }
 

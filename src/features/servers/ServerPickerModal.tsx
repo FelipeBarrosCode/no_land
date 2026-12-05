@@ -7,6 +7,7 @@ import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import type {
   OfferCandidate,
   OfferCountryAvailability,
+  OfferSearchCoverage,
   ServerPreferences,
 } from "../../lib/types";
 import { APP_PROMPTS } from "../../prompts/appPrompts";
@@ -17,12 +18,16 @@ import { useFeedbackSummaries } from "../feedback/useFeedbackSummaries";
 import { useFeedbackStore } from "../feedback/feedbackStore";
 import { MIN_STORAGE_GB, storageAllocationLimit, isValidStorageAllocation } from "../../lib/storageAllocation";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
+import { invokeSafe } from "../../lib/tauri";
+import { FeedbackProgramModal } from "../feedback/FeedbackProgramModal";
+import { dockerRentalError, useDockerStorageQuote, useDockerTestOffers } from "./useDockerTestOffers";
 
 interface Props {
   open: boolean;
   onClose: () => void;
   offers: OfferCandidate[];
-  selectedOfferId: number | null;
+  offersCoverage: OfferSearchCoverage | null;
+  selectedOfferKey: string | null;
   serverPreferences: ServerPreferences;
   storageGb: number;
   availableCountries: OfferCountryAvailability[];
@@ -40,7 +45,8 @@ interface Props {
     latitude: number;
     longitude: number;
   }) => Promise<void>;
-  onSelectOffer: (offerId: number, storageGb: number) => Promise<void>;
+  onSelectOffer: (candidateKey: string, storageGb: number) => Promise<void>;
+  onDockerTestRent: (request: Promise<string>) => void;
   onUpdateServerPreferences: (
     payload: Partial<ServerPreferences>,
   ) => Promise<void>;
@@ -61,26 +67,6 @@ type SortMode =
 
 const GLOBAL_COUNTRY_CODE = "GLOBAL";
 
-/* Fallback shown while Vast availability is loading (or when it fails). */
-const FALLBACK_COUNTRIES: CountryOption[] = [
-  { code: GLOBAL_COUNTRY_CODE, label: "Global", offerCount: null },
-  { code: "AU", label: "Australia", offerCount: null },
-  { code: "BR", label: "Brazil", offerCount: null },
-  { code: "CA", label: "Canada", offerCount: null },
-  { code: "FR", label: "France", offerCount: null },
-  { code: "DE", label: "Germany", offerCount: null },
-  { code: "IT", label: "Italy", offerCount: null },
-  { code: "JP", label: "Japan", offerCount: null },
-  { code: "NL", label: "Netherlands", offerCount: null },
-  { code: "NO", label: "Norway", offerCount: null },
-  { code: "PL", label: "Poland", offerCount: null },
-  { code: "SG", label: "Singapore", offerCount: null },
-  { code: "ES", label: "Spain", offerCount: null },
-  { code: "SE", label: "Sweden", offerCount: null },
-  { code: "GB", label: "United Kingdom", offerCount: null },
-  { code: "US", label: "United States", offerCount: null },
-];
-
 function countryLabel(code: string): string {
   if (!code || code.toUpperCase() === GLOBAL_COUNTRY_CODE) {
     return translate("generated.a258b30f88c30650");
@@ -98,12 +84,16 @@ function countryLabel(code: string): string {
   return code.toUpperCase();
 }
 
-function formatHourlyPrice(price: number): string {
+function runtimeLabel(offer: OfferCandidate): string {
+  return offer.executionBackend === "docker" ? translate("runtime.docker") : translate("runtime.kvm");
+}
+
+function formatHourlyPrice(price: number, exact = false): string {
   if (!Number.isFinite(price) || price <= 0) {
     return translate("generated.a683c5c5349f6f7f");
   }
 
-  return `$${price.toFixed(4)}/hr`;
+  return translate("offers.rental.price", { price: exact ? price.toFixed(6).replace(/0{1,2}$/, "") : price.toFixed(4) });
 }
 
 function parseOptionalNumber(value: string): number | null {
@@ -174,8 +164,9 @@ function formatTimeRemaining(hours: number): string {
 export function ServerPickerModal({
   open,
   onClose,
-  offers,
-  selectedOfferId,
+  offers: kvmOffers,
+  offersCoverage: kvmCoverage,
+  selectedOfferKey,
   serverPreferences,
   storageGb,
   availableCountries,
@@ -188,11 +179,12 @@ export function ServerPickerModal({
   onPreviousPage,
   onManualLocationSave,
   onSelectOffer,
+  onDockerTestRent,
   onUpdateServerPreferences,
 }: Props) {
-  const [countryCode, setCountryCode] = useState(
-    serverPreferences.geolocationCountryCode || GLOBAL_COUNTRY_CODE,
-  );
+  const [pendingCountry, setPendingCountry] = useState<string | null>(null);
+  const countryUpdate = useRef(false);
+  const countryCode = pendingCountry ?? (serverPreferences.geolocationCountryCode || GLOBAL_COUNTRY_CODE);
   const [sortMode, setSortMode] = useState<SortMode>("recommended");
   const [minPriceInput, setMinPriceInput] = useState("");
   const [maxPriceInput, setMaxPriceInput] = useState("");
@@ -202,47 +194,37 @@ export function ServerPickerModal({
     String(serverPreferences.storageGb || storageGb || ""),
   );
   const storageInputRef = useRef(storageInput);
-  const [pendingOfferId, setPendingOfferId] = useState<number | null>(null);
+  const [market, setMarket] = useState<"kvm" | "docker">("kvm");
+  const [selection, setSelection] = useState<{ candidateKey: string; marketId: string | null } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submission = useRef(false);
+  const [rentalError, setRentalError] = useState<string | null>(null);
   const [reviewOffer, setReviewOffer] = useState<OfferCandidate | null>(null);
+  const [reviewFeedback, setReviewFeedback] = useState(false);
   const retryFeedbackReads = useFeedbackStore((state) => state.retryReads);
+  const enrollment = useFeedbackStore((state) => state.status.rentalEnrollment);
+  const docker = useDockerTestOffers(open && market === "docker", serverPreferences, !!selection || submitting || !!pendingCountry);
+  const dockerMarket = docker.available && market === "docker";
+  const enrollmentBlocked = !dockerMarket && (enrollment === "required" || enrollment === "pending" || enrollment === "unavailable");
+  const offers = useMemo(() => dockerMarket
+    ? (docker.market?.offers ?? []).map(({ offer, hourlyMicrousd }) => ({ ...offer, hourlyPrice: hourlyMicrousd / 1_000_000 }))
+    : kvmOffers, [docker.market, dockerMarket, kvmOffers]);
+  const offersCoverage = dockerMarket ? docker.market?.coverage : kvmCoverage;
+  const marketSearching = dockerMarket ? docker.loading : searchingOffers;
+  const marketPage = dockerMarket ? docker.page : offersPage;
+  const marketHasNextPage = dockerMarket ? docker.market?.hasNextPage : offersHasNextPage;
 
   const countryOptions = useMemo<CountryOption[]>(() => {
-    if (availableCountries.length === 0) {
-      return FALLBACK_COUNTRIES;
-    }
-    const mapped: CountryOption[] = availableCountries
+    const availability = dockerMarket ? docker.market?.availableCountries ?? [] : availableCountries;
+    const countries = availability.filter(({ code, offerCount }) => offerCount > 0 && /^[A-Z]{2}$/i.test(code))
       .map(({ code, offerCount }) => ({
-        code: code.toUpperCase(),
-        label: countryLabel(code),
-        offerCount,
-      }))
-      .filter((option) => option.code.length === 2);
-    const globalCount = mapped.reduce(
-      (total, option) => total + (option.offerCount ?? 0),
-      0,
-    );
-    const current = (
-      serverPreferences.geolocationCountryCode || GLOBAL_COUNTRY_CODE
-    ).toUpperCase();
-    if (
-      current &&
-      current !== GLOBAL_COUNTRY_CODE &&
-      !mapped.some((option) => option.code === current)
-    ) {
-      mapped.push({ code: current, label: countryLabel(current), offerCount: 0 });
-    }
-    const sorted = mapped.sort((left, right) =>
-      left.label.localeCompare(right.label),
-    );
+        code: code.toUpperCase(), label: countryLabel(code), offerCount,
+      }));
     return [
-      { code: GLOBAL_COUNTRY_CODE, label: "Global", offerCount: globalCount },
-      ...sorted,
+      { code: GLOBAL_COUNTRY_CODE, label: countryLabel(GLOBAL_COUNTRY_CODE), offerCount: null },
+      ...countries.sort((left, right) => left.label.localeCompare(right.label)),
     ];
-  }, [availableCountries, serverPreferences.geolocationCountryCode]);
-
-  useEffect(() => {
-    setCountryCode(serverPreferences.geolocationCountryCode || GLOBAL_COUNTRY_CODE);
-  }, [serverPreferences.geolocationCountryCode]);
+  }, [availableCountries, dockerMarket, docker.market]);
 
   useEffect(() => {
     const nextStorage = String(serverPreferences.storageGb || "");
@@ -304,7 +286,8 @@ export function ServerPickerModal({
           return left.reliability - right.reliability;
         case "recommended":
         default:
-          return right.score - left.score;
+          // The native order already includes locality tiers and score tie-breakers.
+          return 0;
       }
     });
   }, [
@@ -317,65 +300,99 @@ export function ServerPickerModal({
   ]);
 
   // Enrichment never participates in the provider-based filter/sort above.
-  const feedback = useFeedbackSummaries(displayedOffers.map((offer) => offer.machineId), open);
+  const feedback = useFeedbackSummaries(displayedOffers.map((offer) => offer.machineId), open && !dockerMarket);
 
-  const pendingOffer = offers.find((offer) => offer.id === pendingOfferId);
+  const pendingOffer = offers.find((offer) => offer.candidateKey === selection?.candidateKey);
+  const dockerSelection = pendingOffer?.executionBackend === "docker";
+  const minStorageGb = dockerSelection ? docker.market?.minimumStorageGb ?? MIN_STORAGE_GB : MIN_STORAGE_GB;
   const maxStorageGb = storageAllocationLimit(pendingOffer?.availableStorageGb ?? 0);
-  const storageValid = !!pendingOffer && isValidStorageAllocation(storageInput, maxStorageGb);
+  const storageValid = !!pendingOffer && isValidStorageAllocation(storageInput, maxStorageGb, minStorageGb);
+  const marketId = selection?.marketId;
+  const dockerPricing = useDockerStorageQuote(open && dockerSelection && storageValid && marketId && marketId === docker.market?.marketId
+    ? { marketId, candidateKey: pendingOffer.candidateKey, storageGb: Number(storageInput) }
+    : null);
+  const dockerQuote = dockerPricing.quote;
+  const quoteReady = !dockerSelection || dockerQuote?.storageGb === Number(storageInput);
 
   async function confirmProvisioning() {
-    if (busy || pendingOfferId === null || !pendingOffer ||
-      !isValidStorageAllocation(storageInputRef.current, maxStorageGb)) {
-      return;
-    }
-
+    if (busy || countryUpdate.current || submission.current || reviewFeedback || enrollmentBlocked || !pendingOffer || !storageValid || !quoteReady) return;
     const effectiveStorage = Number(storageInputRef.current);
-    const offerId = pendingOfferId;
-    setPendingOfferId(null);
-    await onSelectOffer(offerId, effectiveStorage);
+    if (!isValidStorageAllocation(storageInputRef.current, maxStorageGb, minStorageGb)
+      || (dockerSelection && dockerQuote?.storageGb !== effectiveStorage)) return;
+    submission.current = true;
+    setSubmitting(true);
+    setRentalError(null);
+    try {
+      if (pendingOffer.executionBackend === "docker") {
+        if (!dockerQuote) return;
+        const request = invokeSafe<string>("rent_docker_test_offer", {
+          quoteId: dockerQuote.quoteId, candidateKey: pendingOffer.candidateKey,
+        });
+        onDockerTestRent(request);
+        await request.catch(() => {}); // The provisioning route owns this outcome.
+      } else {
+        await onSelectOffer(pendingOffer.candidateKey, effectiveStorage);
+      }
+    } catch (error) {
+      setRentalError(dockerRentalError(error));
+      if (dockerSelection) docker.refresh();
+    } finally {
+      setSelection(null);
+      submission.current = false;
+      setSubmitting(false);
+    }
   }
 
   useEffect(() => {
     if (!open) {
       setReviewOffer(null);
-      setPendingOfferId(null);
+      setReviewFeedback(false);
+      setSelection(null);
+      setRentalError(null);
     }
   }, [open]);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape" && open && !reviewOffer) {
-        onClose();
+      if (event.key === "Escape" && open && !reviewOffer && !reviewFeedback && !submission.current) {
+        if (selection) setSelection(null);
+        else onClose();
       }
     }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose, reviewOffer]);
+  }, [open, onClose, reviewOffer, reviewFeedback, selection]);
 
 
   if (!open) {
     return null;
   }
 
-  async function runCountrySearch() {
-    const isGlobal = countryCode === GLOBAL_COUNTRY_CODE;
-
-    if (!isGlobal) {
-      await onManualLocationSave({
-        city: "",
-        region: "",
-        country: countryLabel(countryCode),
-        latitude: 0,
-        longitude: 0,
-      });
+  async function runCountrySearch(nextCountry: string) {
+    if (countryUpdate.current || busy || submission.current || nextCountry === countryCode) return;
+    countryUpdate.current = true;
+    setPendingCountry(nextCountry);
+    setSelection(null);
+    setRentalError(null);
+    try {
+      if (nextCountry !== GLOBAL_COUNTRY_CODE) {
+        await onManualLocationSave({ city: "", region: "", country: countryLabel(nextCountry), latitude: 0, longitude: 0 });
+      }
+      await onUpdateServerPreferences({ geolocationCountryCode: nextCountry });
+      if (!dockerMarket) await onSearchOffers(1);
+    } finally {
+      countryUpdate.current = false;
+      setPendingCountry(null);
     }
+  }
 
-    await onUpdateServerPreferences({
-      geolocationCountryCode: isGlobal ? GLOBAL_COUNTRY_CODE : countryCode,
-    });
-
-    await onSearchOffers(1);
+  function changePage(direction: -1 | 1) {
+    if (busy || submitting || marketSearching || pendingCountry) return;
+    setSelection(null);
+    setRentalError(null);
+    if (dockerMarket) docker.setPage(marketPage + direction);
+    else void (direction === -1 ? onPreviousPage() : onNextPage());
   }
 
   return (
@@ -399,32 +416,46 @@ export function ServerPickerModal({
             variant="icon"
           />
         </div>
-        <Button variant="ghost" onClick={onClose}>
+        <Button variant="ghost" disabled={submitting} onClick={onClose}>
           {translate("generated.7d9eb7acb13e2462")}
         </Button>
       </div>
 
       <ModalBody className="px-5 py-4">
-        {(busy || searchingOffers) && (
+        {(pendingCountry || busy || marketSearching) && (
           <p
             className="mb-4 text-[1.1rem] text-[#9ec4df]"
             aria-live="polite"
             aria-busy="true"
           >
-            {searchingOffers
+            {marketSearching
               ? translate("generated.bbe907781f630060")
               : translate("generated.4a0663e7879751f8")}
           </p>
         )}
 
-        <div className="mb-3 grid gap-3 rounded border border-[#3e4270] p-3 md:grid-cols-[minmax(14rem,1fr)_auto] md:items-end">
+        {docker.available && (
+          <div className="mb-3 flex gap-2">
+            <Button variant={dockerMarket ? "ghost" : "secondary"} aria-pressed={!dockerMarket} disabled={submitting || busy}
+              onClick={() => { setMarket("kvm"); setSelection(null); setRentalError(null); }}>
+              {translate("runtime.kvm")}
+            </Button>
+            <Button variant={dockerMarket ? "secondary" : "ghost"} aria-pressed={dockerMarket} disabled={submitting || busy}
+              onClick={() => { setMarket("docker"); setSelection(null); setRentalError(null); }}>
+              {translate("runtime.docker")}
+            </Button>
+          </div>
+        )}
+        <div className="mb-3 rounded border border-[#3e4270] p-3">
           <label className="flex min-w-0 flex-col justify-end">
             <span className="block pb-1 text-[1.2rem] leading-none text-[#b4c8de]">
               {translate("generated.701d021d08c54579")}
             </span>
             <Dropdown
-              value={countryCode}
-              onValueChange={(nextValue) => setCountryCode(nextValue)}
+              value={countryOptions.some((option) => option.code === countryCode) ? countryCode : GLOBAL_COUNTRY_CODE}
+              aria-label={translate("generated.701d021d08c54579")}
+              disabled={busy || submitting || !!pendingCountry}
+              onValueChange={(nextValue) => void runCountrySearch(nextValue)}
             >
               {countryOptions.map((option) => (
                 <DropdownOption key={option.code} value={option.code}>
@@ -437,16 +468,6 @@ export function ServerPickerModal({
             </Dropdown>
           </label>
 
-          <Button
-            variant="secondary"
-            className="h-11"
-            disabled={busy || searchingOffers || !countryCode}
-            loading={searchingOffers}
-            loadingText={translate("generated.78c9d9f6ace0e9b8")}
-            onClick={runCountrySearch}
-          >
-            {translate("generated.0596e05fae2b7f3f")}
-          </Button>
         </div>
 
         <details className="mb-3 rounded border border-[#3e4270] bg-[#0b0f23]/50 p-3">
@@ -658,10 +679,17 @@ export function ServerPickerModal({
           </div>
         </details>
 
+        {dockerMarket && <p className="mb-3 text-sm text-[#ffd78a]">{translate("offers.docker.unverified")}</p>}
+        {dockerMarket && docker.error && <p role="alert" className="mb-3 break-words text-[#ffd78a]">{docker.error}</p>}
+        {rentalError && <p role="alert" className="mb-3 break-words text-[#ffd78a]">{rentalError}</p>}
         <p className="mb-3 text-[1rem] text-[#9ec4df]" aria-live="polite">
-          {translate("generated.d604310a789a1848")} {displayedOffers.length} {translate("generated.28391d3bc64ec15c")} {offers.length} {translate("generated.80078650c6d04361")} {offersPage}
+          {translate("generated.d604310a789a1848")} {displayedOffers.length} {translate("generated.28391d3bc64ec15c")} {docker.market && dockerMarket ? docker.market.totalOffers : offers.length}
+          {" "}{translate("generated.80078650c6d04361")} {marketPage}
         </p>
 
+        {offersCoverage?.partitions.some((partition) => partition.truncated || partition.failed) && (
+          <p className="mb-3 text-sm text-[#ffd78a]" role="status">{translate("offers.coverage.partial")}</p>
+        )}
         <p className="mb-3 text-sm text-[#9ec4df]">{translate("feedback.vast.order")}</p>
         {feedback.enabled && feedback.loading && <p role="status" className="mb-2 text-[#9ec4df]">{translate("feedback.loading")}</p>}
         {feedback.enabled && feedback.error && <div role="status" className="mb-3 flex flex-wrap items-center gap-2 text-[#ffd78a]">
@@ -669,15 +697,17 @@ export function ServerPickerModal({
         </div>}
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {displayedOffers.length === 0 ? (
-            <Card className="col-span-full text-[1.3rem] text-[#b4c8de]">
-              {translate("generated.e335c7d902b4c455")}
-            </Card>
+            !marketSearching && !(dockerMarket && docker.error) && (
+              <Card className="col-span-full text-[1.3rem] text-[#b4c8de]">
+                {dockerMarket ? translate("offers.docker.empty") : translate("generated.e335c7d902b4c455")}
+              </Card>
+            )
           ) : (
             displayedOffers.map((offer) => {
-              const isSelected = offer.id === selectedOfferId;
+              const isSelected = offer.candidateKey === selectedOfferKey;
               return (
                 <Card
-                  key={offer.id}
+                  key={offer.candidateKey}
                   className={`min-w-0 border-2 transition ${
                     isSelected
                       ? "border-neon-lime shadow-[0_0_0_2px_#090a17,inset_0_0_0_2px_#304126]"
@@ -699,7 +729,7 @@ export function ServerPickerModal({
                       <span className="block text-[7px] uppercase tracking-[0.12em] text-[#7fa8cc]">
                         {translate("generated.c9b3c38247f744e1")}
                       </span>
-                      {formatHourlyPrice(offer.hourlyPrice)}
+                      {formatHourlyPrice(offer.hourlyPrice, offer.executionBackend === "docker")}
                     </span>
                   </div>
 
@@ -708,6 +738,9 @@ export function ServerPickerModal({
                   </p>
 
                   <div className="mt-2 flex flex-wrap gap-1">
+                    <span className="border border-neon-cyan/50 bg-neon-cyan/10 px-1.5 py-0.5 text-[10px] text-neon-cyan">
+                      {runtimeLabel(offer)}
+                    </span>
                     {offer.isVerified && (
                       <span className="border border-neon-lime/50 bg-neon-lime/10 px-1.5 py-0.5 text-[10px] text-neon-lime">
                         {translate("generated.79b46a980fb01f24")}
@@ -746,7 +779,7 @@ export function ServerPickerModal({
                     </p>
                     <p>{translate("generated.de285d5895c16b9d")} {formatSpeed(offer.internetDownMbps)}</p>
                     <p>{translate("generated.63ff1ae736db3dd6")} {formatSpeed(offer.internetUpMbps)}</p>
-                    <MachineFeedback offer={offer} enabled={feedback.enabled} unavailable={!!feedback.error}
+                    <MachineFeedback offer={offer} enabled={offer.executionBackend === "kvm" && feedback.enabled} unavailable={!!feedback.error}
                       summary={feedback.summaries[feedbackMachineId(offer.machineId) ?? ""]}
                       onReviews={() => setReviewOffer(offer)} />
                   </div>
@@ -754,15 +787,18 @@ export function ServerPickerModal({
                   <Button
                     className="mt-3 w-full"
                     variant={isSelected ? "secondary" : "primary"}
-                    disabled={busy}
-                    loading={busy && isSelected}
+                    disabled={busy || submitting || marketSearching || !!pendingCountry}
+                    loading={submitting && selection?.candidateKey === offer.candidateKey}
                     loadingText={translate("generated.091881c9b995c77e")}
-                     onClick={() => {
-                       const nextStorage = String(serverPreferences.storageGb || storageGb || "");
-                       setStorageInput(nextStorage);
-                       storageInputRef.current = nextStorage;
-                       setPendingOfferId(offer.id);
-                     }}
+                    onClick={() => {
+                      const dockerPage = offer.executionBackend === "docker" ? docker.market : null;
+                      if (offer.executionBackend === "docker" && !dockerPage) return;
+                      const nextStorage = String(dockerPage?.storageGb ?? (serverPreferences.storageGb || storageGb || ""));
+                      setStorageInput(nextStorage);
+                      storageInputRef.current = nextStorage;
+                      setRentalError(null);
+                      setSelection({ candidateKey: offer.candidateKey, marketId: dockerPage?.marketId ?? null });
+                    }}
                   >
                     {isSelected ? translate("generated.41112adcd22c7aa1") : translate("generated.8187bebd12c29bf6")}
                   </Button>
@@ -774,24 +810,24 @@ export function ServerPickerModal({
 
         <div className="mt-4 flex items-center justify-between gap-3 border-t border-[#3e4270] pt-3">
           <p className="font-display text-[10px] uppercase tracking-[0.12em] text-[#9ec4df]">
-            {translate("generated.5621fef29e0239c9")} {offersPage}
+            {translate("generated.5621fef29e0239c9")} {marketPage}
           </p>
           <div className="flex items-center gap-2">
             <Button
               variant="ghost"
-              disabled={busy || searchingOffers || offersPage <= 1}
-              loading={searchingOffers}
+              disabled={busy || submitting || !!pendingCountry || marketSearching || marketPage <= 1}
+              loading={marketSearching}
               loadingText={translate("generated.47d2a515ef2f05b8")}
-              onClick={onPreviousPage}
+              onClick={() => changePage(-1)}
             >
               {translate("generated.8af9987aebfb5adf")}
             </Button>
             <Button
               variant="secondary"
-              disabled={busy || searchingOffers || !offersHasNextPage}
-              loading={searchingOffers}
+              disabled={busy || submitting || !!pendingCountry || marketSearching || !marketHasNextPage}
+              loading={marketSearching}
               loadingText={translate("generated.47d2a515ef2f05b8")}
-              onClick={onNextPage}
+              onClick={() => changePage(1)}
             >
               {translate("generated.6ead5dfdc11ef7da")}
             </Button>
@@ -801,7 +837,8 @@ export function ServerPickerModal({
         {reviewOffer && feedbackMachineId(reviewOffer.machineId) && (
           <MachineReviewsModal machineId={feedbackMachineId(reviewOffer.machineId)!} offer={reviewOffer} onClose={() => setReviewOffer(null)} />
         )}
-        {pendingOfferId !== null && (
+        {reviewFeedback && <FeedbackProgramModal onClose={() => setReviewFeedback(false)} />}
+        {selection && pendingOffer && (
           <ModalFrame
             panelClassName="glass-panel pixel-frame max-w-md"
             zIndexClassName="z-[60]"
@@ -815,8 +852,15 @@ export function ServerPickerModal({
                 {translate("generated.caece0c6a7718729")}
               </h3>
               <p className="mt-2 text-[1rem] leading-[1.3] text-[#b4c8de]">
-                {translate("generated.0c68de7e62272ff8")}
+                {runtimeLabel(pendingOffer)} · {pendingOffer.gpuName} · {pendingOffer.locationLabel}
+                {!dockerSelection && <> · {formatHourlyPrice(pendingOffer.hourlyPrice)}</>}
+                {dockerQuote && <> · {formatHourlyPrice(dockerQuote.hourlyMicrousd / 1_000_000, true)}</>}
               </p>
+              {dockerSelection && <div className="mt-2 space-y-1 break-words text-sm text-[#ffd78a]">
+                {dockerQuote && <p>{dockerQuote.launchMode} · <code>{dockerQuote.templateHash}</code></p>}
+                <p>{translate("offers.docker.cost")}</p>
+                <p>{translate("provisioning.docker.compatibilityDisclosure")}</p>
+              </div>}
               <label className="mt-4 flex flex-col gap-1.5">
                 <span className="font-display text-[11px] uppercase tracking-[0.1em] text-[#9ad9ff]">
                   {translate("generated.a40284164df96090")}
@@ -824,12 +868,13 @@ export function ServerPickerModal({
                 <input
                   autoFocus
                   type="number"
-                  min={MIN_STORAGE_GB}
+                  disabled={submitting}
+                  min={minStorageGb}
                   max={maxStorageGb}
                   step={1}
                   aria-invalid={!storageValid}
                   aria-describedby="storage-allocation-range"
-                  title={translate("storage.allocation.range", { min: MIN_STORAGE_GB, max: maxStorageGb })}
+                  title={translate("storage.allocation.range", { min: minStorageGb, max: maxStorageGb })}
                   className="min-h-11 border border-[#3f476c] bg-[#0b0f23] px-3 py-2 text-[1.1rem] text-[#dff8ff] shadow-[inset_0_0_0_2px_#121731]"
                   value={storageInput}
                   onChange={(event) => {
@@ -844,21 +889,28 @@ export function ServerPickerModal({
                   }}
                 />
                 <span id="storage-allocation-range" className={`text-[0.95rem] ${storageValid ? "text-[#7fa8cc]" : "text-[#ff8ca2]"}`}>
-                  {translate("storage.allocation.range", { min: MIN_STORAGE_GB, max: maxStorageGb })}
+                  {translate("storage.allocation.range", { min: minStorageGb, max: maxStorageGb })}
                 </span>
               </label>
+              {dockerSelection && <p className="mt-2 text-sm text-[#b4c8de]">{translate("offers.rental.quotedStorage")}</p>}
+              {dockerPricing.loading && <p role="status" className="mt-2 text-sm text-[#9ec4df]">{translate("offers.rental.repricing")}</p>}
+              {dockerPricing.error && <p role="alert" className="mt-2 break-words text-sm text-[#ffd78a]">{dockerPricing.error}</p>}
+              {enrollmentBlocked && <div role="status" className="mt-4 space-y-2 text-[#ffd78a]">
+                <p>{enrollment === "unavailable" ? translate("feedback.program.unverified") : translate("feedback.program.rentalRequired")}</p>
+                <Button variant="ghost" onClick={() => setReviewFeedback(true)}>{translate("feedback.program.review")}</Button>
+              </div>}
               <div className="mt-5 flex justify-end gap-2">
-                <Button variant="ghost" onClick={() => setPendingOfferId(null)}>
+                <Button variant="ghost" disabled={submitting} onClick={() => setSelection(null)}>
                   {translate("generated.19766ed6ccb2f4a3")}
                 </Button>
                 <Button
                   variant="secondary"
-                  loading={busy}
-                  disabled={!storageValid}
+                  loading={submitting}
+                  disabled={busy || !!pendingCountry || !storageValid || !quoteReady || enrollmentBlocked || reviewFeedback}
                   loadingText={translate("generated.091881c9b995c77e")}
                   onClick={() => void confirmProvisioning()}
                 >
-                  {translate("generated.41112adcd22c7aa1")}
+                  {translate("offers.rental.confirm")}
                 </Button>
               </div>
             </ModalBody>

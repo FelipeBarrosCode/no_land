@@ -221,9 +221,6 @@ impl SharedStorageManager {
         let _guard = SETUP.lock().await;
         let started = Instant::now();
         let active = Self::resolve_profile(context, profile_id).await?;
-        if !prepare_destination {
-            active.require_destination_ready()?;
-        }
         let profile = &active.profile;
         let provider = super::rclone_adapter::map_provider(&profile.provider)?;
         let destination = super::rclone_adapter::storage_source(
@@ -1087,7 +1084,7 @@ fn selected_app_ids(paths: &[String]) -> Vec<String> {
     ids
 }
 
-fn parse_catalog_selection(path: &str) -> crate::errors::AppResult<(String, String)> {
+pub(crate) fn parse_catalog_selection(path: &str) -> crate::errors::AppResult<(String, String)> {
     let rest = path.strip_prefix("/catalog/").ok_or_else(|| {
         crate::errors::AppError::InvalidInput(format!(
             "Restore selection '{path}' is not a catalog application bundle. Expand an application and choose a specific backup bundle."

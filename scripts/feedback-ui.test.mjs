@@ -58,9 +58,11 @@ const idB = '00000000-0000-4000-8000-000000000002';
 const reference = `secure-store://feedback/${idB}`;
 const active = (overrides = {}) => ({ ...plain(model.defaultFeedbackProgram()), enabled: true,
   enrollmentStatus: 'enrolled', installationId: idA, userId: idB, credentialRef: reference,
-  deletionCodeRef: reference, consentEpoch: 1, privacyVersion: 'privacy-1', termsVersion: 'terms-1',
+  deletionCodeRef: `secure-store://feedback/${idA}`, consentEpoch: 1, privacyVersion: '1', termsVersion: '1',
   consentedAt: '2026-10-25T00:00:00Z', configured: true, supported: true,
-  statusMessage: null, pendingSessions: 0, ...overrides });
+  statusMessage: null, pendingSessions: 0, rentalEnrollment: 'required', ...overrides });
+const notEnrolled = () => model.normalizeFeedbackStatus({ ...model.defaultFeedbackProgram(),
+  configured: true, supported: true, rentalEnrollment: 'required' });
 const summary = (providerMachineId = '42', overrides = {}) => ({ providerMachineId,
   reliability: { source: 'no_land', ratio: 0, eligibleSessions: 2, successfulSessions: 0, failedSessions: 2,
     basis: 'ready_and_paired_before_destroy', scope: 'retained_history' },
@@ -151,9 +153,10 @@ test('measured zero jitter is valid, absent/unsupported/incomplete observations 
 });
 
 test('server policy links must be safe HTTPS and published versions/contact/disclosure gate joining', () => {
-  const notices = model.parseFeedbackDocument({ schemaVersion: 1, available: true, collectionPaused: false,
-    privacyVersion: 'p1', termsVersion: 't1', privacyUrl: 'https://policy.test/privacy', termsUrl: 'https://policy.test/terms',
-    deletionUrl: 'https://policy.test/delete', contact: 'Published operator contact', disclosure: 'Published disclosure', metrics: [] });
+  const notices = model.parseFeedbackDocument(publishedProgram());
+  assert.throws(() => model.parseFeedbackDocument({ ...notices, schemaVersion: 1, privacyVersion: '1', termsVersion: '1' }), /unsupported/);
+  assert.throws(() => model.parseFeedbackDocument({ ...notices, termsVersion: '1' }), /unsupported/);
+  assert.equal(model.canJoinFeedback(notEnrolled(), { ...notices, available: false }), false);
   assert.equal(model.canJoinFeedback(model.normalizeFeedbackStatus(null), notices), false);
   assert.equal(model.canJoinFeedback(model.normalizeFeedbackStatus(active({ enabled: false })), notices), true);
   for (const url of ['javascript:alert(1)', 'file:///tmp/secret', 'https://user:secret@policy.test', 'http://policy.test']) assert.equal(model.feedbackPolicyUrl(url), null);
@@ -300,14 +303,18 @@ test('native adapter uses exact command names/arguments without any HTTP transpo
     return active();
   } } })('src/lib/feedbackBackend.ts');
   await backend.feedbackProgramStatus(); await backend.feedbackProgramNotices();
-  await backend.feedbackProgramEnroll({ privacyVersion: 'p', termsVersion: 't', participationAccepted: true, optionalContextEnabled: false, optionalProfile: {} });
+  await backend.feedbackProgramEnroll({ privacyVersion: '2', termsVersion: '2', participationAccepted: true, optionalContextEnabled: false, optionalProfile: {} });
   await backend.feedbackProgramConsent(false, false); await backend.feedbackProgramDelete();
   await backend.feedbackMachineSummaries(['42']); await backend.feedbackMachineReviews('42', null);
   await backend.feedbackReviewReport(idA, 'spam'); await backend.feedbackReviewBlockAuthor(idA);
   await backend.feedbackReviewEligibility('7'); await backend.feedbackStageReview('7', null, 'hello');
+  await backend.feedbackProgramEnroll(null);
+  await backend.feedbackMachineSummaries(['9007199254740993'], 'docker');
   assert.deepEqual(calls.map(([name]) => name), ['feedback_program_status', 'feedback_program_notices', 'feedback_program_enroll', 'feedback_program_consent', 'feedback_program_delete',
-    'feedback_machine_summaries', 'feedback_machine_reviews', 'feedback_review_report', 'feedback_review_block_author', 'feedback_review_eligibility', 'feedback_stage_review']);
-  assert.deepEqual(calls[2][1], { request: { privacyVersion: 'p', termsVersion: 't', participationAccepted: true, optionalContextEnabled: false, optionalProfile: {} } });
+    'feedback_machine_summaries', 'feedback_machine_reviews', 'feedback_review_report', 'feedback_review_block_author', 'feedback_review_eligibility', 'feedback_stage_review', 'feedback_program_enroll', 'feedback_machine_summaries']);
+  assert.deepEqual(calls[2][1], { request: { privacyVersion: '2', termsVersion: '2', participationAccepted: true, optionalContextEnabled: false, optionalProfile: {} } });
+  assert.deepEqual(calls[11][1], { request: null });
+  assert.deepEqual(calls[12][1], { machineIds: ['9007199254740993'], executionBackend: 'docker' });
   assert.deepEqual(calls[3][1], { enabled: false, optionalContextEnabled: false });
   assert.deepEqual(calls[5][1], { machineIds: ['42'] });
   assert.deepEqual(calls[6][1], { machineId: '42', cursor: null, limit: 20 });
@@ -376,13 +383,13 @@ function componentStore(state) {
   useFeedbackStore.getState = () => state;
   return { useFeedbackStore };
 }
-const publishedProgram = () => ({ schemaVersion: 1, available: true, collectionPaused: false,
-  privacyVersion: 'privacy-1', termsVersion: 'terms-1', privacyUrl: 'https://policy.test/privacy', termsUrl: 'https://policy.test/terms',
+const publishedProgram = () => ({ schemaVersion: 2, available: true, collectionPaused: false,
+  privacyVersion: '2', termsVersion: '2', privacyUrl: 'https://policy.test/privacy', termsUrl: 'https://policy.test/terms',
   deletionUrl: 'https://policy.test/delete', contact: 'Published operator contact', disclosure: 'Published disclosure', metrics: [] });
 
 test('real enrollment component opens without registering, starts both consents unchecked, and cancels cleanly', async () => {
   const calls = [];
-  const state = { status: model.normalizeFeedbackStatus({ ...model.defaultFeedbackProgram(), configured: true, supported: true }),
+  const state = { status: notEnrolled(),
     statusError: null, controlError: null, controlBusy: false, refreshStatus: async () => { calls.push('local-status'); },
     enroll: async (request) => { calls.push(['enroll', plain(request)]); return true; }, consent: async () => true, deleteContributions: async () => true };
   const modal = componentHarness('src/features/feedback/FeedbackProgramModal.tsx', 'FeedbackProgramModal', { onClose: () => calls.push('close') }, {
@@ -401,7 +408,7 @@ test('real enrollment component opens without registering, starts both consents 
 
 test('real enrollment accepts blank optional profile without implicitly opting into context', async () => {
   let request;
-  const state = { status: model.normalizeFeedbackStatus({ ...model.defaultFeedbackProgram(), configured: true, supported: true }),
+  const state = { status: notEnrolled(),
     statusError: null, controlError: null, controlBusy: false, refreshStatus: async () => {},
     enroll: async (value) => { request = plain(value); return true; }, consent: async () => true, deleteContributions: async () => true };
   const modal = componentHarness('src/features/feedback/FeedbackProgramModal.tsx', 'FeedbackProgramModal', { onClose: () => {} }, {
@@ -413,9 +420,145 @@ test('real enrollment accepts blank optional profile without implicitly opting i
   checkboxes[1].props.onChange({ target: { checked: true } }); modal.render();
   assert.equal(modal.button('Join feedback program').props.disabled, false);
   modal.button('Join feedback program').props.onClick(); await modal.flush();
-  assert.deepEqual(request, { privacyVersion: 'privacy-1', termsVersion: 'terms-1', participationAccepted: true,
+  assert.deepEqual(request, { privacyVersion: '2', termsVersion: '2', participationAccepted: true,
     optionalContextEnabled: false, optionalProfile: {} });
   modal.dispose();
+});
+
+test('rental eligibility is a native v2 verdict, not inferred from active or paused collection', () => {
+  assert.equal(model.normalizeFeedbackStatus(active()).rentalEnrollment, 'required');
+  assert.equal(model.normalizeFeedbackStatus(active({ rentalEnrollment: 'ready' })).rentalEnrollment, null);
+  const v2 = { privacyVersion: '2', termsVersion: '2', v2ParticipationAccepted: true };
+  const paused = model.normalizeFeedbackStatus(active({ ...v2, collectionPaused: true, rentalEnrollment: 'ready' }));
+  assert.equal(paused.enabled, false);
+  assert.equal(paused.rentalEnrollment, 'ready');
+  assert.equal(model.canJoinFeedback(paused, publishedProgram()), false);
+});
+
+test('after onboarding the reminder is nonmodal and stays dismissed across status changes', async () => {
+  for (const onboardingComplete of [false, true]) {
+    const props = { onboardingComplete };
+    const status = onboardingComplete ? model.normalizeFeedbackStatus(active()) : notEnrolled();
+    const state = { status, refreshStatus: async () => {}, invalidate: () => {}, warning: null, setWarning: () => {} };
+    const ProgramDialog = () => null;
+    const events = { addEventListener: () => {}, removeEventListener: () => {} };
+    const entry = componentHarness('src/features/feedback/FeedbackProgramEntry.tsx', 'FeedbackProgramEntry', props, {
+      'src/features/feedback/feedbackStore.ts': componentStore(state),
+      'src/features/feedback/FeedbackProgramModal.tsx': { FeedbackProgramModal: ProgramDialog },
+      '@tauri-apps/api/event': { listen: async () => () => {} },
+    }, { window: { ...events, setInterval: () => 1, clearInterval: () => {} }, document: { ...events, visibilityState: 'visible' } });
+    entry.render();
+    assert.equal(entry.text().includes('Review program'), onboardingComplete);
+    props.onboardingComplete = true;
+    entry.render();
+    assert.match(entry.text(), /Accept the current Feedback Program terms/);
+    assert.ok(!entry.nodes().some((node) => node.type === ProgramDialog));
+    entry.button('Not now').props.onClick();
+    entry.render();
+    state.status = model.normalizeFeedbackStatus(active({ rentalEnrollment: 'pending' }));
+    entry.render();
+    state.status = status;
+    entry.render();
+    assert.doesNotMatch(entry.text(), /Review program/);
+    assert.match(entry.text(), /Required for new rentals/);
+    entry.nodes().find((node) => node.props['aria-expanded'] === false).props.onClick();
+    entry.render();
+    assert.ok(entry.nodes().some((node) => node.type === ProgramDialog));
+    entry.dispose();
+  }
+});
+
+test('legacy participant upgrades explicitly without carrying over optional context', async () => {
+  const calls = [];
+  const state = { status: model.normalizeFeedbackStatus(active({ optionalContextEnabled: true })),
+    statusError: null, controlError: null, controlBusy: false, refreshStatus: async () => {},
+    enroll: async (request) => { calls.push(['enroll', plain(request)]); return true; },
+    consent: async (...args) => { calls.push(['consent', ...args]); return true; }, deleteContributions: async () => true };
+  const modal = componentHarness('src/features/feedback/FeedbackProgramModal.tsx', 'FeedbackProgramModal', { onClose: () => {} }, {
+    'src/features/feedback/feedbackStore.ts': componentStore(state), '@tauri-apps/plugin-opener': { openUrl: async () => {} },
+    'src/lib/feedbackBackend.ts': { feedbackProgramNotices: async () => publishedProgram() },
+  });
+  modal.render(); await modal.flush();
+  assert.deepEqual(calls, []);
+  const boxes = modal.nodes().filter((node) => node.type === 'input' && node.props.type === 'checkbox');
+  assert.equal(boxes.length, 2);
+  assert.ok(boxes.every((box) => !box.props.checked));
+  assert.ok(modal.button('Accept updated terms').props.disabled);
+  assert.ok(modal.button('Stop contributing'));
+  assert.ok(modal.button('Delete my contributions…'));
+  boxes[1].props.onChange({ target: { checked: true } }); modal.render();
+  modal.button('Accept updated terms').props.onClick(); await modal.flush();
+  assert.deepEqual(calls, [['enroll', { privacyVersion: '2', termsVersion: '2', participationAccepted: true,
+    optionalContextEnabled: false, optionalProfile: {} }]]);
+  modal.dispose();
+});
+
+test('a v1-only service cannot enable enrollment; pending recovery and privacy controls stay accessible', async () => {
+  const calls = [];
+  const state = { status: model.normalizeFeedbackStatus(active()), statusError: null, controlError: null,
+    controlBusy: false, refreshStatus: async () => {},
+    enroll: async (request) => { calls.push(['enroll', request]); return true; },
+    consent: async (...args) => { calls.push(['consent', ...args]); return true; }, deleteContributions: async () => true };
+  const modal = componentHarness('src/features/feedback/FeedbackProgramModal.tsx', 'FeedbackProgramModal', { onClose: () => {} }, {
+    'src/features/feedback/feedbackStore.ts': componentStore(state), '@tauri-apps/plugin-opener': { openUrl: async () => {} },
+    'src/lib/feedbackBackend.ts': { feedbackProgramNotices: async () => model.parseFeedbackDocument({ ...publishedProgram(), schemaVersion: 1 }) },
+  });
+  modal.render(); await modal.flush();
+  assert.match(modal.text(), /current program information is unavailable/);
+  assert.doesNotMatch(modal.text(), /I agree to contribute|Accept updated terms/);
+  assert.ok(!modal.nodes().some((node) => node.props.type === 'checkbox'));
+  modal.button('Stop contributing').props.onClick();
+  assert.deepEqual(calls, [['consent', false, false]]);
+  state.status = { ...state.status, rentalEnrollment: 'pending', enrollmentStatus: 'pending' };
+  modal.render();
+  assert.deepEqual(calls, [['consent', false, false]]);
+  modal.button('Retry saved request').props.onClick();
+  assert.deepEqual(calls.at(-1), ['enroll', null]);
+  modal.dispose();
+});
+
+test('a build without a feedback service explains the block without requesting notices or offering consent', async () => {
+  const state = { status: { ...notEnrolled(), configured: false }, statusError: null, controlError: null,
+    controlBusy: false, refreshStatus: async () => {} };
+  let reads = 0;
+  const modal = componentHarness('src/features/feedback/FeedbackProgramModal.tsx', 'FeedbackProgramModal', { onClose: () => {} }, {
+    'src/features/feedback/feedbackStore.ts': componentStore(state),
+    'src/lib/feedbackBackend.ts': { feedbackProgramNotices: async () => { reads++; return publishedProgram(); } },
+  });
+  modal.render(); await modal.flush();
+  assert.match(modal.text(), /this build has no configured feedback service/);
+  assert.doesNotMatch(modal.text(), /I agree to contribute|Join feedback program/);
+  assert.ok(modal.button('Not now'));
+  assert.equal(reads, 0);
+  modal.dispose();
+});
+
+test('unavailable notices recheck on focus with a cooldown and never preselect consent', async () => {
+  let attempts = 0; let now = 0; let onFocus;
+  const state = { status: notEnrolled(), statusError: null, controlError: null,
+    controlBusy: false, refreshStatus: async () => {}, enroll: () => assert.fail('must not enroll automatically') };
+  const modal = componentHarness('src/features/feedback/FeedbackProgramModal.tsx', 'FeedbackProgramModal', { onClose: () => {} }, {
+    'src/features/feedback/feedbackStore.ts': componentStore(state),
+    'src/lib/feedbackBackend.ts': { feedbackProgramNotices: async () => {
+      if (++attempts === 1) throw new Error('Service unavailable');
+      return publishedProgram();
+    } },
+  }, { Date: { now: () => now }, window: {
+    addEventListener: (type, listener) => { if (type === 'focus') onFocus = listener; },
+    removeEventListener: (type) => { if (type === 'focus') onFocus = undefined; },
+  } });
+  modal.render(); await modal.flush();
+  assert.doesNotMatch(modal.text(), /I agree to contribute/);
+  onFocus(); await modal.flush();
+  assert.equal(attempts, 1);
+  now = 10_000; onFocus(); await modal.flush();
+  assert.equal(attempts, 2);
+  assert.match(modal.text(), /I agree to contribute/);
+  assert.ok(modal.button('Join feedback program').props.disabled);
+  now += 10_000; onFocus(); await modal.flush();
+  assert.equal(attempts, 2);
+  modal.dispose();
+  assert.equal(onFocus, undefined);
 });
 
 function destroyHarness({ enabled = true, eligible = true, failStage = false, failDestroy = false, instanceId = 7 } = {}) {
@@ -648,8 +791,9 @@ test('destroy eligibility from an earlier viewer cannot display or stage a promp
 test('actual server picker keeps Vast sort/filter and selection separate from community display', async () => {
   const selected = [];
   const feedback = { enabled: true, loading: false, error: null, summaries: { '42': model.parseFeedbackSummary(summary()) } };
-  const props = { open: true, onClose: () => {}, offers: [offerFixture({ id: 1, machineId: '42', reliability: .99, score: 10 }),
-    offerFixture({ id: 2, machineId: '43', reliability: .95, score: 20 })], selectedOfferId: null,
+  // Recommended is already geographically ranked by native. Its tiers can put a lower score first.
+  const props = { open: true, onClose: () => {}, offers: [offerFixture({ id: 2, candidateKey: 'vast:kvm:2:on-demand', machineId: '43', reliability: .95, score: 10 }),
+    offerFixture({ id: 1, candidateKey: 'vast:kvm:1:on-demand', machineId: '42', reliability: .99, score: 20 })], selectedOfferKey: null, offersCoverage: null,
     serverPreferences: { storageGb: 100, geolocationCountryCode: 'GLOBAL' }, storageGb: 100, availableCountries: [], searchingOffers: false,
     offersPage: 1, offersHasNextPage: false, busy: false, onSearchOffers: async () => {}, onNextPage: async () => {}, onPreviousPage: async () => {},
     onManualLocationSave: async () => {}, onSelectOffer: async (id) => selected.push(id), onUpdateServerPreferences: async () => {} };
@@ -657,7 +801,7 @@ test('actual server picker keeps Vast sort/filter and selection separate from co
     'src/components/ui/AIPromptHelper.tsx': { AIPromptHelper: () => null },
     'src/prompts/appPrompts.ts': { APP_PROMPTS: {} },
     'src/features/feedback/MachineReviewsModal.tsx': { MachineReviewsModal: () => null },
-    'src/features/feedback/feedbackStore.ts': { useFeedbackStore: (selector) => selector({ retryReads: () => {} }) },
+    'src/features/feedback/feedbackStore.ts': { useFeedbackStore: (selector) => selector({ status: { rentalEnrollment: 'ready' }, retryReads: () => {} }) },
     'src/features/feedback/useFeedbackSummaries.ts': { useFeedbackSummaries: () => feedback },
   }, { window: { addEventListener() {}, removeEventListener() {} } });
   const cards = () => picker.nodes().filter((node) => node.props.offer && node.props.onReviews);

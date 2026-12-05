@@ -90,6 +90,23 @@ impl RemoteExec {
         remote_command: &str,
         known_hosts: &Path,
     ) -> AppResult<tokio::process::Command> {
+        self.automation_command_with_policy(remote_command, known_hosts, false)
+    }
+
+    pub(super) fn pinned_automation_command(
+        &self,
+        remote_command: &str,
+        known_hosts: &Path,
+    ) -> AppResult<tokio::process::Command> {
+        self.automation_command_with_policy(remote_command, known_hosts, true)
+    }
+
+    fn automation_command_with_policy(
+        &self,
+        remote_command: &str,
+        known_hosts: &Path,
+        pinned: bool,
+    ) -> AppResult<tokio::process::Command> {
         let os = OsDetection::new();
         let binary = resolve_ssh_binary("ssh")?;
         let mut command = Command::new(&binary);
@@ -104,6 +121,18 @@ impl RemoteExec {
             .to_string_lossy()
             .replace('\\', "/")
             .replace('"', "\\\"");
+        if pinned {
+            command.args([
+                "-F",
+                "none",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "UpdateHostKeys=no",
+                "-o",
+                &format!("GlobalKnownHostsFile={}", os.ssh_known_hosts_null_file()),
+            ]);
+        }
         command.args([
             "-T",
             "-p",
@@ -123,7 +152,11 @@ impl RemoteExec {
             "-o",
             "PermitLocalCommand=no",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            if pinned {
+                "StrictHostKeyChecking=yes"
+            } else {
+                "StrictHostKeyChecking=accept-new"
+            },
             "-o",
             &format!("UserKnownHostsFile=\"{known}\""),
             "-o",

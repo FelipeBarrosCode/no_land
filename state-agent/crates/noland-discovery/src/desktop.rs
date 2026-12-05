@@ -59,6 +59,17 @@ pub fn discover_desktop_apps(home: &Path) -> Vec<AppIdentity> {
 }
 
 pub fn parse_desktop_entry(path: &Path) -> Option<DesktopEntry> {
+    parse_desktop_entry_with(path, executable_from_exec)
+}
+
+pub(crate) fn parse_container_desktop_entry(path: &Path) -> Option<DesktopEntry> {
+    parse_desktop_entry_with(path, container_executable_from_exec)
+}
+
+fn parse_desktop_entry_with(
+    path: &Path,
+    resolve_exec: fn(&str) -> Option<PathBuf>,
+) -> Option<DesktopEntry> {
     let text = fs::read_to_string(path).ok()?;
     let mut name = None;
     let mut exec = None;
@@ -76,7 +87,7 @@ pub fn parse_desktop_entry(path: &Path) -> Option<DesktopEntry> {
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "Name" => name = Some(v.trim().to_string()),
-                "Exec" => exec = executable_from_exec(v.trim()),
+                "Exec" => exec = resolve_exec(v.trim()),
                 "Icon" => icon = Some(PathBuf::from(v.trim())),
                 "NoDisplay" if v.trim().eq_ignore_ascii_case("true") => return None,
                 "Hidden" if v.trim().eq_ignore_ascii_case("true") => return None,
@@ -95,6 +106,82 @@ pub fn parse_desktop_entry(path: &Path) -> Option<DesktopEntry> {
         icon,
         path: path.to_path_buf(),
     })
+}
+
+fn container_executable_from_exec(exec: &str) -> Option<PathBuf> {
+    let mut tokens = exec_tokens(exec)?;
+    // Parse only the known managed wrapper protocol; never execute a launcher
+    // or interpret arbitrary shell expressions during discovery.
+    if tokens
+        .first()
+        .is_some_and(|value| command_name(value) == "python3")
+        && tokens.get(1).map(String::as_str) == Some("-I")
+        && tokens.get(2).map(String::as_str) == Some("-B")
+        && tokens.get(3).map(String::as_str) == Some("/opt/noland/runtime/managed-app-runtime.py")
+    {
+        tokens = match tokens.get(4).map(String::as_str) {
+            Some("exec") if tokens.get(5).map(String::as_str) == Some("--") => tokens[6..].to_vec(),
+            Some("steam") if tokens.len() == 5 => vec!["/usr/games/steam".into()],
+            _ => return None,
+        };
+    }
+    for _ in 0..4 {
+        match tokens.first().map(|value| command_name(value)) {
+            Some("vglrun") => {
+                tokens.remove(0);
+                while tokens.first().is_some_and(|value| value.starts_with('-')) {
+                    let flag = tokens.remove(0);
+                    if flag == "--" {
+                        break;
+                    }
+                    if matches!(flag.as_str(), "-d" | "-display") {
+                        if tokens.is_empty() {
+                            return None;
+                        }
+                        tokens.remove(0);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            Some("env") => {
+                tokens.remove(0);
+                while tokens.first().is_some_and(|value| is_env_assignment(value)) {
+                    tokens.remove(0);
+                }
+                if tokens.first().map(String::as_str) == Some("--") {
+                    tokens.remove(0);
+                }
+            }
+            _ => break,
+        }
+    }
+    let command = tokens.first()?;
+    if command.starts_with('-')
+        || command.starts_with('%')
+        || is_generic_wrapper(command)
+        || matches!(command_name(command), "vglrun" | "env")
+        || is_env_assignment(command)
+    {
+        return None;
+    }
+    let path = PathBuf::from(command);
+    if path.is_absolute() {
+        return Some(path);
+    }
+    // Resolve the managed session's standard executable locations, independently
+    // of the SSH/root caller's PATH.
+    [
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/games",
+        "/usr/local/games",
+    ]
+    .iter()
+    .map(|root| Path::new(root).join(command))
+    .find(|path| path.is_file())
+    .or(Some(path))
 }
 
 fn executable_from_exec(exec: &str) -> Option<PathBuf> {

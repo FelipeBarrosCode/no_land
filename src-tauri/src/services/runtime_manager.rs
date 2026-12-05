@@ -4,6 +4,7 @@ use crate::errors::{AppError, AppResult};
 use flate2::{write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::time::Duration;
 
 const BINARY: &str = "/usr/local/bin/noland-runtime";
@@ -51,6 +52,62 @@ pub async fn run(remote: &RemoteExec, user: &str, args: &[&str]) -> AppResult<se
     }
     serde_json::from_str(output.stdout.trim())
         .map_err(|e| AppError::Serialization(format!("Invalid runtime response: {e}")))
+}
+
+/// Docker companion calls use the existing per-rental SSH pin and the observed
+/// managed user/session, rather than the configurable KVM login user.
+pub async fn run_docker(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    args: &[&str],
+) -> AppResult<serde_json::Value> {
+    let script = include_str!("../../../scripts/runtime/run-managed-runtime.py");
+    let line = format!(
+        "{}python3 -I -c {} {} {}",
+        if remote.is_root() { "" } else { "sudo -n -- " },
+        quote(script),
+        instance_id,
+        args.iter()
+            .map(|arg| quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let mut command = remote.pinned_automation_command(&line, known_hosts)?;
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(240), command.output())
+        .await
+        .map_err(|_| AppError::Timeout("Runtime companion request timed out".into()))?
+        .map_err(|error| AppError::Command(error.to_string()))?;
+    if !output.status.success() {
+        return Err(AppError::Command(format!(
+            "Runtime companion: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| AppError::Serialization(format!("Invalid runtime response: {error}")))
+}
+
+pub async fn docker_status(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+) -> AppResult<RuntimeStatus> {
+    let probe = run_docker(remote, known_hosts, instance_id, &["installed"]).await?;
+    if probe.get("installed").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Ok(RuntimeStatus {
+            enabled: false,
+            release_configured: true,
+            details: None,
+        });
+    }
+    let details = run_docker(remote, known_hosts, instance_id, &["status", "--json"]).await?;
+    Ok(RuntimeStatus {
+        enabled: true,
+        release_configured: true,
+        details: Some(details),
+    })
 }
 
 pub async fn status(remote: &RemoteExec, user: &str) -> AppResult<RuntimeStatus> {
@@ -121,6 +178,14 @@ const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("../../../runtime-agent/src/store.rs"),
     ),
     (
+        "runtime-agent/src/storage.rs",
+        include_bytes!("../../../runtime-agent/src/storage.rs"),
+    ),
+    (
+        "runtime-agent/src/launch_spec.rs",
+        include_bytes!("../../../runtime-agent/src/launch_spec.rs"),
+    ),
+    (
         "runtime-agent/src/portable.rs",
         include_bytes!("../../../runtime-agent/src/portable.rs"),
     ),
@@ -143,6 +208,14 @@ const SOURCES: &[(&str, &[u8])] = &[
     (
         "runtime-contracts/src/lib.rs",
         include_bytes!("../../../runtime-contracts/src/lib.rs"),
+    ),
+    (
+        "runtime-contracts/src/storage.rs",
+        include_bytes!("../../../runtime-contracts/src/storage.rs"),
+    ),
+    (
+        "runtime-contracts/src/session.rs",
+        include_bytes!("../../../runtime-contracts/src/session.rs"),
     ),
     (
         "runtime-images/ubuntu24/packages.txt",
@@ -257,6 +330,10 @@ mod tests {
         assert!(paths.contains(&"runtime-agent/src/portable.rs".into()));
         assert!(paths.contains(&"runtime-agent/src/workspace.rs".into()));
         assert!(paths.contains(&"runtime-contracts/src/lib.rs".into()));
+        assert!(paths.contains(&"runtime-contracts/src/storage.rs".into()));
+        assert!(paths.contains(&"runtime-contracts/src/session.rs".into()));
+        assert!(paths.contains(&"runtime-agent/src/storage.rs".into()));
+        assert!(paths.contains(&"runtime-agent/src/launch_spec.rs".into()));
         assert!(paths.contains(&"scripts/runtime/install-cloud-runtime.sh".into()));
         assert!(paths
             .iter()

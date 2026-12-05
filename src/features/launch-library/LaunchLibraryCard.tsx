@@ -16,6 +16,7 @@ interface LaunchPcCardProps {
 
 interface SoftwareLaunchCardProps {
   item: LaunchLibraryItem;
+  catalogReadOnly?: boolean;
   artwork: SoftwareArtworkResult | undefined;
   artworkLoading: boolean;
   job: LaunchSoftwareJob | null;
@@ -49,21 +50,29 @@ function isFailedLaunchJob(job: LaunchSoftwareJob): boolean {
 }
 
 function jobProgress(job: LaunchSoftwareJob): number {
-  if (job.streamStarted || (!isFailedLaunchJob(job) && isTerminalLaunchJob(job))) {
-    return 100;
+  switch (job.status) {
+    case "queued": return 10;
+    case "checking_target": return 25;
+    case "restoring_application": return 40;
+    case "applying_personal_state": return 55;
+    case "verifying_restore": return 65;
+    case "starting_stream": return 80;
+    case "launching_application": return 90;
+    case "completed": return 100;
+    default: return job.streamStarted ? 90 : job.restorePerformed ? 65 : 25;
   }
+}
 
-  const status = job.status.toLowerCase();
-  if (status.includes("stream") || status.includes("launch") || status.includes("start")) {
-    return 78;
+function targetStatus(item: LaunchLibraryItem): string {
+  switch (item.targetState) {
+    case "verified": return "Launch target verified";
+    case "unknown": return "Launch target could not be verified";
+    case "missing":
+      if (item.restoreRequired) return "Restore, then launch";
+      return item.inSharedStorage
+        ? "Target missing — no complete application backup"
+        : "Target missing — install the application first";
   }
-  if (job.restorePerformed || status.includes("restore")) {
-    return 52;
-  }
-  if (status.includes("queue") || status.includes("pending")) {
-    return 18;
-  }
-  return 32;
 }
 
 function Badge({ children, tone = "blue" }: { children: string; tone?: "blue" | "green" | "amber" }) {
@@ -119,6 +128,7 @@ export function LaunchPcCard({ available, disabled, onLaunch }: LaunchPcCardProp
 
 export function SoftwareLaunchCard({
   item,
+  catalogReadOnly = false,
   artwork,
   artworkLoading,
   job,
@@ -133,30 +143,28 @@ export function SoftwareLaunchCard({
 
   useEffect(() => {
     setImageFailed(false);
-    if (!artwork && !artworkLoading && requestedArtwork !== artworkName) {
+    if (!catalogReadOnly && !artwork && !artworkLoading && requestedArtwork !== artworkName) {
       setRequestedArtwork(artworkName);
       void onLoadArtwork(artworkName);
     }
-  }, [artwork, artworkLoading, artworkName, onLoadArtwork, requestedArtwork]);
+  }, [catalogReadOnly, artwork, artworkLoading, artworkName, onLoadArtwork, requestedArtwork]);
 
-  const active = launching || job !== null;
-  const failed = job ? isFailedLaunchJob(job) : false;
+  const active = !catalogReadOnly && (launching || job !== null);
+  const failed = !catalogReadOnly && job ? isFailedLaunchJob(job) : false;
   const progress = job ? jobProgress(job) : 0;
-  const statusText = launching
-    ? "Starting launch…"
-    : job
-      ? job.error || job.message || job.status
-      : item.launchable
-        ? item.restoreRequired
-          ? "Restore, then launch"
-          : "Ready to launch"
-        : "Not launchable";
+  const statusText = catalogReadOnly
+    ? "Not checked on this rental"
+    : launching
+      ? "Starting launch…"
+      : job
+        ? job.error || job.message || job.status
+        : targetStatus(item);
 
   return (
     <button
       type="button"
       className={cardClassName}
-      disabled={disabled || !item.launchable}
+      disabled={catalogReadOnly || disabled || !item.launchable}
       onClick={onLaunch}
     >
       <div className="relative h-32 shrink-0 overflow-hidden border-b border-[#354269] bg-[linear-gradient(135deg,_#111a38,_#1b2948_48%,_#0a0e1f)]">
@@ -181,14 +189,14 @@ export function SoftwareLaunchCard({
 
       <div className="flex flex-1 flex-col p-4">
         <div className="flex flex-wrap gap-2">
-          {item.installed ? <Badge tone="green">{translate("generated.f8b32f4e92bd84ce")}</Badge> : <Badge>{translate("generated.25a4c55bd7fc946a")}</Badge>}
+          {!catalogReadOnly && item.installed ? <Badge>{"Detected on this PC"}</Badge> : null}
           {item.inSharedStorage ? <Badge>{translate("generated.9644abb4fc9584d2")}</Badge> : null}
-          {item.restoreRequired ? <Badge tone="amber">{translate("generated.0d020c02b73983d3")}</Badge> : null}
+          {!catalogReadOnly && item.restoreRequired ? <Badge tone="amber">{translate("generated.0d020c02b73983d3")}</Badge> : null}
         </div>
 
         <h3 className="mt-4 font-display text-base text-white">{item.displayName}</h3>
         <p className="mt-2 text-xs uppercase tracking-wider text-[#7890ae]">
-          {item.launchMethod || "Detected software"}
+          {catalogReadOnly ? "Catalog metadata" : item.launchMethod || "Detected software"}
         </p>
 
         {item.sourceLabels.length > 0 ? (
@@ -204,14 +212,15 @@ export function SoftwareLaunchCard({
         <div className="mt-auto border-t border-[#283252] pt-4">
           <div className="flex items-start justify-between gap-3">
             <p
+              role="status"
               className={clsx(
                 "break-words font-display text-[10px] uppercase tracking-[0.1em]",
-                failed ? "text-red-300" : active ? "text-neon-cyan" : item.launchable ? "text-neon-lime" : "text-[#7890ae]",
+                failed ? "text-red-300" : active ? "text-neon-cyan" : !catalogReadOnly && item.launchable ? "text-neon-lime" : "text-[#7890ae]",
               )}
             >
               {statusText}
             </p>
-            {job?.streamStarted ? <span className="text-xs text-neon-lime">{translate("generated.a951c5945635e2d3")}</span> : null}
+            {!catalogReadOnly && job?.streamStarted ? <span className="text-xs text-neon-lime">{translate("generated.a951c5945635e2d3")}</span> : null}
           </div>
 
           {active ? (

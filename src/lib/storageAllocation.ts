@@ -6,8 +6,8 @@ export function storageAllocationLimit(availableStorageGb: number): number {
     : 0;
 }
 
-export function isValidStorageAllocation(input: string, maxStorageGb: number): boolean {
+export function isValidStorageAllocation(input: string, maxStorageGb: number, minStorageGb = MIN_STORAGE_GB): boolean {
   const value = Number(input);
   return input.trim() !== "" && Number.isInteger(value)
-    && value >= MIN_STORAGE_GB && value <= maxStorageGb;
+    && value >= Math.max(MIN_STORAGE_GB, minStorageGb) && value <= maxStorageGb;
 }

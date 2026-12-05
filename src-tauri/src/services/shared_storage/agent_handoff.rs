@@ -742,7 +742,7 @@ pub(super) async fn wait_for_agent_operation(
     Ok(status)
 }
 
-fn emit_operation_progress(
+pub(super) fn emit_operation_progress(
     context: &AppContext,
     instance_id: u64,
     kind: &str,
@@ -1163,6 +1163,7 @@ fn looks_like_image_utility(id: &str, name: &str) -> bool {
 pub(super) fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
     let mut out = vec![SharedStorageObjectEntry {
         path: "/apps".into(),
+        upload_unavailable_reason: None,
         name: "Applications".into(),
         parent_path: "/".into(),
         is_dir: true,
@@ -1184,6 +1185,7 @@ pub(super) fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObje
         }
         out.push(SharedStorageObjectEntry {
             path: format!("/apps/{id}"),
+            upload_unavailable_reason: None,
             name: name.into(),
             parent_path: "/apps".into(),
             is_dir: false,
@@ -1193,6 +1195,7 @@ pub(super) fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObje
         1,
         SharedStorageObjectEntry {
             path: "/apps/*".into(),
+            upload_unavailable_reason: None,
             name: "All discovered applications".into(),
             parent_path: "/apps".into(),
             is_dir: false,
@@ -1205,6 +1208,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
     let mut retained = Vec::new();
     let mut out = vec![SharedStorageObjectEntry {
         path: "/catalog".into(),
+        upload_unavailable_reason: None,
         name: "Shared Storage apps".into(),
         parent_path: "/".into(),
         is_dir: true,
@@ -1228,6 +1232,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
         let app_path = format!("/catalog/{id}");
         out.push(SharedStorageObjectEntry {
             path: app_path.clone(),
+            upload_unavailable_reason: None,
             name: name.into(),
             parent_path: "/catalog".into(),
             is_dir: true,
@@ -1248,6 +1253,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
                     if !has_retained {
                         retained.push(SharedStorageObjectEntry {
                             path: format!("/retained-backups/{id}"),
+                            upload_unavailable_reason: None,
                             name: name.into(),
                             parent_path: "/retained-backups".into(),
                             is_dir: true,
@@ -1256,6 +1262,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
                     }
                     retained.push(SharedStorageObjectEntry {
                         path: format!("/retained-backups/{id}/{bundle_id}"),
+                        upload_unavailable_reason: None,
                         name: bundle_id.into(),
                         parent_path: format!("/retained-backups/{id}"),
                         is_dir: false,
@@ -1264,6 +1271,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
                 }
                 out.push(SharedStorageObjectEntry {
                     path: format!("{app_path}/{bundle_id}"),
+                    upload_unavailable_reason: None,
                     name: format!("bundle {bundle_id}"),
                     parent_path: app_path.clone(),
                     is_dir: false,
@@ -1276,6 +1284,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
         {
             out.push(SharedStorageObjectEntry {
                 path: format!("{app_path}/{latest}"),
+                upload_unavailable_reason: None,
                 name: "latest bundle".into(),
                 parent_path: app_path,
                 is_dir: false,
@@ -1285,6 +1294,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
     if !retained.is_empty() {
         out.push(SharedStorageObjectEntry {
             path: "/retained-backups".into(),
+            upload_unavailable_reason: None,
             name: "Retained backups".into(),
             parent_path: "/".into(),
             is_dir: true,
@@ -1295,6 +1305,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
         if !pending.is_empty() {
             out.push(SharedStorageObjectEntry {
                 path: "/pending-deletions".into(),
+                upload_unavailable_reason: None,
                 name: "Pending cloud deletions".into(),
                 parent_path: "/".into(),
                 is_dir: true,
@@ -1304,6 +1315,7 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
             if let Some(id) = plan.get("plan_id").and_then(|v| v.as_str()) {
                 out.push(SharedStorageObjectEntry {
                     path: format!("/pending-deletions/{id}"),
+                    upload_unavailable_reason: None,
                     name: format!("Resume deletion {id}"),
                     parent_path: "/pending-deletions".into(),
                     is_dir: false,

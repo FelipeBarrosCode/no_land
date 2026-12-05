@@ -273,6 +273,9 @@ impl InstanceLifecycleService {
 
         context
             .update_state(|state| {
+                if state.credentials.vast_api_key != provider_key {
+                    return;
+                }
                 for instance in owned_instances {
                     let index = state
                         .provisioned_servers
@@ -286,7 +289,12 @@ impl InstanceLifecycleService {
                         });
 
                     let record = &mut state.provisioned_servers[index];
+                    record.execution_backend = super::runtime_backend::effective_backend(
+                        instance,
+                        record.execution_backend,
+                    );
                     if state.instance.instance_id == Some(instance.id) {
+                        state.instance.execution_backend = record.execution_backend;
                         record.offer_id = state.instance.offer_id.or(record.offer_id);
                     }
                     if instance.machine_id.is_some() {
@@ -509,6 +517,7 @@ impl InstanceLifecycleService {
     }
 
     pub(crate) fn ensure_actions_idle() -> AppResult<()> {
+        super::docker_play::ensure_play_idle()?;
         let actions = get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?;
@@ -721,6 +730,7 @@ impl InstanceLifecycleService {
             if let Err(error) = context.update_state(|state| {
                 if state.credentials.vast_api_key.trim() != api_key.trim() { return; }
                 state.spend.record_instance_destroyed(instance_id, chrono::Utc::now());
+                super::provider_creation::resolve_confirmed_destruction(state, &api_key, instance_id);
                 state.provisioned_servers.retain(|record| record.instance_id != instance_id);
                 if state.instance.instance_id == Some(instance_id) {
                     state.instance = InstanceState::default();
@@ -937,6 +947,7 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<crate::models::app_state::BackupStatusResponse> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage backup").await?;
         let api_key = {
             let state = context.state.read().await;
@@ -979,6 +990,16 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<Vec<crate::models::app_state::SharedStorageObjectEntry>> {
+        info!(
+            instance_id = instance_id,
+            "instance lifecycle list_shared_storage_objects start"
+        );
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::catalog(context, &remote, instance_id)
+                .await;
+        }
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         super::shared_storage::browse::list(
             context,
             instance_id,
@@ -992,6 +1013,18 @@ impl InstanceLifecycleService {
         instance_id: u64,
         selected_paths: Vec<String>,
     ) -> AppResult<String> {
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let _action = Self::begin_action(context, instance_id, "storage restore").await?;
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::restore(
+                context,
+                &remote,
+                instance_id,
+                &selected_paths,
+            )
+            .await;
+        }
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage restore").await?;
         info!(
             instance_id = instance_id,
@@ -1038,6 +1071,11 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<Vec<crate::models::app_state::SharedStorageObjectEntry>> {
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::list(context, &remote, instance_id).await;
+        }
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         super::shared_storage::browse::list(
             context,
             instance_id,
@@ -1051,6 +1089,19 @@ impl InstanceLifecycleService {
         instance_id: u64,
         selected_paths: Vec<String>,
     ) -> AppResult<String> {
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let _action = Self::begin_action(context, instance_id, "storage backup").await?;
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::upload(
+                context,
+                &remote,
+                instance_id,
+                &selected_paths,
+                crate::models::app_state::BackupPerformanceMode::Fast,
+            )
+            .await;
+        }
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage backup").await?;
         let api_key = {
             let state = context.state.read().await;
@@ -1085,6 +1136,10 @@ impl InstanceLifecycleService {
         instance_id: u64,
         operation_id: Option<&str>,
     ) -> AppResult<String> {
+        let docker = super::shared_storage::docker_upload::selected(context, instance_id).await;
+        if !docker {
+            super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        }
         let operation = match operation_id {
             Some(id) => context.agent_operation_by_id(instance_id, id).await,
             None => context.active_agent_operation(instance_id, None).await,
@@ -1094,6 +1149,16 @@ impl InstanceLifecycleService {
             return Err(AppError::InvalidInput(
                 "The running shared storage operation belongs to a different instance.".into(),
             ));
+        }
+        if docker {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::cancel(
+                context,
+                &remote,
+                instance_id,
+                &operation.operation_id,
+            )
+            .await;
         }
         // A user's cancellation intent must also veto the local lifecycle
         // continuation if the cancel RPC is lost or races terminal completion.
@@ -1135,6 +1200,7 @@ impl InstanceLifecycleService {
         selected_paths: Option<&[String]>,
         plan_id: Option<&str>,
     ) -> AppResult<serde_json::Value> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage deletion").await?;
         let api_key = context.state.read().await.credentials.vast_api_key.clone();
         if api_key.trim().is_empty() {

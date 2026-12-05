@@ -1,10 +1,14 @@
-//! Native-only optional feedback. No code in this module can rent, stop, or destroy a provider instance.
+//! Native feedback enrollment and collection. Only the rental boundary can create provider instances.
+mod capability;
 mod http;
 mod journal;
+
+pub use capability::CapabilityReportingConsent;
 
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
+    ops::AsyncFnOnce,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -12,10 +16,14 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
-use noland_network_contracts::feedback::{
-    valid_provider_id, JitterAccumulator, JitterObservation, MeasurementEvidence, RouteMode,
+use noland_network_contracts::{
+    feedback::{
+        valid_provider_id, JitterAccumulator, JitterObservation, MeasurementEvidence, RouteMode,
+    },
+    runtime_qualification::{CurrentAllocation, ExecutionBackend, QualificationReceipt},
 };
-use reqwest::Method;
+use reqwest::{Method, Url};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{watch, Mutex};
@@ -26,16 +34,63 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         app_state::{OfferCandidate, PersistedAppState, TransportKind},
-        feedback::{EnrollmentRequest, FeedbackControl, FeedbackProgramState},
+        feedback::{
+            EnrollmentRequest, FeedbackControl, FeedbackProgramState, RuntimeCompatibilityScope,
+            CURRENT_POLICY_VERSION, LEGACY_POLICY_VERSION,
+        },
     },
 };
-use http::{Failure, FeedbackHttp};
+use capability::CapabilityRecord;
+use http::{ApiVersion, Failure, FeedbackHttp};
 use journal::{Journal, Outbox, ReviewDraft, MAX_SESSIONS};
 
 const SECRET_SERVICE: &str = "noland-connect.feedback.desktop.v1";
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(60);
 const FRAME_FRESHNESS: Duration = Duration::from_secs(2);
+const MAX_CONSENT_EPOCH: u64 = 9_007_199_254_740_991;
+const MAX_CAPABILITY_UPLOADS_PER_PASS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct WithdrawalIntent {
+    generation: u64,
+    requested: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RentalEnrollment {
+    Required,
+    Pending,
+    Unavailable,
+    Ready,
+}
+
+#[derive(Clone, Copy)]
+enum ParticipantAccess<'a> {
+    Legacy(Option<u64>),
+    RuntimeRead,
+    RuntimeWrite(&'a Journal),
+    RuntimeCapability {
+        session_id: &'a str,
+        record: &'a CapabilityRecord,
+    },
+}
+
+impl ParticipantAccess<'_> {
+    fn version(self) -> ApiVersion {
+        match self {
+            Self::Legacy(_) => ApiVersion::V1,
+            Self::RuntimeRead | Self::RuntimeWrite(_) | Self::RuntimeCapability { .. } => {
+                ApiVersion::V2
+            }
+        }
+    }
+
+    fn runtime_write(self) -> bool {
+        matches!(self, Self::RuntimeWrite(_) | Self::RuntimeCapability { .. })
+    }
+}
 
 struct ActiveStream {
     instance: u64,
@@ -93,6 +148,7 @@ pub struct FeedbackProgramService {
     stopped: AtomicBool,
     capture_allowed: std::sync::Arc<AtomicBool>,
     cancellation: watch::Sender<u64>,
+    withdrawal: watch::Sender<WithdrawalIntent>,
 }
 
 impl FeedbackProgramService {
@@ -107,6 +163,7 @@ impl FeedbackProgramService {
             stopped: AtomicBool::new(true),
             capture_allowed: std::sync::Arc::new(AtomicBool::new(false)),
             cancellation: watch::channel(0).0,
+            withdrawal: watch::channel(WithdrawalIntent::default()).0,
         }
     }
     fn supported() -> bool {
@@ -121,8 +178,9 @@ impl FeedbackProgramService {
             && self.http.configured()
             && Self::supported()
             && state.enabled
-            && state.enrolled()
+            && state.accepted_collection_policy()
             && !state.collection_paused
+            && !self.withdrawal.borrow().requested
             && rt.authorized
             && rt.storage_ok
     }
@@ -136,7 +194,11 @@ impl FeedbackProgramService {
 
     pub fn publish_local_permission(&self, state: &FeedbackProgramState) {
         self.capture_allowed.store(
-            self.locally_running() && state.enabled && state.enrolled() && !state.collection_paused,
+            self.locally_running()
+                && state.enabled
+                && state.accepted_collection_policy()
+                && !state.collection_paused
+                && !self.withdrawal.borrow().requested,
             Ordering::SeqCst,
         );
     }
@@ -153,6 +215,100 @@ impl FeedbackProgramService {
         self.cancel_delivery();
     }
 
+    fn request_withdrawal(&self) {
+        self.withdrawal.send_modify(|intent| {
+            intent.generation = intent.generation.wrapping_add(1);
+            intent.requested = true;
+        });
+        self.stop_now();
+    }
+
+    fn clear_withdrawal_for_acceptance(&self, generation: u64) {
+        self.withdrawal.send_if_modified(|intent| {
+            if intent.generation != generation || !intent.requested {
+                return false;
+            }
+            intent.requested = false;
+            true
+        });
+    }
+
+    /// Check at the new-rental side effect boundary, not on existing instance actions.
+    pub async fn require_rental_enrollment(
+        &self,
+        context: &AppContext,
+        execution_backend: ExecutionBackend,
+    ) -> AppResult<()> {
+        // Docker rentals are temporarily exempt; collection still requires consent.
+        if execution_backend == ExecutionBackend::Docker {
+            return Ok(());
+        }
+        match self.rental_enrollment(context).await {
+            RentalEnrollment::Ready => Ok(()),
+            RentalEnrollment::Required => Err(AppError::InvalidInput(
+                "Accept the current Feedback Program terms before starting a new rental. Open Feedback Program to review them.".into(),
+            )),
+            RentalEnrollment::Pending => Err(AppError::InvalidInput(
+                "A Feedback Program change is pending. Open Feedback Program before starting a new rental.".into(),
+            )),
+            RentalEnrollment::Unavailable => Err(AppError::InvalidInput(
+                "Feedback Program enrollment could not be verified. Check local app storage and unlock the system credential store before starting a new rental.".into(),
+            )),
+        }
+    }
+
+    async fn rental_enrollment(&self, context: &AppContext) -> RentalEnrollment {
+        self.check_rental_enrollment(context, rental_credentials_readable)
+            .await
+    }
+
+    async fn check_rental_enrollment(
+        &self,
+        context: &AppContext,
+        verify_credentials: impl AsyncFnOnce(&FeedbackProgramState) -> bool,
+    ) -> RentalEnrollment {
+        let mut state = {
+            let memory = context.state.read().await;
+            let state = &memory.feedback_program;
+            if self.withdrawal.borrow().requested || !state.rental_enrollment() {
+                return if state.pending_control_action.is_some()
+                    || state.enrollment_status == "pending"
+                    || state.receipt_status.as_deref() == Some("pending")
+                {
+                    RentalEnrollment::Pending
+                } else {
+                    RentalEnrollment::Required
+                };
+            }
+            if !Self::supported() {
+                return RentalEnrollment::Unavailable;
+            }
+            state.clone()
+        };
+        if !verify_credentials(&state).await {
+            return RentalEnrollment::Unavailable;
+        }
+        // Do not hold the app state lock while a system credential prompt may be open.
+        let memory = context.state.read().await;
+        state.collection_paused = memory.feedback_program.collection_paused;
+        if memory.feedback_program != state {
+            return RentalEnrollment::Unavailable;
+        }
+        // StateStore::load_state migrates and writes. Verify the existing file read-only,
+        // after the credential prompt and under the state lock to exclude in-process writes.
+        let durable = tokio::fs::read(context.state_store.path()).await.ok();
+        if self.withdrawal.borrow().requested
+            || durable
+                .as_deref()
+                .and_then(|bytes| durable_feedback(bytes, context.config.state_schema_version))
+                .as_ref()
+                != Some(&state)
+        {
+            return RentalEnrollment::Unavailable;
+        }
+        RentalEnrollment::Ready
+    }
+
     async fn initialize(&self, context: &AppContext) -> AppResult<()> {
         let _initialization = self.initialization.lock().await;
         if self.runtime.lock().await.initialized {
@@ -163,7 +319,7 @@ impl FeedbackProgramService {
         if !state.enabled || !self.http.configured() || !Self::supported() {
             return Ok(());
         }
-        if !state.enrolled() {
+        if !state.accepted_collection_policy() {
             self.stop_now();
             return Err(input("Feedback consent is incomplete or unsupported"));
         }
@@ -186,7 +342,7 @@ impl FeedbackProgramService {
                 rt.initialized = true;
                 self.stop_now();
                 rt.status = Some(
-                    "Feedback journal could not be recovered; rentals remain available".into(),
+                    "Feedback journal could not be recovered; collection is unavailable".into(),
                 );
                 return Err(error);
             }
@@ -210,7 +366,10 @@ impl FeedbackProgramService {
                     .into(),
             );
         }
-        self.stopped.store(!rt.authorized, Ordering::SeqCst);
+        self.stopped.store(
+            !rt.authorized || self.withdrawal.borrow().requested,
+            Ordering::SeqCst,
+        );
         self.publish_local_permission(&state);
         Ok(())
     }
@@ -250,10 +409,12 @@ impl FeedbackProgramService {
                 );
             }
         }
+        let enrollment = self.rental_enrollment(context).await;
         let state = context.load_state().await.feedback_program;
         let rt = self.runtime.lock().await;
-        let mut value = serde_json::to_value(&state).unwrap_or_else(|_| json!({"enabled": false}));
+        let mut value = serde_json::to_value(&state).unwrap_or_else(|_| json!({}));
         value["enabled"] = json!(self.permits(&state, &rt));
+        value["rentalEnrollment"] = json!(enrollment);
         value["configured"] = json!(self.http.configured());
         value["supported"] = json!(Self::supported());
         value["pendingSessions"] = json!(rt.outbox.pending_count());
@@ -281,159 +442,216 @@ impl FeedbackProgramService {
         value
     }
 
-    pub async fn notices(&self, context: &AppContext) -> AppResult<Value> {
-        self.read_notices(context, true).await
+    pub async fn notices(&self) -> AppResult<Value> {
+        self.fetch_program(ApiVersion::V2).await
     }
 
-    async fn read_notices(&self, context: &AppContext, explicit: bool) -> AppResult<Value> {
+    async fn fetch_program(&self, version: ApiVersion) -> AppResult<Value> {
+        let document = self
+            .http
+            .versioned(version, Method::GET, "/program", None, None, None)
+            .await
+            .map_err(as_app_error)?;
+        validate_program(&document, version)?;
+        Ok(document)
+    }
+
+    async fn refresh_collection_pause(
+        &self,
+        context: &AppContext,
+        state: &FeedbackProgramState,
+    ) -> AppResult<()> {
         let mut cancelled = self.cancellation.subscribe();
-        if !explicit {
-            let state = context.load_state().await.feedback_program;
-            let rt = self.runtime.lock().await;
-            if !state.enabled
-                || !state.enrolled()
-                || !rt.authorized
-                || self.stopped.load(Ordering::SeqCst)
-            {
-                return Err(input("Automatic feedback refresh is disabled"));
-            }
+        if !state.enabled
+            || !state.accepted_collection_policy()
+            || self.withdrawal.borrow().requested
+            || self.stopped.load(Ordering::SeqCst)
+        {
+            return Err(input("Automatic feedback refresh is disabled"));
         }
-        let request = self.http.request(Method::GET, "/program", None, None, None);
-        let document = if explicit {
-            request.await.map_err(as_app_error)?
+        // An explicit preview of v2 must not affect an installation still collecting under v1.
+        let version = if state.current_policy() {
+            ApiVersion::V2
         } else {
-            tokio::select! { biased;
-                _ = cancelled.changed() => return Err(input("Automatic feedback refresh was cancelled")),
-                result = request => result.map_err(as_app_error)?,
-            }
+            ApiVersion::V1
         };
-        validate_program(&document)?;
-        let current = context.load_state().await.feedback_program;
-        if current.enrolled() {
-            let paused = document["collectionPaused"].as_bool() != Some(false)
-                || document["available"].as_bool() != Some(true);
-            let policies_match = document["privacyVersion"].as_str()
-                == current.privacy_version.as_deref()
-                && document["termsVersion"].as_str() == current.terms_version.as_deref();
-            if paused || !policies_match {
+        let document = tokio::select! { biased;
+            _ = cancelled.changed() => return Err(input("Automatic feedback refresh was cancelled")),
+            result = self.fetch_program(version) => result?,
+        };
+        let paused = !enrollment_available(&document);
+        if paused != state.collection_paused {
+            if paused {
                 self.cancel_delivery();
                 self.checkpoint(true).await;
             }
             context
-                .update_state(|s| {
-                    s.feedback_program.collection_paused = paused || !policies_match;
-                })
+                .update_state(|s| s.feedback_program.collection_paused = paused)
                 .await?;
-            if !policies_match {
-                self.runtime.lock().await.status = Some("Feedback policy versions have changed; this client cannot silently expand consent".into());
-            }
         }
-        Ok(document)
+        Ok(())
     }
 
     pub async fn enroll(
         &self,
         context: &AppContext,
-        mut request: EnrollmentRequest,
+        request: Option<EnrollmentRequest>,
     ) -> AppResult<Value> {
+        let generation = self.withdrawal.borrow().generation;
         let _operation = self.operation.lock().await;
-        if request.privacy_version != "1" || request.terms_version != "1" {
-            return Err(input("This client cannot accept an unsupported feedback policy version; update the app first"));
-        }
-        if !Self::supported() || !request.participation_accepted {
-            return Err(input(
-                "Explicit participation acceptance on a supported platform is required",
-            ));
-        }
-        validate_profile(&mut request)?;
         let current = context.load_state().await.feedback_program;
-        if current.pending_control_action.is_some() {
+        if !Self::supported() {
             return Err(input(
-                "Finish the pending privacy control before enrolling again",
+                "Feedback enrollment requires a supported desktop platform",
             ));
         }
-        if current.enrolled() {
-            return Err(input(
-                "This installation is already enrolled; use the consent control to rejoin",
-            ));
-        }
-        if current.enrollment_proof_ref.is_some() {
-            let (_, saved) = pending_enrollment(&current).await?;
-            if serde_json::to_value(&request)? != serde_json::to_value(&saved)? {
-                return Err(input(
-                    "Resume pending enrollment using the original accepted choices",
-                ));
+
+        let control = if let Some(mut request) = request {
+            if enrollment_api(&request) != Some(ApiVersion::V2) {
+                return Err(input("Read and explicitly accept the current Feedback Program notices before joining"));
             }
-        } else {
-            if current
-                .receipt_status
-                .as_deref()
-                .is_some_and(|status| status != "completed")
+            if current.pending_control_action.is_some()
+                || current.enrollment_status == "pending"
+                || current.enrollment_proof_ref.is_some()
+                || (current.receipt_id.is_some()
+                    && current.receipt_status.as_deref() != Some("completed"))
             {
                 return Err(input(
-                    "Wait for the existing deletion receipt to complete before enrolling again",
+                    "Finish the pending Feedback Program request before enrolling again",
                 ));
             }
-            let program = self.notices(context).await?;
-            if program["available"].as_bool() != Some(true)
-                || program["collectionPaused"].as_bool() != Some(false)
-            {
+            if current.rental_enrollment() && !self.withdrawal.borrow().requested {
+                return Err(input(
+                    "This installation has already accepted the current Feedback Program terms",
+                ));
+            }
+            validate_profile(&mut request)?;
+            if !enrollment_available(&self.notices().await?) {
                 return Err(input("Feedback enrollment is currently unavailable"));
             }
-            if program["privacyVersion"].as_str() != Some(request.privacy_version.as_str())
-                || program["termsVersion"].as_str() != Some(request.terms_version.as_str())
-            {
+            if self.withdrawal.borrow().generation != generation {
                 return Err(input(
-                    "Read and accept the current privacy and terms versions before enrolling",
+                    "An intervening withdrawal cancelled Feedback Program acceptance",
                 ));
             }
-            let proof = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-            let reference = new_reference();
-            secret_put(
-                &reference,
-                &json!({"proof": proof, "request": request}).to_string(),
-            )
-            .await?;
-            // All reference names, including response destinations, are durable before the first POST.
-            let state = FeedbackProgramState {
-                installation_id: Some(Uuid::new_v4().to_string()),
-                enrollment_status: "pending".into(),
-                credential_ref: Some(new_reference()),
-                deletion_code_ref: Some(new_reference()),
-                enrollment_request_id: Some(Uuid::new_v4().to_string()),
-                enrollment_proof_ref: Some(reference.clone()),
-                enrollment_started_at: Some(Utc::now().to_rfc3339()),
-                ..Default::default()
+            let control = if current.enrolled() {
+                if request.optional_profile != json!({}) {
+                    return Err(input(
+                        "Optional profile fields can only be provided at first enrollment",
+                    ));
+                }
+                // Import any legacy protected entries before saving a v2 acknowledgement.
+                for reference in [&current.credential_ref, &current.deletion_code_ref]
+                    .into_iter()
+                    .flatten()
+                {
+                    secret_get(reference).await?;
+                }
+                if !rental_credentials_readable(&current).await {
+                    return Err(input("Protected feedback credentials are unavailable"));
+                }
+                let control = new_control(
+                    "accept_v2",
+                    current.consent_epoch,
+                    true,
+                    request.optional_context_enabled,
+                );
+                self.cancel_delivery();
+                context
+                    .update_state(|s| {
+                        s.feedback_program.pending_control_action = Some(control.clone())
+                    })
+                    .await?;
+                Some(control)
+            } else {
+                self.stage_first_enrollment(context, request, current.receipt_token_ref)
+                    .await?;
+                None
             };
-            if let Err(error) = context.update_state(|s| s.feedback_program = state).await {
-                let _ = secret_delete(&reference).await;
-                return Err(error);
+            // Clear only an earlier local stop, never a withdrawal that raced this request.
+            self.clear_withdrawal_for_acceptance(generation);
+            control
+        } else if let Some(control) = current
+            .pending_control_action
+            .as_ref()
+            .filter(|control| control.is_v2_acceptance())
+        {
+            if control.withdraw_after_acknowledgement || self.withdrawal.borrow().requested {
+                return Err(input("A feedback withdrawal is pending"));
             }
-            if let Some(reference) = current.receipt_token_ref {
-                let _ = secret_delete(&reference).await;
-            }
-        }
-        if let Err(failure) = self.finish_enrollment(context).await {
+            Some(control.clone())
+        } else if current.enrollment_status == "pending"
+            && current.pending_control_action.is_none()
+            && current.enrollment_proof_ref.is_some()
+            && !self.withdrawal.borrow().requested
+        {
+            None
+        } else {
+            return Err(input("There is no saved enrollment acceptance to retry"));
+        };
+        self.reset_retry().await;
+        let result = if let Some(control) = control {
+            self.synchronize_control(context, control).await
+        } else {
+            self.finish_enrollment(context).await
+        };
+        if let Err(failure) = result {
             if !failure.retryable {
                 self.runtime.lock().await.control_blocked = true;
             }
             self.defer(&failure).await;
             return Err(as_app_error(failure));
         }
-        self.initialize(context).await?;
         Ok(self.status(context).await)
     }
 
+    async fn stage_first_enrollment(
+        &self,
+        context: &AppContext,
+        request: EnrollmentRequest,
+        old_receipt: Option<String>,
+    ) -> AppResult<()> {
+        let proof = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        let reference = new_reference();
+        secret_put(
+            &reference,
+            &json!({"proof": proof, "request": request}).to_string(),
+        )
+        .await?;
+        // All reference names, including response destinations, are durable before the first POST.
+        let state = FeedbackProgramState {
+            installation_id: Some(Uuid::new_v4().to_string()),
+            enrollment_status: "pending".into(),
+            credential_ref: Some(new_reference()),
+            deletion_code_ref: Some(new_reference()),
+            enrollment_request_id: Some(Uuid::new_v4().to_string()),
+            enrollment_proof_ref: Some(reference.clone()),
+            enrollment_started_at: Some(Utc::now().to_rfc3339()),
+            ..Default::default()
+        };
+        if let Err(error) = context.update_state(|s| s.feedback_program = state).await {
+            let _ = secret_delete(&reference).await;
+            return Err(error);
+        }
+        if let Some(reference) = old_receipt {
+            let _ = secret_delete(&reference).await;
+        }
+        Ok(())
+    }
+
     async fn finish_enrollment(&self, context: &AppContext) -> Result<(), Failure> {
-        let generation = *self.cancellation.borrow();
         let state = context.load_state().await.feedback_program;
         let (proof, request) = pending_enrollment(&state).await.map_err(|_| Failure::local("Enrollment recovery proof is missing, expired, or locked; no identity can be recovered from installation ID alone"))?;
+        let version = enrollment_api(&request).ok_or_else(|| {
+            Failure::local("Saved enrollment has no supported explicit acceptance")
+        })?;
         let payload = json!({"installationId": state.installation_id, "requestId": state.enrollment_request_id, "recoveryProof": proof,
             "privacyVersion": request.privacy_version, "termsVersion": request.terms_version, "participationAccepted": true,
             "optionalContextEnabled": request.optional_context_enabled, "optionalProfile": request.optional_profile});
         let response = self
             .http
-            .request(
+            .versioned(
+                version,
                 Method::POST,
                 "/enrollments",
                 None,
@@ -446,18 +664,9 @@ impl FeedbackProgramService {
         let code = required_secret(&response, "deletionCode").map_err(protocol_failure)?;
         let epoch = response["consentEpoch"]
             .as_u64()
-            .filter(|n| *n > 0 && *n <= 9_007_199_254_740_991)
+            .filter(|n| *n > 0 && *n <= MAX_CONSENT_EPOCH)
             .ok_or_else(|| Failure::local("Enrollment returned an invalid consent epoch"))?;
-        if response["privacyVersion"].as_str() != Some(request.privacy_version.as_str())
-            || response["termsVersion"].as_str() != Some(request.terms_version.as_str())
-        {
-            return Err(Failure::local("Enrollment acknowledged different policies"));
-        }
-        let at = response["consentedAt"]
-            .as_str()
-            .filter(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
-            .ok_or_else(|| Failure::local("Enrollment returned an invalid consent timestamp"))?
-            .to_string();
+        let at = accepted_timestamp(&response, version)?;
         let credential_ref = state
             .credential_ref
             .as_deref()
@@ -469,11 +678,11 @@ impl FeedbackProgramService {
         secret_put_pair(credential_ref, &credential, deletion_ref, &code)
             .await
             .map_err(persistence_failure)?;
-        let withdrawing =
-            state.pending_control_action.is_some() || *self.cancellation.borrow() != generation;
         context
             .update_state(|s| {
                 let feedback = &mut s.feedback_program;
+                let withdrawing =
+                    feedback.pending_control_action.is_some() || self.withdrawal.borrow().requested;
                 feedback.enabled = !withdrawing;
                 feedback.enrollment_status = "enrolled".into();
                 feedback.user_id = Some(user);
@@ -481,6 +690,7 @@ impl FeedbackProgramService {
                 feedback.privacy_version = Some(request.privacy_version);
                 feedback.terms_version = Some(request.terms_version);
                 feedback.consented_at = Some(at);
+                feedback.v2_participation_accepted = version == ApiVersion::V2;
                 feedback.optional_context_enabled =
                     request.optional_context_enabled && !withdrawing;
                 feedback.enrollment_request_id = None;
@@ -488,6 +698,8 @@ impl FeedbackProgramService {
                 feedback.enrollment_proof_ref = None;
                 if let Some(control) = &mut feedback.pending_control_action {
                     control.expected_epoch = epoch;
+                } else if withdrawing {
+                    feedback.pending_control_action = Some(withdraw_control(epoch));
                 }
             })
             .await
@@ -509,13 +721,23 @@ impl FeedbackProgramService {
         optional: bool,
     ) -> AppResult<Value> {
         if !enabled {
-            self.stop_now();
+            self.request_withdrawal();
+        } else {
+            self.cancel_delivery();
         }
-        self.cancel_delivery();
         let _operation = self.operation.lock().await;
         let state = context.load_state().await.feedback_program;
         if !state.enrolled() {
             return Err(input("Feedback is not enrolled on this installation"));
+        }
+        if enabled
+            && (!state.enabled
+                || !state.accepted_collection_policy()
+                || self.withdrawal.borrow().requested)
+        {
+            return Err(input(
+                "Rejoining requires explicit acceptance of the current Feedback Program terms",
+            ));
         }
         if let Some(control) = &state.pending_control_action {
             if control.kind == "consent"
@@ -549,26 +771,7 @@ impl FeedbackProgramService {
             self.reset_retry().await;
             return Ok(self.status(context).await);
         }
-        if enabled && !state.enabled {
-            let document = self.notices(context).await?;
-            if document["available"].as_bool() != Some(true)
-                || document["collectionPaused"].as_bool() != Some(false)
-                || document["privacyVersion"].as_str() != state.privacy_version.as_deref()
-                || document["termsVersion"].as_str() != state.terms_version.as_deref()
-            {
-                return Err(input(
-                    "Rejoining requires current accepted notices and an available program",
-                ));
-            }
-        }
-        let control = FeedbackControl {
-            kind: "consent".into(),
-            request_id: Uuid::new_v4().to_string(),
-            expected_epoch: state.consent_epoch,
-            enabled,
-            optional_context_enabled: optional && enabled,
-            withdraw_after_acknowledgement: false,
-        };
+        let control = new_control("consent", state.consent_epoch, enabled, optional);
         context
             .update_state(|s| {
                 if !enabled {
@@ -586,7 +789,7 @@ impl FeedbackProgramService {
     }
 
     pub async fn delete(&self, context: &AppContext) -> AppResult<Value> {
-        self.stop_now();
+        self.request_withdrawal();
         let _operation = self.operation.lock().await;
         let state = context.load_state().await.feedback_program;
         if state.receipt_id.is_some() && state.pending_control_action.is_none() {
@@ -645,42 +848,114 @@ impl FeedbackProgramService {
         Ok(())
     }
 
+    fn participant_allowed(
+        &self,
+        snapshot: &PersistedAppState,
+        rt: &Runtime,
+        access: ParticipantAccess<'_>,
+    ) -> bool {
+        let state = &snapshot.feedback_program;
+        if state.pending_control_action.is_some() || self.withdrawal.borrow().requested {
+            return false;
+        }
+        if let ParticipantAccess::RuntimeRead = access {
+            // Registry reads don't require v2 acceptance or an available intake/spool.
+            return self.http.configured()
+                && Self::supported()
+                && state.enabled
+                && state.accepted_collection_policy();
+        }
+        self.permits(state, rt)
+            && rt.next_attempt <= Instant::now()
+            && match access {
+                ParticipantAccess::Legacy(epoch) => {
+                    epoch.is_none_or(|epoch| epoch == state.consent_epoch)
+                }
+                ParticipantAccess::RuntimeWrite(journal) => {
+                    runtime_consent_matches(state, rt, journal)
+                        && rt
+                            .outbox
+                            .sessions
+                            .get(&journal.session_id)
+                            .is_some_and(|live| {
+                                !live.rejected
+                                    && live.runtime_backend() == journal.runtime_backend()
+                                    && runtime_consent_matches(state, rt, live)
+                            })
+                }
+                ParticipantAccess::RuntimeCapability { session_id, record } => {
+                    let fingerprint =
+                        journal::provider_key_fingerprint(&snapshot.credentials.vast_api_key);
+                    capability::now_ms().is_some_and(|now| {
+                        rt.outbox.sessions.get(session_id).is_some_and(|live| {
+                            runtime_consent_matches(state, rt, live)
+                                && !snapshot.credentials.vast_api_key.trim().is_empty()
+                                && record.provider_credential_fingerprint == fingerprint
+                                && live
+                                    .ready_capability(record.id(), now)
+                                    .is_some_and(|(saved, _)| saved == record)
+                        })
+                    })
+                }
+                ParticipantAccess::RuntimeRead => unreachable!(),
+            }
+    }
+
     async fn participant(
         &self,
         context: &AppContext,
         method: Method,
         path: &str,
         body: Option<&Value>,
-        epoch: Option<u64>,
+        access: ParticipantAccess<'_>,
         review_revision: Option<u64>,
     ) -> Result<Value, Failure> {
         let mut cancel = self.cancellation.subscribe();
-        let state = context.load_state().await.feedback_program;
+        let snapshot = context.load_state().await;
+        let state = &snapshot.feedback_program;
         {
             let rt = self.runtime.lock().await;
-            if !self.permits(&state, &rt)
-                || state.pending_control_action.is_some()
-                || rt.next_attempt > Instant::now()
-                || epoch.is_some_and(|epoch| epoch != state.consent_epoch)
-            {
+            if !self.participant_allowed(&snapshot, &rt, access) {
                 return Err(Failure::local("Feedback is disabled, in backoff, unavailable, or awaiting consent synchronization"));
             }
         }
-        let token = secret_get(
-            state
-                .credential_ref
-                .as_deref()
-                .ok_or_else(|| Failure::local("Feedback credential is missing"))?,
-        )
-        .await
-        .map_err(|_| Failure::local("Protected feedback credential is unavailable"))?
-        .filter(|token| valid_secret(token))
-        .ok_or_else(|| Failure::local("Feedback credential is missing"))?;
+        let token = if access.runtime_write() {
+            let mut token = None;
+            if !matches!(
+                self.check_rental_enrollment(context, async |state| {
+                    token = rental_credentials(state)
+                        .await
+                        .map(|(credential, _)| credential);
+                    token.is_some()
+                })
+                .await,
+                RentalEnrollment::Ready
+            ) {
+                return Err(Failure::local(
+                    "Current runtime feedback consent could not be verified",
+                ));
+            }
+            token.ok_or_else(|| Failure::local("Feedback credential is missing"))?
+        } else {
+            secret_get(
+                state
+                    .credential_ref
+                    .as_deref()
+                    .ok_or_else(|| Failure::local("Feedback credential is missing"))?,
+            )
+            .await
+            .map_err(|_| Failure::local("Protected feedback credential is unavailable"))?
+            .filter(|token| valid_secret(token))
+            .ok_or_else(|| Failure::local("Feedback credential is missing"))?
+        };
         // Check consent again after possibly slow keyring access, immediately before the request.
-        let latest = context.load_state().await.feedback_program;
-        if latest.consent_epoch != state.consent_epoch
-            || latest.pending_control_action.is_some()
-            || !self.permits(&latest, &*self.runtime.lock().await)
+        let latest = context.load_state().await;
+        let current = &latest.feedback_program;
+        if current.consent_epoch != state.consent_epoch
+            || current.installation_id != state.installation_id
+            || current.user_id != state.user_id
+            || current.credential_ref != state.credential_ref
+            || !self.participant_allowed(&latest, &*self.runtime.lock().await, access)
             || cancel.has_changed().unwrap_or(true)
         {
             return Err(Failure::local(
@@ -692,15 +967,20 @@ impl FeedbackProgramService {
                 self.http.delete_review(path, &token, revision).await
             } else {
                 self.http
-                    .request(method, path, Some(&token), body, None)
+                    .versioned(access.version(), method, path, Some(&token), body, None)
                     .await
             }
         };
-        let result = tokio::select! { biased;
+        let mut result = tokio::select! { biased;
             _ = cancel.changed() => Err(Failure::local("Feedback request cancelled by a privacy choice")),
             result = request => result,
         };
-        if let Err(failure) = &result {
+        if let Err(failure) = &mut result {
+            // A rolling deployment may not have the v2 write route yet. Retain the
+            // bounded record for retry on the same route, never retry on v1.
+            if access.runtime_write() && failure.status == Some(404) {
+                failure.retryable = true;
+            }
             if matches!(failure.status, Some(401 | 403)) {
                 self.stop_now();
                 let _ = context
@@ -735,12 +1015,77 @@ impl FeedbackProgramService {
             Method::POST,
             "/machines/summaries",
             Some(&json!({"provider": "vast", "machineIds": ids})),
-            None,
+            ParticipantAccess::Legacy(None),
             None,
         )
         .await
         .map_err(as_app_error)
     }
+    pub async fn machine_summaries_scoped(
+        &self,
+        context: &AppContext,
+        ids: Vec<String>,
+        backend: ExecutionBackend,
+    ) -> AppResult<Value> {
+        validate_scoped_machine_ids(&ids)?;
+        let result = self
+            .participant(
+                context,
+                Method::POST,
+                "/machines/summaries",
+                Some(&json!({"provider": "vast", "machineIds": ids, "executionBackend": backend})),
+                ParticipantAccess::RuntimeRead,
+                None,
+            )
+            .await
+            .map_err(as_app_error)?;
+        if result["schemaVersion"].as_u64() != Some(2)
+            || result["executionBackend"] != json!(backend)
+            || !ordered_machine_results(&ids, &result["summaries"])
+        {
+            return Err(input(
+                "Feedback summaries returned a different runtime scope",
+            ));
+        }
+        Ok(result)
+    }
+
+    /// Historical evidence only; no consumer may use this to admit or deny a rental.
+    #[allow(dead_code)] // Native advisory consumer is not wired yet.
+    pub async fn machine_runtime_compatibility(
+        &self,
+        context: &AppContext,
+        ids: Vec<String>,
+        scope: RuntimeCompatibilityScope,
+    ) -> AppResult<Value> {
+        validate_scoped_machine_ids(&ids)?;
+        if !scope.valid() {
+            return Err(input("Invalid runtime compatibility lookup scope"));
+        }
+        let result = self
+            .participant(
+                context,
+                Method::POST,
+                "/machines/compatibility",
+                Some(&json!({"provider": "vast", "machineIds": ids, "scope": scope})),
+                ParticipantAccess::RuntimeRead,
+                None,
+            )
+            .await
+            .map_err(as_app_error)?;
+        if result["schemaVersion"].as_u64() != Some(2)
+            || result["provider"].as_str() != Some("vast")
+            || result["source"].as_str() != Some("client_reported")
+            || result["scope"] != json!(scope)
+            || !ordered_machine_results(&ids, &result["compatibility"])
+        {
+            return Err(input(
+                "Feedback evidence returned a different runtime scope",
+            ));
+        }
+        Ok(result)
+    }
+
     pub async fn machine_reviews(
         &self,
         context: &AppContext,
@@ -760,9 +1105,16 @@ impl FeedbackProgramService {
             path.push_str("&cursor=");
             path.push_str(&urlencoding::encode(&cursor));
         }
-        self.participant(context, Method::GET, &path, None, None, None)
-            .await
-            .map_err(as_app_error)
+        self.participant(
+            context,
+            Method::GET,
+            &path,
+            None,
+            ParticipantAccess::Legacy(None),
+            None,
+        )
+        .await
+        .map_err(as_app_error)
     }
     pub async fn moderate(
         &self,
@@ -793,22 +1145,29 @@ impl FeedbackProgramService {
             Method::POST,
             &format!("/reviews/{id}/{action}"),
             Some(&body),
-            None,
+            ParticipantAccess::Legacy(None),
             None,
         )
         .await
         .map_err(as_app_error)
     }
 
-    pub async fn begin_rental(
+    pub async fn begin_rental_with_backend(
         &self,
         context: &AppContext,
         offer: &OfferCandidate,
+        execution_backend: ExecutionBackend,
     ) -> Option<String> {
         let snapshot = context.load_state().await;
         let state = snapshot.feedback_program;
         let mut rt = self.runtime.lock().await;
-        if !self.permits(&state, &rt) || state.pending_control_action.is_some() {
+        if !state.rental_enrollment()
+            || !self.permits(&state, &rt)
+            || state.pending_control_action.is_some()
+        {
+            return None;
+        }
+        if !rt.outbox.sessions.is_empty() && rt.outbox.installation_id != state.installation_id {
             return None;
         }
         let mut next = rt.outbox.clone();
@@ -817,15 +1176,120 @@ impl FeedbackProgramService {
             rt.status = Some("Feedback journal is full; this rental will not contribute".into());
             return None;
         }
-        let journal = Journal::pending(
+        let Some(journal) = Journal::pending_v2(
             offer,
             state.consent_epoch,
             &snapshot.credentials.vast_api_key,
-        );
+            execution_backend,
+            state.consented_at.as_deref()?,
+            Utc::now(),
+        ) else {
+            rt.status = Some("Feedback cannot track a rental timestamped before its accepted notices; check the system clock".into());
+            return None;
+        };
         let id = journal.session_id.clone();
         next.installation_id = state.installation_id;
         next.sessions.insert(id.clone(), journal);
         self.commit(&mut rt, next).await.ok().map(|_| id)
+    }
+
+    /// Future native reporter only. An absent permit affects reporting, never local qualification.
+    #[allow(dead_code)]
+    pub async fn capability_reporting_consent(
+        &self,
+        context: &AppContext,
+        provider_instance_id: &str,
+    ) -> Option<CapabilityReportingConsent> {
+        if !valid_provider_id(provider_instance_id)
+            || !matches!(
+                self.rental_enrollment(context).await,
+                RentalEnrollment::Ready
+            )
+        {
+            return None;
+        }
+        let snapshot = context.load_state().await;
+        let state = &snapshot.feedback_program;
+        let provider_key = &snapshot.credentials.vast_api_key;
+        let fingerprint = journal::provider_key_fingerprint(provider_key);
+        let rt = self.runtime.lock().await;
+        if provider_key.trim().is_empty()
+            || state.pending_control_action.is_some()
+            || !self.permits(state, &rt)
+        {
+            return None;
+        }
+        let journal = rt.outbox.sessions.values().find(|j| {
+            j.provider_instance_id.as_deref() == Some(provider_instance_id)
+                && j.provider_credential_fingerprint == fingerprint
+                && j.lifecycle.destroyed_at.is_none()
+                && !j.rejected
+                && !j.external_disappearance
+                && runtime_consent_matches(state, &rt, j)
+                && j.snapshot().is_some()
+        })?;
+        Some(CapabilityReportingConsent {
+            installation_id: state.installation_id.clone()?,
+            session_id: journal.session_id.clone(),
+            provider_instance_id: provider_instance_id.into(),
+            provider_credential_fingerprint: fingerprint,
+            consent_epoch: state.consent_epoch,
+            not_before_ms: capability::now_ms()?,
+        })
+    }
+
+    /// State and evidence are checked together before atomically queuing a report. No HTTP here.
+    #[allow(dead_code)]
+    pub async fn stage_capability_report(
+        &self,
+        context: &AppContext,
+        consent: &CapabilityReportingConsent,
+        actual_allocation: &CurrentAllocation<'_>,
+        receipt: QualificationReceipt,
+    ) -> AppResult<()> {
+        if !matches!(
+            self.rental_enrollment(context).await,
+            RentalEnrollment::Ready
+        ) {
+            return Err(input(
+                "Current runtime feedback consent could not be verified",
+            ));
+        }
+        let snapshot = context.load_state().await;
+        let state = &snapshot.feedback_program;
+        let provider_key = &snapshot.credentials.vast_api_key;
+        let mut rt = self.runtime.lock().await;
+        if !self.permits(state, &rt)
+            || state.pending_control_action.is_some()
+            || state.consent_epoch != consent.consent_epoch
+            || state.installation_id.as_deref() != Some(consent.installation_id.as_str())
+            || provider_key.trim().is_empty()
+            || journal::provider_key_fingerprint(provider_key)
+                != consent.provider_credential_fingerprint
+        {
+            return Err(input(
+                "Feedback consent or rental ownership changed during the probe",
+            ));
+        }
+        let now =
+            capability::now_ms().ok_or_else(|| input("Feedback probe time is unavailable"))?;
+        let record = CapabilityRecord::from_probe(consent, actual_allocation, receipt, now)
+            .ok_or_else(|| input("Feedback probe scope, checks or timestamps were invalid"))?;
+        let mut next = rt.outbox.clone();
+        let journal = next
+            .sessions
+            .get_mut(&consent.session_id)
+            .filter(|j| runtime_consent_matches(state, &rt, j))
+            .ok_or_else(|| input("The probe has no currently consented v2 rental journal"))?;
+        if !journal.stage_capability(record, now) {
+            return Err(input(
+                "Feedback probe is out of scope, already saved, or over the journal limit",
+            ));
+        }
+        if !next.fits() {
+            return Err(input("No feedback journal space for an additional probe"));
+        }
+        self.commit(&mut rt, next).await
     }
 
     pub async fn confirm_rental(
@@ -861,11 +1325,10 @@ impl FeedbackProgramService {
         {
             return;
         }
-        let Some(journal) = next
-            .sessions
-            .get_mut(pending)
-            .filter(|j| j.consent_epoch == state.consent_epoch)
-        else {
+        let Some(journal) = next.sessions.get_mut(pending).filter(|j| {
+            j.matches_authority(state.consent_epoch, state.consented_at.as_deref())
+                && (j.api_version() == ApiVersion::V1 || state.rental_enrollment())
+        }) else {
             return;
         };
         if journal.confirm(instance_id, recovered) {
@@ -1322,7 +1785,7 @@ impl FeedbackProgramService {
             if present && j.provider_credential_fingerprint != fingerprint {
                 // Positive ownership evidence permits a key rotation; absence from
                 // an unrelated account never proves this rental was destroyed.
-                j.provider_credential_fingerprint = fingerprint.clone();
+                j.rotate_provider_key(&fingerprint);
                 changed = true;
             }
             if j.provider_credential_fingerprint != fingerprint {
@@ -1384,7 +1847,6 @@ impl FeedbackProgramService {
         context: &AppContext,
         control: FeedbackControl,
     ) -> Result<(), Failure> {
-        let generation = *self.cancellation.borrow();
         let state = context.load_state().await.feedback_program;
         if state.pending_control_action.as_ref() != Some(&control) {
             return Ok(());
@@ -1471,51 +1933,57 @@ impl FeedbackProgramService {
         .await
         .map_err(persistence_failure)?
         .ok_or_else(|| Failure::local("Feedback credential is missing"))?;
-        let response = self.http.request(Method::PUT, "/me/consent", Some(&token), Some(&json!({"requestId": control.request_id,
-            "expectedEpoch": control.expected_epoch, "enabled": control.enabled, "optionalContextEnabled": control.optional_context_enabled})), Some(&control.request_id)).await?;
-        let epoch = response["consentEpoch"]
-            .as_u64()
-            .filter(|n| *n > control.expected_epoch && *n <= 9_007_199_254_740_991)
-            .ok_or_else(|| Failure::local("Consent response has no advancing epoch"))?;
-        if response["enabled"].as_bool() != Some(control.enabled)
-            || response["optionalContextEnabled"].as_bool()
-                != Some(control.optional_context_enabled)
-        {
-            return Err(Failure::local(
-                "Consent response does not acknowledge the saved choice",
-            ));
-        }
-        if state.enabled && control.enabled && !control.withdraw_after_acknowledgement {
+        let (version, body) = consent_request(&control);
+        let response = self
+            .http
+            .versioned(
+                version,
+                Method::PUT,
+                "/me/consent",
+                Some(&token),
+                Some(&body),
+                Some(&control.request_id),
+            )
+            .await?;
+        let (epoch, accepted_at) = consent_acknowledgement(&response, &control)?;
+        let keep_journals = state.enabled
+            && control.enabled
+            && !control.withdraw_after_acknowledgement
+            && !self.withdrawal.borrow().requested;
+        if keep_journals {
+            // Never replace an unreadable historical spool with an empty in-memory one.
+            let _ = self.initialize(context).await;
             let mut rt = self.runtime.lock().await;
-            let mut next = rt.outbox.clone();
-            for j in next.sessions.values_mut() {
-                if j.consent_epoch != epoch {
-                    j.consent_epoch = epoch;
-                    j.revision += 1;
+            if rt.initialized && rt.storage_ok {
+                let mut next = rt.outbox.clone();
+                for j in next.sessions.values_mut() {
+                    j.rotate_epoch(epoch);
                 }
+                self.commit(&mut rt, next)
+                    .await
+                    .map_err(persistence_failure)?;
             }
-            self.commit(&mut rt, next)
-                .await
-                .map_err(persistence_failure)?;
         } else {
             self.clear_outbox().await.map_err(persistence_failure)?;
         }
-        let withdrawing = control.withdraw_after_acknowledgement
-            || (*self.cancellation.borrow() != generation && control.enabled);
         context
             .update_state(|s| {
-                s.feedback_program.consent_epoch = epoch;
-                s.feedback_program.enabled = control.enabled && !withdrawing;
-                s.feedback_program.optional_context_enabled =
+                let feedback = &mut s.feedback_program;
+                let withdrawing = control.enabled
+                    && (control.withdraw_after_acknowledgement
+                        || self.withdrawal.borrow().requested);
+                if let Some(at) = accepted_at {
+                    feedback.privacy_version = Some(CURRENT_POLICY_VERSION.into());
+                    feedback.terms_version = Some(CURRENT_POLICY_VERSION.into());
+                    feedback.consented_at = Some(at);
+                    feedback.v2_participation_accepted = true;
+                    feedback.collection_paused = false;
+                }
+                feedback.consent_epoch = epoch;
+                feedback.enabled = control.enabled && !withdrawing;
+                feedback.optional_context_enabled =
                     control.optional_context_enabled && !withdrawing;
-                s.feedback_program.pending_control_action = withdrawing.then(|| FeedbackControl {
-                    kind: "consent".into(),
-                    request_id: Uuid::new_v4().to_string(),
-                    expected_epoch: epoch,
-                    enabled: false,
-                    optional_context_enabled: false,
-                    withdraw_after_acknowledgement: false,
-                });
+                feedback.pending_control_action = withdrawing.then(|| withdraw_control(epoch));
             })
             .await
             .map_err(persistence_failure)?;
@@ -1525,7 +1993,10 @@ impl FeedbackProgramService {
         // Rejoining never repopulates old rentals. Only begin_rental can create a new journal.
         rt.initialized = true;
         self.stopped.store(
-            !control.enabled || withdrawing || !rt.storage_ok,
+            !control.enabled
+                || control.withdraw_after_acknowledgement
+                || self.withdrawal.borrow().requested
+                || !rt.storage_ok,
             Ordering::SeqCst,
         );
         drop(rt);
@@ -1619,7 +2090,7 @@ impl FeedbackProgramService {
         if state.enabled && self.runtime.lock().await.last_notices.elapsed() >= UPLOAD_INTERVAL {
             // The previously accepted enrollment is the permission for this foreground/background refresh.
             // A timeout does not pause local measurement; only a valid explicit pause does.
-            self.read_notices(context, false).await.map_err(|_| Failure { message: "Feedback availability refresh failed; local consented measurements remain queued".into(), status: None, retryable: true, retry_after: None })?;
+            self.refresh_collection_pause(context, &state).await.map_err(|_| Failure { message: "Feedback availability refresh failed; local consented measurements remain queued".into(), status: None, retryable: true, retry_after: None })?;
             self.runtime.lock().await.last_notices = Instant::now();
         }
         let state = context.load_state().await.feedback_program;
@@ -1630,12 +2101,10 @@ impl FeedbackProgramService {
                 self.commit(&mut rt, next)
                     .await
                     .map_err(persistence_failure)?;
-                rt.status = Some(
-                    "Expired pending feedback was discarded without inventing outcomes".into(),
-                );
+                rt.status = Some("Expired feedback is no longer queued".into());
             }
         }
-        let jobs = {
+        let mut jobs = {
             let rt = self.runtime.lock().await;
             if !self.permits(&state, &rt) || rt.last_upload.elapsed() < UPLOAD_INTERVAL {
                 return Ok(());
@@ -1643,24 +2112,38 @@ impl FeedbackProgramService {
             rt.outbox
                 .sessions
                 .values()
-                .filter(|j| !j.rejected && j.snapshot().is_some())
+                .filter(|j| {
+                    !j.rejected
+                        && j.matches_authority(state.consent_epoch, state.consented_at.as_deref())
+                        && (j.api_version() == ApiVersion::V1 || state.rental_enrollment())
+                        && j.snapshot().is_some()
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        jobs.sort_by_key(|j| j.api_version() == ApiVersion::V2);
+        let mut runtime_sessions = Vec::new();
         for j in jobs.into_iter().take(MAX_SESSIONS) {
+            if j.api_version() == ApiVersion::V2 {
+                runtime_sessions.push(j.session_id.clone());
+            }
             if j.revision > j.acknowledged_revision {
+                let access = match j.api_version() {
+                    ApiVersion::V1 => ParticipantAccess::Legacy(Some(j.consent_epoch)),
+                    ApiVersion::V2 => ParticipantAccess::RuntimeWrite(&j),
+                };
                 let response = self
                     .participant(
                         context,
                         Method::PUT,
                         &format!("/sessions/{}", j.session_id),
                         j.snapshot().as_ref(),
-                        Some(j.consent_epoch),
+                        access,
                         None,
                     )
                     .await;
                 match response {
-                    Ok(value) if value["revision"].as_u64() == Some(j.revision) => {
+                    Ok(value) if j.acknowledges_snapshot(&value) => {
                         let mut rt = self.runtime.lock().await;
                         let mut next = rt.outbox.clone();
                         if let Some(current) = next.sessions.get_mut(&j.session_id) {
@@ -1673,7 +2156,7 @@ impl FeedbackProgramService {
                     }
                     Ok(_) => {
                         return Err(Failure::local(
-                            "Feedback acknowledgement has the wrong revision",
+                            "Feedback session acknowledgement does not match the saved snapshot",
                         ))
                     }
                     Err(failure) => {
@@ -1685,6 +2168,7 @@ impl FeedbackProgramService {
             if j.lifecycle.destroyed_at.is_some() && j.review_eligible() {
                 if let Some(review) = j
                     .review
+                    .as_ref()
                     .filter(|r| !r.rejected && r.revision > r.acknowledged_revision)
                 {
                     let path = format!("/sessions/{}/review", j.session_id);
@@ -1694,12 +2178,12 @@ impl FeedbackProgramService {
                             Method::DELETE,
                             &path,
                             None,
-                            Some(j.consent_epoch),
+                            ParticipantAccess::Legacy(Some(j.consent_epoch)),
                             Some(review.revision),
                         )
                         .await
                     } else {
-                        self.participant(context, Method::PUT, &path, Some(&json!({"revision": review.revision, "score": review.score, "comment": review.comment})), Some(j.consent_epoch), None).await
+                        self.participant(context, Method::PUT, &path, Some(&json!({"revision": review.revision, "score": review.score, "comment": review.comment})), ParticipantAccess::Legacy(Some(j.consent_epoch)), None).await
                     };
                     match response {
                         Ok(value)
@@ -1736,9 +2220,83 @@ impl FeedbackProgramService {
                 }
             }
         }
+        let mut remaining = MAX_CAPABILITY_UPLOADS_PER_PASS;
+        for session_id in runtime_sessions {
+            while remaining > 0 && self.deliver_capability(context, &session_id).await? {
+                remaining -= 1;
+            }
+        }
         self.runtime.lock().await.last_upload = Instant::now();
         Ok(())
     }
+
+    async fn deliver_capability(
+        &self,
+        context: &AppContext,
+        session_id: &str,
+    ) -> Result<bool, Failure> {
+        let Some(now) = capability::now_ms() else {
+            return Ok(false);
+        };
+        let job = self
+            .runtime
+            .lock()
+            .await
+            .outbox
+            .sessions
+            .get(session_id)
+            .and_then(|j| j.next_capability(now))
+            .map(|(record, verdict)| (record.clone(), verdict));
+        let Some((record, verdict)) = job else {
+            return Ok(false);
+        };
+        let body = serde_json::to_value(&record.report)
+            .map_err(|_| Failure::local("Could not encode the saved feedback probe"))?;
+        let path = format!("/sessions/{session_id}/capabilities/{}", record.id());
+        let response = self
+            .participant(
+                context,
+                Method::PUT,
+                &path,
+                Some(&body),
+                ParticipantAccess::RuntimeCapability {
+                    session_id,
+                    record: &record,
+                },
+                None,
+            )
+            .await;
+        let rejection = match response {
+            Ok(reply) if record.acknowledges(session_id, verdict, &reply) => None,
+            Ok(_) => {
+                return Err(Failure::local(
+                    "Feedback probe acknowledgement does not match the saved report",
+                ))
+            }
+            // The latest journal or authority may have changed during credential verification.
+            Err(failure) if failure.status.is_none() && !failure.retryable => return Ok(false),
+            Err(failure) if !failure.retryable && !matches!(failure.status, Some(401 | 403)) => {
+                Some(failure.message)
+            }
+            Err(failure) => return Err(failure),
+        };
+        let mut rt = self.runtime.lock().await;
+        let mut next = rt.outbox.clone();
+        if next
+            .sessions
+            .get_mut(session_id)
+            .is_some_and(|j| j.finish_capability(&record))
+        {
+            self.commit(&mut rt, next)
+                .await
+                .map_err(persistence_failure)?;
+            if let Some(message) = rejection {
+                rt.status = Some(message);
+            }
+        }
+        Ok(true)
+    }
+
     async fn reject_permanent(&self, session: &str, review: bool, failure: &Failure) {
         if failure.retryable
             || failure.status.is_none()
@@ -1973,6 +2531,119 @@ fn protocol_failure(_: AppError) -> Failure {
 fn persistence_failure(_: AppError) -> Failure {
     Failure { message: "Feedback protected or durable storage is unavailable; pending control is retained for recovery".into(), status: None, retryable: true, retry_after: None }
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DurableFeedback {
+    version: u32,
+    feedback_program: FeedbackProgramState,
+}
+
+fn durable_feedback(bytes: &[u8], expected_version: u32) -> Option<FeedbackProgramState> {
+    let state: DurableFeedback = serde_json::from_slice(bytes).ok()?;
+    (state.version == expected_version).then(|| state.feedback_program.validated())
+}
+
+async fn rental_credentials_readable(state: &FeedbackProgramState) -> bool {
+    rental_credentials(state).await.is_some()
+}
+
+async fn rental_credentials(state: &FeedbackProgramState) -> Option<(String, String)> {
+    let credential = state.credential_ref.clone()?;
+    let deletion = state.deletion_code_ref.clone()?;
+    tokio::task::spawn_blocking(move || {
+        secure_store::get_current_pair(SECRET_SERVICE, &credential, &deletion)
+            .ok()
+            .flatten()
+            .filter(|(token, code)| token != code && valid_secret(token) && valid_secret(code))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn runtime_consent_matches(state: &FeedbackProgramState, rt: &Runtime, journal: &Journal) -> bool {
+    state.rental_enrollment()
+        && rt.outbox.installation_id == state.installation_id
+        && journal.api_version() == ApiVersion::V2
+        && journal.matches_authority(state.consent_epoch, state.consented_at.as_deref())
+}
+
+fn validate_scoped_machine_ids(ids: &[String]) -> AppResult<()> {
+    let mut seen = HashSet::new();
+    if ids.is_empty()
+        || ids.len() > 100
+        || ids
+            .iter()
+            .any(|id| !valid_provider_id(id) || !seen.insert(id))
+    {
+        return Err(input(
+            "Provide between 1 and 100 distinct canonical decimal machine IDs",
+        ));
+    }
+    Ok(())
+}
+
+fn ordered_machine_results(ids: &[String], rows: &Value) -> bool {
+    rows.as_array().is_some_and(|rows| {
+        rows.len() == ids.len()
+            && rows
+                .iter()
+                .zip(ids)
+                .all(|(row, id)| row["providerMachineId"].as_str() == Some(id.as_str()))
+    })
+}
+
+fn new_control(kind: &str, epoch: u64, enabled: bool, optional: bool) -> FeedbackControl {
+    FeedbackControl {
+        kind: kind.into(),
+        request_id: Uuid::new_v4().to_string(),
+        expected_epoch: epoch,
+        enabled,
+        optional_context_enabled: enabled && optional,
+        withdraw_after_acknowledgement: false,
+    }
+}
+
+fn withdraw_control(epoch: u64) -> FeedbackControl {
+    new_control("consent", epoch, false, false)
+}
+
+fn consent_request(control: &FeedbackControl) -> (ApiVersion, Value) {
+    let mut body = json!({"requestId": control.request_id, "expectedEpoch": control.expected_epoch,
+        "enabled": control.enabled, "optionalContextEnabled": control.optional_context_enabled});
+    let version = if control.is_v2_acceptance() {
+        body["privacyVersion"] = json!(CURRENT_POLICY_VERSION);
+        body["termsVersion"] = json!(CURRENT_POLICY_VERSION);
+        body["participationAccepted"] = json!(true);
+        ApiVersion::V2
+    } else {
+        ApiVersion::V1
+    };
+    (version, body)
+}
+
+fn consent_acknowledgement(
+    response: &Value,
+    control: &FeedbackControl,
+) -> Result<(u64, Option<String>), Failure> {
+    let epoch = response["consentEpoch"]
+        .as_u64()
+        .filter(|n| *n > control.expected_epoch && *n <= MAX_CONSENT_EPOCH)
+        .ok_or_else(|| Failure::local("Consent response has no advancing epoch"))?;
+    if response["enabled"].as_bool() != Some(control.enabled)
+        || response["optionalContextEnabled"].as_bool() != Some(control.optional_context_enabled)
+    {
+        return Err(Failure::local(
+            "Consent response does not acknowledge the saved choice",
+        ));
+    }
+    let accepted_at = control
+        .is_v2_acceptance()
+        .then(|| accepted_timestamp(response, ApiVersion::V2))
+        .transpose()?;
+    Ok((epoch, accepted_at))
+}
+
 fn new_reference() -> String {
     format!("secure-store://feedback/{}", Uuid::new_v4())
 }
@@ -2091,21 +2762,77 @@ fn deletion_status(value: &Value) -> Result<String, Failure> {
         .map(str::to_string)
         .ok_or_else(|| Failure::local("Deletion returned an invalid status"))
 }
-fn validate_program(document: &Value) -> AppResult<()> {
-    if document["schemaVersion"].as_u64() != Some(1)
+fn policy_version(api: ApiVersion) -> &'static str {
+    match api {
+        ApiVersion::V1 => LEGACY_POLICY_VERSION,
+        ApiVersion::V2 => CURRENT_POLICY_VERSION,
+    }
+}
+
+fn enrollment_api(request: &EnrollmentRequest) -> Option<ApiVersion> {
+    [ApiVersion::V1, ApiVersion::V2]
+        .into_iter()
+        .find(|&version| {
+            request.participation_accepted
+                && request.privacy_version == policy_version(version)
+                && request.terms_version == policy_version(version)
+        })
+}
+
+fn acknowledged_policy(value: &Value, version: ApiVersion) -> bool {
+    value["privacyVersion"].as_str() == Some(policy_version(version))
+        && value["termsVersion"].as_str() == Some(policy_version(version))
+}
+
+fn accepted_timestamp(response: &Value, version: ApiVersion) -> Result<String, Failure> {
+    if !acknowledged_policy(response, version) {
+        return Err(Failure::local(
+            "The service acknowledged different feedback policies",
+        ));
+    }
+    response["consentedAt"]
+        .as_str()
+        .filter(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+        .map(str::to_string)
+        .ok_or_else(|| Failure::local("The service returned an invalid consent timestamp"))
+}
+
+fn enrollment_available(document: &Value) -> bool {
+    document["available"].as_bool() == Some(true)
+        && document["collectionPaused"].as_bool() == Some(false)
+}
+
+fn validate_program(document: &Value, version: ApiVersion) -> AppResult<()> {
+    let schema = match version {
+        ApiVersion::V1 => 1,
+        ApiVersion::V2 => 2,
+    };
+    if document["schemaVersion"].as_u64() != Some(schema)
+        || !acknowledged_policy(document, version)
         || !document["available"].is_boolean()
         || !document["collectionPaused"].is_boolean()
         || !document["metrics"].is_array()
-        || ["privacyVersion", "termsVersion", "disclosure"]
-            .iter()
-            .any(|key| document[key].as_str().is_none_or(|s| s.is_empty()))
+        || document["disclosure"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
     {
         return Err(input("Feedback notices are incomplete or unsupported"));
     }
     if document["available"].as_bool() == Some(true)
-        && ["privacyUrl", "termsUrl", "deletionUrl", "contact"]
-            .iter()
-            .any(|key| document[key].as_str().is_none_or(|s| s.is_empty()))
+        && (document["contact"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+            || ["privacyUrl", "termsUrl", "deletionUrl"].iter().any(|key| {
+                document[key]
+                    .as_str()
+                    .and_then(|s| Url::parse(s).ok())
+                    .is_none_or(|url| {
+                        url.scheme() != "https"
+                            || url.host_str().is_none()
+                            || !url.username().is_empty()
+                            || url.password().is_some()
+                    })
+            }))
     {
         return Err(input(
             "Feedback publication/operator details are not configured",
@@ -2182,9 +2909,154 @@ mod tests {
     #[test]
     fn public_notices_can_be_unavailable_without_invented_contact_or_domain() {
         let document = json!({"schemaVersion":1,"available":false,"collectionPaused":true,"privacyVersion":"1","termsVersion":"1","disclosure":"Not published","metrics":[],"contact":null});
-        assert!(validate_program(&document).is_ok());
+        assert!(validate_program(&document, ApiVersion::V1).is_ok());
+        assert!(validate_program(&document, ApiVersion::V2).is_err());
         let mut available = document;
+        available["schemaVersion"] = json!(2);
+        available["privacyVersion"] = json!("2");
+        assert!(validate_program(&available, ApiVersion::V2).is_err());
+        available["termsVersion"] = json!("2");
+        assert!(validate_program(&available, ApiVersion::V2).is_ok());
+        assert!(!enrollment_available(&available));
         available["available"] = json!(true);
-        assert!(validate_program(&available).is_err());
+        assert!(validate_program(&available, ApiVersion::V2).is_err());
+    }
+
+    #[test]
+    fn prior_proof_replays_only_under_its_original_contract() {
+        let mut request = EnrollmentRequest {
+            privacy_version: "1".into(),
+            terms_version: "1".into(),
+            participation_accepted: true,
+            optional_context_enabled: false,
+            optional_profile: json!({}),
+        };
+        assert_eq!(enrollment_api(&request), Some(ApiVersion::V1));
+        request.terms_version = "2".into();
+        assert_eq!(enrollment_api(&request), None);
+        request.privacy_version = "2".into();
+        assert_eq!(enrollment_api(&request), Some(ApiVersion::V2));
+        request.participation_accepted = false;
+        assert_eq!(enrollment_api(&request), None);
+    }
+
+    #[test]
+    fn acceptance_requires_v2_ack_while_withdrawal_and_scope_use_unmodified_v1() {
+        let accept = new_control("accept_v2", 8, true, false);
+        let (version, body) = consent_request(&accept);
+        assert_eq!(version, ApiVersion::V2);
+        assert_eq!(
+            body,
+            json!({"requestId": accept.request_id, "expectedEpoch": 8, "enabled": true,
+            "optionalContextEnabled": false, "privacyVersion": "2", "termsVersion": "2", "participationAccepted": true})
+        );
+        let mut response =
+            json!({"consentEpoch": 9, "enabled": true, "optionalContextEnabled": false});
+        assert!(consent_acknowledgement(&response, &accept).is_err());
+        response["privacyVersion"] = json!("2");
+        response["termsVersion"] = json!("2");
+        assert!(consent_acknowledgement(&response, &accept).is_err());
+        response["consentedAt"] = json!("2026-12-02T12:00:00Z");
+        assert_eq!(
+            consent_acknowledgement(&response, &accept).unwrap(),
+            (9, Some("2026-12-02T12:00:00Z".into()))
+        );
+        for control in [withdraw_control(8), new_control("consent", 8, true, true)] {
+            let (version, body) = consent_request(&control);
+            assert_eq!(version, ApiVersion::V1);
+            assert_eq!(
+                body,
+                json!({"requestId": control.request_id, "expectedEpoch": 8,
+                "enabled": control.enabled, "optionalContextEnabled": control.optional_context_enabled})
+            );
+            let reply = json!({"consentEpoch": 9, "enabled": control.enabled, "optionalContextEnabled": control.optional_context_enabled});
+            assert_eq!(
+                consent_acknowledgement(&reply, &control).unwrap(),
+                (9, None)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rental_gate_checks_durable_state_and_credentials_without_the_collector_or_api() {
+        use crate::services::{app_config::AppConfig, state_store::JsonStateStore};
+        use std::sync::Arc;
+
+        let config = AppConfig::default();
+        let path = std::env::temp_dir().join(format!("feedback-gate-{}.json", Uuid::new_v4()));
+        let snapshot = PersistedAppState {
+            version: config.state_schema_version,
+            feedback_program: FeedbackProgramState {
+                enabled: true,
+                enrollment_status: "enrolled".into(),
+                installation_id: Some(Uuid::new_v4().to_string()),
+                user_id: Some(Uuid::new_v4().to_string()),
+                credential_ref: Some(new_reference()),
+                deletion_code_ref: Some(new_reference()),
+                consent_epoch: 3,
+                privacy_version: Some(CURRENT_POLICY_VERSION.into()),
+                terms_version: Some(CURRENT_POLICY_VERSION.into()),
+                consented_at: Some("2026-12-02T12:00:00Z".into()),
+                v2_participation_accepted: true,
+                collection_paused: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let file = serde_json::to_vec(&snapshot).unwrap();
+        let store = Arc::new(JsonStateStore::new(
+            path.clone(),
+            config.state_schema_version,
+        ));
+        let context = AppContext::new(config, store, snapshot);
+        let service = &context.feedback;
+        let readable = async |_: &FeedbackProgramState| true;
+        assert!(matches!(
+            service.check_rental_enrollment(&context, readable).await,
+            RentalEnrollment::Unavailable
+        ));
+        tokio::fs::write(&path, &file).await.unwrap();
+        assert!(!service.locally_running());
+        assert!(matches!(
+            service.check_rental_enrollment(&context, readable).await,
+            RentalEnrollment::Ready
+        ));
+        let locked = async |_: &FeedbackProgramState| false;
+        assert!(matches!(
+            service.check_rental_enrollment(&context, locked).await,
+            RentalEnrollment::Unavailable
+        ));
+        let corrupt_during_read = async |_: &FeedbackProgramState| {
+            tokio::fs::write(&path, b"corrupt").await.unwrap();
+            true
+        };
+        assert!(matches!(
+            service
+                .check_rental_enrollment(&context, corrupt_during_read)
+                .await,
+            RentalEnrollment::Unavailable
+        ));
+        tokio::fs::write(&path, &file).await.unwrap();
+        let withdrawal = async |_: &FeedbackProgramState| {
+            service.request_withdrawal();
+            true
+        };
+        assert!(!matches!(
+            service.check_rental_enrollment(&context, withdrawal).await,
+            RentalEnrollment::Ready
+        ));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), file);
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[test]
+    fn authority_read_rejects_missing_malformed_and_future_state() {
+        assert!(durable_feedback(b"not JSON", 5).is_none());
+        assert!(durable_feedback(br#"{"version":5}"#, 5).is_none());
+        assert!(durable_feedback(br#"{"version":6,"feedbackProgram":null}"#, 5).is_none());
+        let off = FeedbackProgramState::default();
+        let body = serde_json::to_vec(&json!({"version":5,"feedbackProgram": off})).unwrap();
+        assert_eq!(durable_feedback(&body, 5), Some(off));
+        assert!(durable_feedback(&body, 4).is_none());
     }
 }
