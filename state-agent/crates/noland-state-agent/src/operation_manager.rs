@@ -8,6 +8,9 @@ use serde_json::Value;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+#[path = "operation_manager/execution.rs"]
+mod execution;
+
 const MAX_RETRY_DESCRIPTORS: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,20 +45,26 @@ pub struct OperationManager {
     state: Arc<Mutex<ManagerState>>,
     control_gate: Arc<tokio::sync::Mutex<()>>,
     transfer_gate: Arc<tokio::sync::Mutex<()>>,
+    cancellation_callbacks: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Default)]
 struct ManagerState {
     running: HashMap<Uuid, RunningOperation>,
+    parents: HashMap<Uuid, Uuid>,
     retry_descriptors: HashMap<Uuid, RetryDescriptor>,
     retry_order: VecDeque<Uuid>,
 }
 
 struct RunningOperation {
+    execution_id: Uuid,
     cancel: watch::Sender<bool>,
     cancel_requested: bool,
     queued_at: Instant,
     started_at: Option<Instant>,
+    finalizers: usize,
+    #[cfg(test)]
+    supervisor_abort: Option<tokio::task::AbortHandle>,
 }
 
 impl Default for OperationManager {
@@ -64,6 +73,7 @@ impl Default for OperationManager {
             state: Arc::new(Mutex::new(ManagerState::default())),
             control_gate: Arc::new(tokio::sync::Mutex::new(())),
             transfer_gate: Arc::new(tokio::sync::Mutex::new(())),
+            cancellation_callbacks: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 }
@@ -112,6 +122,7 @@ impl OperationManager {
         C: FnOnce(String) + Send + 'static,
     {
         let (cancel, mut cancellation) = watch::channel(false);
+        let execution_id = Uuid::new_v4();
         {
             let mut state = self.state.lock();
             if state.running.contains_key(&operation_id) {
@@ -120,10 +131,14 @@ impl OperationManager {
             state.running.insert(
                 operation_id,
                 RunningOperation {
+                    execution_id,
                     cancel,
                     cancel_requested: false,
                     queued_at: Instant::now(),
                     started_at: None,
+                    finalizers: 0,
+                    #[cfg(test)]
+                    supervisor_abort: None,
                 },
             );
         }
@@ -133,40 +148,68 @@ impl OperationManager {
             OperationLane::Control => Arc::clone(&self.control_gate),
             OperationLane::Transfer => Arc::clone(&self.transfer_gate),
         };
-        tokio::spawn(async move {
-            let _guard = RunningGuard {
-                operation_id,
-                state: Arc::clone(&state),
-            };
+        let cancellation_callbacks = Arc::clone(&self.cancellation_callbacks);
+        // Construct ownership before spawning: an abort before the first poll
+        // must still clean up this registration.
+        let running = Arc::new(RunningGuard {
+            operation_id,
+            execution_id,
+            state: Arc::clone(&state),
+        });
+        let supervision =
+            execution::Supervision::new(operation_id, execution_id, Arc::clone(&state));
+        let supervisor = tokio::spawn(async move {
+            // The blocking worker also owns this lease. Aborting the async
+            // supervisor must not advertise idle while synchronous work drains.
+            let mut supervision = supervision;
 
             let permit = tokio::select! {
                 biased;
                 _ = wait_for_cancellation(&mut cancellation) => {
-                    on_cancelled();
+                    execution::cancel_queued(
+                        Arc::clone(&running),
+                        cancellation_callbacks,
+                        future,
+                        on_cancelled,
+                        on_terminated,
+                    ).await;
+                    supervision.disarm();
                     return;
                 }
                 permit = Arc::clone(&execution_gate).lock_owned() => permit,
             };
-            if let Some(operation) = state.lock().running.get_mut(&operation_id) {
+            if let Some(operation) = state
+                .lock()
+                .running
+                .get_mut(&operation_id)
+                .filter(|operation| operation.execution_id == execution_id)
+            {
                 operation.started_at = Some(Instant::now());
             }
 
-            let worker = tokio::spawn(async move {
-                let _permit = permit;
-                tokio::select! {
-                    biased;
-                    _ = wait_for_cancellation(&mut cancellation) => WorkerOutcome::Cancelled,
-                    _ = future => WorkerOutcome::Completed,
-                }
-            });
-            match worker.await {
-                Ok(WorkerOutcome::Completed) => {}
-                Ok(WorkerOutcome::Cancelled) => on_cancelled(),
-                Err(error) => on_terminated(format!(
-                    "background operation terminated unexpectedly: {error}"
-                )),
-            }
+            execution::run(
+                Arc::clone(&running),
+                permit,
+                cancellation,
+                future,
+                on_cancelled,
+                on_terminated,
+            )
+            .await;
+            supervision.disarm();
         });
+        #[cfg(test)]
+        if let Some(operation) = self
+            .state
+            .lock()
+            .running
+            .get_mut(&operation_id)
+            .filter(|operation| operation.execution_id == execution_id)
+        {
+            operation.supervisor_abort = Some(supervisor.abort_handle());
+        }
+        // Accepted work is owned by its running lease, not an RPC connection.
+        drop(supervisor);
         true
     }
 
@@ -190,11 +233,54 @@ impl OperationManager {
     }
 
     pub fn cancel_requested(&self, operation_id: Uuid) -> bool {
-        self.state
-            .lock()
-            .running
-            .get(&operation_id)
-            .is_some_and(|operation| operation.cancel_requested)
+        let state = self.state.lock();
+        let mut id = operation_id;
+        for _ in 0..8 {
+            if state
+                .running
+                .get(&id)
+                .is_some_and(|operation| operation.cancel_requested)
+            {
+                return true;
+            }
+            let Some(parent) = state.parents.get(&id) else {
+                return false;
+            };
+            id = *parent;
+        }
+        true // Fail closed for a corrupt/cyclic relationship.
+    }
+
+    pub(crate) fn child_scope(&self, parent: Uuid, child: Uuid) -> ChildScope {
+        self.state.lock().parents.insert(child, parent);
+        ChildScope {
+            state: self.state.clone(),
+            child,
+        }
+    }
+
+    /// Once publication is durable, cancellation must not drop claim release.
+    /// Child transfers protect their managed parent only through finalization;
+    /// a group still observes cancellation before starting its next child.
+    pub(crate) fn finalization_scope(&self, operation_id: Uuid) -> FinalizationScope {
+        let mut state = self.state.lock();
+        let mut id = operation_id;
+        let mut root = None;
+        for _ in 0..8 {
+            if let Some(operation) = state.running.get_mut(&id) {
+                operation.finalizers = operation.finalizers.saturating_add(1);
+                root = Some(id);
+                break;
+            }
+            let Some(parent) = state.parents.get(&id) else {
+                break;
+            };
+            id = *parent;
+        }
+        FinalizationScope {
+            state: self.state.clone(),
+            operation_id: root,
+        }
     }
 
     pub fn running_snapshots(&self) -> Vec<ManagedOperationSnapshot> {
@@ -246,6 +332,36 @@ impl OperationManager {
         let _permit = self.control_gate.lock().await;
         future.await
     }
+
+    pub(crate) fn try_transfer_guard(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.transfer_gate.clone().try_lock_owned().ok()
+    }
+}
+
+pub(crate) struct ChildScope {
+    state: Arc<Mutex<ManagerState>>,
+    child: Uuid,
+}
+
+pub(crate) struct FinalizationScope {
+    state: Arc<Mutex<ManagerState>>,
+    operation_id: Option<Uuid>,
+}
+
+impl Drop for FinalizationScope {
+    fn drop(&mut self) {
+        if let Some(id) = self.operation_id {
+            if let Some(operation) = self.state.lock().running.get_mut(&id) {
+                operation.finalizers = operation.finalizers.saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl Drop for ChildScope {
+    fn drop(&mut self) {
+        self.state.lock().parents.remove(&self.child);
+    }
 }
 
 async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
@@ -272,12 +388,20 @@ enum WorkerOutcome {
 
 struct RunningGuard {
     operation_id: Uuid,
+    execution_id: Uuid,
     state: Arc<Mutex<ManagerState>>,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.state.lock().running.remove(&self.operation_id);
+        let mut state = self.state.lock();
+        if state
+            .running
+            .get(&self.operation_id)
+            .is_some_and(|operation| operation.execution_id == self.execution_id)
+        {
+            state.running.remove(&self.operation_id);
+        }
     }
 }
 
@@ -288,6 +412,20 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[tokio::test]
+    async fn nested_child_work_observes_parent_cancellation_until_joined() {
+        let manager = OperationManager::default();
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        assert!(manager.spawn_cancellable(parent, std::future::pending::<()>(), || {}, |_| {}));
+        let scope = manager.child_scope(parent, child);
+        assert!(!manager.cancel_requested(child));
+        assert_eq!(manager.cancel(parent), CancelOutcome::Requested);
+        assert!(manager.cancel_requested(child));
+        drop(scope);
+        assert!(!manager.cancel_requested(child));
+    }
 
     #[tokio::test]
     async fn serializes_catalog_mutating_operations() {

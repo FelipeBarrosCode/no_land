@@ -60,6 +60,9 @@ test('busy provisioning offers destruction only for a native-confirmed rental ID
     './ModalFrame': { ModalFrame: 'ModalFrame' },
     '../../lib/i18n': { translate: (key, params) => `${key} ${params?.instanceId ?? ''}`, translateSource: (text) => text, useLocalization: () => ({ t: (key) => key }) },
     '../../lib/provisioningEstimates': { getProvisioningModalEstimate: () => null },
+    '../../lib/storageDeletionProgress': compile(read('src/lib/storageDeletionProgress.ts'), {
+      './i18n': { translate: (key) => key },
+    }),
   });
   function button(instanceId) {
     const tree = BlockingLoaderOverlay({ action: { key: 'provisioning.flow', label: 'Working', startedAt: 0, mode: 'indeterminate', instanceId },
