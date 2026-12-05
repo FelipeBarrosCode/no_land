@@ -7,7 +7,10 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Read,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -21,8 +24,13 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         app_state::PersistedAppState,
-        application_bundle::{SharedStorageProfile, SharedStorageStatus, StorageCredential, StorageProvider},
-        launch_library::{software_artwork_key, LaunchCloudCatalogState, LaunchLibraryItem, LaunchLibraryResponse, LaunchTargetState},
+        application_bundle::{
+            SharedStorageProfile, SharedStorageStatus, StorageCredential, StorageProvider,
+        },
+        launch_library::{
+            software_artwork_key, LaunchCloudCatalogState, LaunchLibraryItem,
+            LaunchLibraryResponse, LaunchTargetState,
+        },
     },
     services::app_context::AppContext,
 };
@@ -56,7 +64,11 @@ fn request_uuid(request_id: &str) -> AppResult<Uuid> {
     Uuid::parse_str(request_id)
         .ok()
         .filter(|id| id.get_version_num() == 4 && id.to_string() == request_id)
-        .ok_or_else(|| AppError::InvalidInput("A canonical random UUID is required for a catalog request.".into()))
+        .ok_or_else(|| {
+            AppError::InvalidInput(
+                "A canonical random UUID is required for a catalog request.".into(),
+            )
+        })
 }
 
 /// Registration performs no I/O. The frontend awaits this acknowledgement before
@@ -65,14 +77,25 @@ pub(crate) fn register_read(request_id: &str) -> AppResult<()> {
     let id = request_uuid(request_id)?;
     let mut requests = requests().lock();
     let now = Instant::now();
-    requests.retain(|_, entry| !matches!(entry, RegisteredRead::Pending { expires } if *expires <= now));
+    requests.retain(
+        |_, entry| !matches!(entry, RegisteredRead::Pending { expires } if *expires <= now),
+    );
     if requests.contains_key(&id) {
-        return Err(AppError::InvalidInput("The catalog request is already registered.".into()));
+        return Err(AppError::InvalidInput(
+            "The catalog request is already registered.".into(),
+        ));
     }
     if requests.len() >= MAX_REGISTERED_READS {
-        return Err(AppError::State("Too many catalog requests are registered. Try again after they finish.".into()));
+        return Err(AppError::State(
+            "Too many catalog requests are registered. Try again after they finish.".into(),
+        ));
     }
-    requests.insert(id, RegisteredRead::Pending { expires: now + REGISTRATION_TIMEOUT });
+    requests.insert(
+        id,
+        RegisteredRead::Pending {
+            expires: now + REGISTRATION_TIMEOUT,
+        },
+    );
     Ok(())
 }
 
@@ -81,7 +104,9 @@ pub(crate) fn cancel_read(request_id: &str) -> AppResult<()> {
     let mut requests = requests().lock();
     match requests.get(&id) {
         Some(RegisteredRead::Active(cancel)) => cancel.store(true, Ordering::SeqCst),
-        Some(RegisteredRead::Pending { .. }) => { requests.remove(&id); }
+        Some(RegisteredRead::Pending { .. }) => {
+            requests.remove(&id);
+        }
         None => {}
     }
     Ok(())
@@ -96,7 +121,10 @@ pub(crate) struct CatalogReadRequest {
 
 impl CatalogReadRequest {
     pub(crate) fn untracked() -> Self {
-        Self { id: None, cancel: Arc::new(AtomicBool::new(false)) }
+        Self {
+            id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub(crate) fn claim(request_id: &str) -> AppResult<Self> {
@@ -112,7 +140,10 @@ impl CatalogReadRequest {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         requests.insert(id, RegisteredRead::Active(cancel.clone()));
-        Ok(Self { id: Some(id), cancel })
+        Ok(Self {
+            id: Some(id),
+            cancel,
+        })
     }
 
     pub(crate) fn cancellation_flag(&self) -> Arc<AtomicBool> {
@@ -120,7 +151,11 @@ impl CatalogReadRequest {
     }
 
     pub(crate) fn check(&self) -> AppResult<()> {
-        if self.cancel.load(Ordering::SeqCst) { Err(AppError::Cancelled) } else { Ok(()) }
+        if self.cancel.load(Ordering::SeqCst) {
+            Err(AppError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -135,7 +170,8 @@ impl Drop for CatalogReadRequest {
         self.cancel.store(true, Ordering::SeqCst);
         if let Some(id) = self.id {
             let mut requests = requests().lock();
-            if matches!(requests.get(&id), Some(RegisteredRead::Active(cancel)) if Arc::ptr_eq(cancel, &self.cancel)) {
+            if matches!(requests.get(&id), Some(RegisteredRead::Active(cancel)) if Arc::ptr_eq(cancel, &self.cancel))
+            {
                 requests.remove(&id);
             }
         }
@@ -155,18 +191,38 @@ enum Outcome {
 }
 
 /// Reads only the explicitly active connection; does not discover anything on the rental.
-pub(crate) async fn docker_catalog(context: &AppContext, instance_id: u64, request: &CatalogReadRequest) -> AppResult<LaunchLibraryResponse> {
+pub(crate) async fn docker_catalog(
+    context: &AppContext,
+    instance_id: u64,
+    request: &CatalogReadRequest,
+) -> AppResult<LaunchLibraryResponse> {
     request.check()?;
-    let permit = match READ_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))).clone().try_acquire_owned() {
+    let permit = match READ_SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+        .try_acquire_owned()
+    {
         Ok(permit) => permit,
-        Err(_) => return Ok(unavailable(instance_id, LaunchCloudCatalogState::NotChecked, "Local catalog reads are already in progress. Try again after they finish.")),
+        Err(_) => {
+            return Ok(unavailable(
+                instance_id,
+                LaunchCloudCatalogState::NotChecked,
+                "Local catalog reads are already in progress. Try again after they finish.",
+            ))
+        }
     };
     let prepared = match tokio::select! {
         prepared = prepare(context) => prepared,
         _ = request.cancelled() => return Err(AppError::Cancelled),
     } {
         Ok(prepared) => prepared,
-        Err(reason) => return Ok(unavailable(instance_id, LaunchCloudCatalogState::NotChecked, reason)),
+        Err(reason) => {
+            return Ok(unavailable(
+                instance_id,
+                LaunchCloudCatalogState::NotChecked,
+                reason,
+            ))
+        }
     };
     let expected = prepared.scope;
     let epoch = prepared.epoch;
@@ -195,10 +251,18 @@ pub(crate) async fn docker_catalog(context: &AppContext, instance_id: u64, reque
         }
     };
     let response = match outcome {
-        Ok(Outcome::NotChecked(reason)) => unavailable(instance_id, LaunchCloudCatalogState::NotChecked, reason),
-        Ok(Outcome::Read(Err(reason))) => unavailable(instance_id, LaunchCloudCatalogState::Failed, reason),
+        Ok(Outcome::NotChecked(reason)) => {
+            unavailable(instance_id, LaunchCloudCatalogState::NotChecked, reason)
+        }
+        Ok(Outcome::Read(Err(reason))) => {
+            unavailable(instance_id, LaunchCloudCatalogState::Failed, reason)
+        }
         Ok(Outcome::Read(Ok(document))) => catalog_response(instance_id, document),
-        Err(_) => unavailable(instance_id, LaunchCloudCatalogState::Failed, "The local catalog worker could not finish safely."),
+        Err(_) => unavailable(
+            instance_id,
+            LaunchCloudCatalogState::Failed,
+            "The local catalog worker could not finish safely.",
+        ),
     };
     // Keep the final snapshot/epoch check under the read lock through return.
     let state = context.state.read().await;
@@ -215,7 +279,12 @@ async fn scope_current(context: &AppContext, expected: [u8; 32], epoch: u64) -> 
 }
 
 // The caller must hold the state read lock while checking the associated epoch.
-fn scope_matches(context: &AppContext, state: &PersistedAppState, expected: [u8; 32], epoch: u64) -> bool {
+fn scope_matches(
+    context: &AppContext,
+    state: &PersistedAppState,
+    expected: [u8; 32],
+    epoch: u64,
+) -> bool {
     !context.quit_rental_cleanup.load(Ordering::SeqCst)
         && context.storage_catalog_epoch.load(Ordering::SeqCst) == epoch
         && scope(state) == Some(expected)
@@ -244,13 +313,20 @@ pub(crate) fn catalog_state_changed(current: &PersistedAppState, next: &Persiste
 fn scope(state: &PersistedAppState) -> Option<[u8; 32]> {
     let mut active = state.shared_storage_profiles.iter().filter(|p| p.active);
     let profile = active.next()?;
-    if active.next().is_some() { return None; }
+    if active.next().is_some() {
+        return None;
+    }
     let secret = state.shared_storage_credentials.profiles.get(&profile.id)?;
     let fields: BTreeMap<_, _> = secret.provider_fields.iter().collect();
     let mut bytes = serde_json::to_vec(&(
-        &state.credentials.vast_api_key, profile, &secret.credentials, fields,
-        &state.shared_storage_credentials.repository_key_hex, &secret.repository_key_hex,
-    )).ok()?;
+        &state.credentials.vast_api_key,
+        profile,
+        &secret.credentials,
+        fields,
+        &state.shared_storage_credentials.repository_key_hex,
+        &secret.repository_key_hex,
+    ))
+    .ok()?;
     let digest = Sha256::digest(&bytes).into();
     bytes.fill(0);
     Some(digest)
@@ -259,55 +335,99 @@ fn scope(state: &PersistedAppState) -> Option<[u8; 32]> {
 async fn prepare(context: &AppContext) -> ReadResult<Prepared> {
     let (state, epoch) = {
         let state = context.state.read().await;
-        (state.clone(), context.storage_catalog_epoch.load(Ordering::SeqCst))
+        (
+            state.clone(),
+            context.storage_catalog_epoch.load(Ordering::SeqCst),
+        )
     };
     let mut active = state.shared_storage_profiles.iter().filter(|p| p.active);
-    let reference = active.next().ok_or("Choose an explicitly active Cloud Storage connection before reading the catalog.")?;
+    let reference = active.next().ok_or(
+        "Choose an explicitly active Cloud Storage connection before reading the catalog.",
+    )?;
     if active.next().is_some() {
-        return Err("More than one Cloud Storage connection is active. Select one connection first.");
+        return Err(
+            "More than one Cloud Storage connection is active. Select one connection first.",
+        );
     }
-    let provider = reference.provider.clone().ok_or("The active connection has no supported provider metadata. Reconnect it in Settings.")?;
+    let provider = reference.provider.clone().ok_or(
+        "The active connection has no supported provider metadata. Reconnect it in Settings.",
+    )?;
     if provider == StorageProvider::Sftp {
         return Err("The local read-only catalog does not support SSH/SFTP storage connections.");
     }
     let profile = SharedStorageProfile {
-        id: reference.id.clone(), display_name: reference.display_name.clone(),
-        provider, provider_label: reference.provider_label.clone(),
-        bucket: reference.bucket.clone(), prefix: reference.prefix.clone(),
-        credential_vault_reference: String::new(), repository_id: String::new(),
-        status: SharedStorageStatus::Connected, last_verified_at: None,
-        protected_bundles_count: 0, total_stored_bytes: 0,
+        id: reference.id.clone(),
+        display_name: reference.display_name.clone(),
+        provider,
+        provider_label: reference.provider_label.clone(),
+        bucket: reference.bucket.clone(),
+        prefix: reference.prefix.clone(),
+        credential_vault_reference: String::new(),
+        repository_id: String::new(),
+        status: SharedStorageStatus::Connected,
+        last_verified_at: None,
+        protected_bundles_count: 0,
+        total_stored_bytes: 0,
     };
-    let expected = scope(&state).ok_or("The active storage credentials are unavailable. Reconnect the provider in Settings.")?;
+    let expected = scope(&state).ok_or(
+        "The active storage credentials are unavailable. Reconnect the provider in Settings.",
+    )?;
     // Existing readers operate on a coherent, detached snapshot. In particular,
     // do not call resolve_profile(), which may refresh and persist OAuth tokens.
     let mut snapshot = context.clone();
     snapshot.state = Arc::new(tokio::sync::RwLock::new(state));
     let manager = shared_profile_manager();
-    let credentials = manager.retrieve_credentials(&snapshot, &profile).await
+    let credentials = manager
+        .retrieve_credentials(&snapshot, &profile)
+        .await
         .map_err(|_| "The saved storage credentials are unavailable.")?;
-    let fields = manager.retrieve_provider_fields(&snapshot, &profile).await
+    let fields = manager
+        .retrieve_provider_fields(&snapshot, &profile)
+        .await
         .map_err(|_| "The saved provider settings are unavailable.")?;
-    let mut key = manager.retrieve_repository_key(&snapshot, &profile).await
+    let mut key = manager
+        .retrieve_repository_key(&snapshot, &profile)
+        .await
         .map_err(|_| "The saved repository key is missing or invalid. No key was generated.")?;
     let master = MasterKey::from_bytes(key);
     key.fill(0);
-    if let StorageCredential::OAuth2 { access_token, expires_at, .. } = &credentials {
+    if let StorageCredential::OAuth2 {
+        access_token,
+        expires_at,
+        ..
+    } = &credentials
+    {
         if access_token.trim().is_empty() || *expires_at <= chrono::Utc::now().timestamp() + 60 {
             return Err("The saved access token is expired or near expiry. Reauthorize in Settings; catalog reads do not refresh credentials.");
         }
     }
-    let input = rclone_adapter::to_input(&profile.provider, &credentials, &fields,
-        profile.bucket.as_deref(), profile.prefix.as_deref(), "noland_catalog")
-        .map_err(|_| "This storage credential type is not supported by the local catalog.")?;
-    if input.provider.uses_bucket_root() && profile.bucket.as_deref().is_none_or(|b| b.trim().is_empty()) {
+    let input = rclone_adapter::to_input(
+        &profile.provider,
+        &credentials,
+        &fields,
+        profile.bucket.as_deref(),
+        profile.prefix.as_deref(),
+        "noland_catalog",
+    )
+    .map_err(|_| "This storage credential type is not supported by the local catalog.")?;
+    if input.provider.uses_bucket_root()
+        && profile
+            .bucket
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty())
+    {
         return Err("Save an explicit bucket or container in the active connection before reading the catalog.");
     }
-    let config = noland_rclone_adapter::adapter_for(input.provider).create_config(&input)
+    let config = noland_rclone_adapter::adapter_for(input.provider)
+        .create_config(&input)
         .map_err(|_| "The saved storage configuration is unsupported or incomplete.")?;
     // The shared INI adapter does not escape scalar newlines. Never allow saved
     // fields to introduce additional remotes or backend directives.
-    if config.config_entries.iter().any(|(k, v)| k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0'])) {
+    if config
+        .config_entries
+        .iter()
+        .any(|(k, v)| k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']))
+    {
         return Err("The saved storage configuration contains unsupported multiline values.");
     }
     let mut session = session_from_input(&input, Uuid::new_v4().to_string(), TokenMode::Ephemeral)
@@ -321,7 +441,12 @@ async fn prepare(context: &AppContext) -> ReadResult<Prepared> {
     if session.config_ini.len() > 128 * 1024 {
         return Err("The saved storage configuration exceeds the local catalog limit.");
     }
-    Ok(Prepared { session, master, scope: expected, epoch })
+    Ok(Prepared {
+        session,
+        master,
+        scope: expected,
+        epoch,
+    })
 }
 
 fn normalize_catalog_root(root: &str) -> ReadResult<String> {
@@ -329,40 +454,71 @@ fn normalize_catalog_root(root: &str) -> ReadResult<String> {
     // shared adapter. Match its boundary-slash normalization without collapsing
     // interior separators or whitespace, which can identify different objects.
     let normalized = root.trim_end_matches('/');
-    if root.len() > 2048 || normalized.is_empty()
-        || normalized.chars().any(|c| c.is_control() || matches!(c, '\\' | ':'))
-        || normalized.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    if root.len() > 2048
+        || normalized.is_empty()
+        || normalized
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | ':'))
+        || normalized
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
         return Err("The saved storage root is not a supported explicit catalog location.");
     }
     Ok(normalized.to_string())
 }
 
-fn unavailable(instance_id: u64, state: LaunchCloudCatalogState, reason: &str) -> LaunchLibraryResponse {
+fn unavailable(
+    instance_id: u64,
+    state: LaunchCloudCatalogState,
+    reason: &str,
+) -> LaunchLibraryResponse {
     LaunchLibraryResponse {
-        instance_id, launch_pc_available: cfg!(debug_assertions), cloud_catalog_state: state,
+        instance_id,
+        launch_pc_available: cfg!(debug_assertions),
+        cloud_catalog_state: state,
         catalog_read_only: true,
-        catalog_unavailable_reason: Some(reason.into()), items: Vec::new(),
+        catalog_unavailable_reason: Some(reason.into()),
+        items: Vec::new(),
     }
 }
 
 fn catalog_response(instance_id: u64, document: CatalogDocument) -> LaunchLibraryResponse {
-    let mut response = unavailable(instance_id, if document.apps.is_empty() {
-        LaunchCloudCatalogState::Empty
-    } else { LaunchCloudCatalogState::Available }, "");
+    let mut response = unavailable(
+        instance_id,
+        if document.apps.is_empty() {
+            LaunchCloudCatalogState::Empty
+        } else {
+            LaunchCloudCatalogState::Available
+        },
+        "",
+    );
     response.catalog_unavailable_reason = None;
-    response.items = document.apps.into_iter().map(|app| LaunchLibraryItem {
-        artwork_key: software_artwork_key(&app.display_name),
-        app_id: app.app_id.0, display_name: app.display_name, aliases: app.aliases,
-        installed: false, target_state: LaunchTargetState::Unknown, in_shared_storage: true,
-        latest_bundle_id: Some(app.latest_bundle_id.to_string()),
-        source_labels: vec!["Shared Storage (catalog metadata only)".into()],
-        launchable: false, launch_method: "unavailable".into(), restore_required: false,
-    }).collect();
+    response.items = document
+        .apps
+        .into_iter()
+        .map(|app| LaunchLibraryItem {
+            artwork_key: software_artwork_key(&app.display_name),
+            app_id: app.app_id.0,
+            display_name: app.display_name,
+            aliases: app.aliases,
+            installed: false,
+            target_state: LaunchTargetState::Unknown,
+            in_shared_storage: true,
+            latest_bundle_id: Some(app.latest_bundle_id.to_string()),
+            source_labels: vec!["Shared Storage (catalog metadata only)".into()],
+            launchable: false,
+            launch_method: "unavailable".into(),
+            restore_required: false,
+        })
+        .collect();
     response
 }
 
 fn pointer(bytes: &[u8]) -> ReadResult<Uuid> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "The catalog LATEST pointer is not valid UTF-8.")?.trim();
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "The catalog LATEST pointer is not valid UTF-8.")?
+        .trim();
     let id = Uuid::parse_str(text).map_err(|_| "The catalog LATEST pointer is not a UUID.")?;
     if id.is_nil() || text != id.hyphenated().to_string() {
         return Err("The catalog LATEST pointer is not a canonical nonempty UUID.");
@@ -379,7 +535,9 @@ fn validate_marker(bytes: &[u8]) -> ReadResult<()> {
 }
 
 fn decode_catalog(bytes: &[u8], master: &MasterKey, expected: Uuid) -> ReadResult<CatalogDocument> {
-    if bytes.len() > MAX_ENCRYPTED { return Err("The encrypted catalog exceeds the local read limit."); }
+    if bytes.len() > MAX_ENCRYPTED {
+        return Err("The encrypted catalog exceeds the local read limit.");
+    }
     let mut keys = derive_keys(master);
     let plain = unwrap_envelope(&keys.catalog, b"catalog", bytes);
     keys.catalog.fill(0);
@@ -388,15 +546,24 @@ fn decode_catalog(bytes: &[u8], master: &MasterKey, expected: Uuid) -> ReadResul
     let decoded = if let Some(compressed) = plain.strip_prefix(b"NLZ1") {
         let mut decoder = zstd::stream::read::Decoder::new(compressed)
             .map_err(|_| "The catalog compression header is invalid.")?;
-        decoder.window_log_max(24).map_err(|_| "The catalog compression window is unsupported.")?;
+        decoder
+            .window_log_max(24)
+            .map_err(|_| "The catalog compression window is unsupported.")?;
         let mut decoded = Vec::new();
-        decoder.take((MAX_PLAIN + 1) as u64).read_to_end(&mut decoded)
+        decoder
+            .take((MAX_PLAIN + 1) as u64)
+            .read_to_end(&mut decoded)
             .map_err(|_| "The compressed catalog is corrupt or exceeds the supported window.")?;
         decoded
-    } else { plain };
-    if decoded.len() > MAX_PLAIN { return Err("The decoded catalog exceeds the local read limit."); }
-    let document: CatalogDocument = serde_json::from_slice(&decoded)
-        .map_err(|_| "The authenticated catalog has an invalid or unsupported metadata structure.")?;
+    } else {
+        plain
+    };
+    if decoded.len() > MAX_PLAIN {
+        return Err("The decoded catalog exceeds the local read limit.");
+    }
+    let document: CatalogDocument = serde_json::from_slice(&decoded).map_err(|_| {
+        "The authenticated catalog has an invalid or unsupported metadata structure."
+    })?;
     validate_catalog(&document, expected)?;
     Ok(document)
 }
@@ -407,11 +574,16 @@ fn bounded_text(value: &str, max: usize) -> bool {
 
 fn validate_catalog(document: &CatalogDocument, expected: Uuid) -> ReadResult<()> {
     const INVALID: &str = "The authenticated catalog contains inconsistent or unsupported application/bundle identities.";
-    if document.schema_version != 1 { return Err("This catalog schema is not supported by the local reader."); }
+    if document.schema_version != 1 {
+        return Err("This catalog schema is not supported by the local reader.");
+    }
     if document.catalog_commit_id != expected || expected.is_nil() {
         return Err("The authenticated catalog identity does not match its published commit.");
     }
-    if document.apps.len() > MAX_APPS || document.heads.len() > MAX_APPS || document.instances.len() > MAX_APPS {
+    if document.apps.len() > MAX_APPS
+        || document.heads.len() > MAX_APPS
+        || document.instances.len() > MAX_APPS
+    {
         return Err("The catalog contains too many applications or instances for this reader.");
     }
     let mut apps = HashSet::new();
@@ -422,30 +594,62 @@ fn validate_catalog(document: &CatalogDocument, expected: Uuid) -> ReadResult<()
         let id = app.app_id.as_str();
         // App IDs are canonical metadata, not object paths. Discovery preserves
         // spaces and Unicode; storage_safe() is lossy and is not an identity key.
-        if !bounded_text(id, 256) || !apps.insert(id)
-            || !bounded_text(&app.display_name, 1024) || app.aliases.len() > 64
+        if !bounded_text(id, 256)
+            || !apps.insert(id)
+            || !bounded_text(&app.display_name, 1024)
+            || app.aliases.len() > 64
             || app.aliases.iter().any(|s| !bounded_text(s, 1024))
-            || app.bundles.is_empty() || app.bundles.len() > MAX_BUNDLES {
+            || app.bundles.is_empty()
+            || app.bundles.len() > MAX_BUNDLES
+        {
             return Err(INVALID);
         }
         for bundle in &app.bundles {
-            if bundle.bundle_id.is_nil() || bundle.commit_id.is_nil() || bundle.source_instance_id.is_nil()
-                || !bundles.insert(bundle.bundle_id) || !commits.insert(bundle.commit_id)
-                || bundle.parent_bundle_id.is_some_and(|parent| parent.is_nil() || parent == bundle.bundle_id)
-                || bundles.len() > MAX_BUNDLES {
+            if bundle.bundle_id.is_nil()
+                || bundle.commit_id.is_nil()
+                || bundle.source_instance_id.is_nil()
+                || !bundles.insert(bundle.bundle_id)
+                || !commits.insert(bundle.commit_id)
+                || bundle
+                    .parent_bundle_id
+                    .is_some_and(|parent| parent.is_nil() || parent == bundle.bundle_id)
+                || bundles.len() > MAX_BUNDLES
+            {
                 return Err(INVALID);
             }
         }
-        if !app.bundles.iter().any(|b| b.bundle_id == app.latest_bundle_id) { return Err(INVALID); }
+        if !app
+            .bundles
+            .iter()
+            .any(|b| b.bundle_id == app.latest_bundle_id)
+        {
+            return Err(INVALID);
+        }
         for (head, timestamp, mode) in [
-            (app.latest_complete_bundle_id, app.latest_complete_captured_at, BackupMode::CompleteApplication),
-            (app.latest_personal_state_bundle_id, app.latest_personal_state_captured_at, BackupMode::PersonalState),
+            (
+                app.latest_complete_bundle_id,
+                app.latest_complete_captured_at,
+                BackupMode::CompleteApplication,
+            ),
+            (
+                app.latest_personal_state_bundle_id,
+                app.latest_personal_state_captured_at,
+                BackupMode::PersonalState,
+            ),
         ] {
             match head {
                 Some(head) => {
-                    let bundle = app.bundles.iter().find(|b| b.bundle_id == head).ok_or(INVALID)?;
-                    if bundle.mode != mode || (mode == BackupMode::CompleteApplication && bundle.logical_size == 0)
-                        || timestamp.is_some_and(|time| time != bundle.captured_at) { return Err(INVALID); }
+                    let bundle = app
+                        .bundles
+                        .iter()
+                        .find(|b| b.bundle_id == head)
+                        .ok_or(INVALID)?;
+                    if bundle.mode != mode
+                        || (mode == BackupMode::CompleteApplication && bundle.logical_size == 0)
+                        || timestamp.is_some_and(|time| time != bundle.captured_at)
+                    {
+                        return Err(INVALID);
+                    }
                 }
                 None if timestamp.is_some() => return Err(INVALID),
                 None => {}
@@ -453,9 +657,19 @@ fn validate_catalog(document: &CatalogDocument, expected: Uuid) -> ReadResult<()
         }
     }
     let mut heads = HashSet::new();
-    if document.heads.iter().any(|id| !apps.contains(id.as_str()) || !heads.insert(id.as_str())) { return Err(INVALID); }
+    if document
+        .heads
+        .iter()
+        .any(|id| !apps.contains(id.as_str()) || !heads.insert(id.as_str()))
+    {
+        return Err(INVALID);
+    }
     let mut instances = HashSet::new();
-    if document.instances.iter().any(|i| i.instance_id.is_nil() || !instances.insert(i.instance_id) || !bounded_text(&i.image_id, 1024)) {
+    if document.instances.iter().any(|i| {
+        i.instance_id.is_nil()
+            || !instances.insert(i.instance_id)
+            || !bounded_text(&i.image_id, 1024)
+    }) {
         return Err(INVALID);
     }
     Ok(())
@@ -478,18 +692,24 @@ mod unix {
         ffi::OsString,
         fs::{self, DirBuilder, OpenOptions},
         io::{self, Write},
-        os::unix::{fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd},
+        os::unix::{
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+            io::AsRawFd,
+        },
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
     };
 
     struct SecretDir(PathBuf);
     impl Drop for SecretDir {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
     impl SecretDir {
         fn create(config: &str) -> ReadResult<Self> {
-            let cache = dirs::cache_dir().filter(|p| p.is_absolute())
+            let cache = dirs::cache_dir()
+                .filter(|p| p.is_absolute())
                 .ok_or("A local user cache directory is unavailable.")?;
             Self::create_in(&cache, config)
         }
@@ -497,15 +717,23 @@ mod unix {
         fn create_in(cache: &Path, config: &str) -> ReadResult<Self> {
             // Do not recursively create or chmod shared parents. The operation
             // directory and config are private from their very first creation.
-            if !cache.is_dir() { return Err("The local user cache directory does not exist."); }
+            if !cache.is_dir() {
+                return Err("The local user cache directory does not exist.");
+            }
             let path = cache.join(format!("noland-catalog-{}", Uuid::new_v4()));
-            DirBuilder::new().mode(0o700).create(&path)
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
                 .map_err(|_| "Could not create a private local catalog directory.")?;
             let guard = Self(path);
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
                 .open(guard.0.join("rclone.conf"))
                 .map_err(|_| "Could not create a private local catalog configuration.")?;
-            file.write_all(config.as_bytes()).map_err(|_| "Could not write the temporary local catalog configuration.")?;
+            file.write_all(config.as_bytes())
+                .map_err(|_| "Could not write the temporary local catalog configuration.")?;
             Ok(guard)
         }
     }
@@ -530,8 +758,15 @@ mod unix {
         let Some(executable) = find_rclone() else {
             return Outcome::NotChecked("No existing local rclone executable was found on an absolute PATH. Nothing was installed or sent to the rental.");
         };
-        let runner = Runner { executable, cancel, deadline: Instant::now() + TOTAL_TIMEOUT };
-        let version = runner.run(&["version".into(), "--config".into(), "/dev/null".into()], 4096);
+        let runner = Runner {
+            executable,
+            cancel,
+            deadline: Instant::now() + TOTAL_TIMEOUT,
+        };
+        let version = runner.run(
+            &["version".into(), "--config".into(), "/dev/null".into()],
+            4096,
+        );
         if !version.as_ref().is_ok_and(|bytes| supported_version(bytes)) {
             return Outcome::NotChecked("Local rclone could not be verified. A working rclone 1.60 or newer in the 1.x series is required.");
         }
@@ -542,9 +777,19 @@ mod unix {
         let result = (|| {
             let latest = runner.object(&prepared.session, &config, "catalog/LATEST", 128)?;
             let id = pointer(&latest)?;
-            let marker = runner.object(&prepared.session, &config, &format!("catalog/commits/{id}.COMMITTED"), 32)?;
+            let marker = runner.object(
+                &prepared.session,
+                &config,
+                &format!("catalog/commits/{id}.COMMITTED"),
+                32,
+            )?;
             validate_marker(&marker)?;
-            let bytes = runner.object(&prepared.session, &config, &format!("catalog/commits/{id}.enc"), MAX_ENCRYPTED)?;
+            let bytes = runner.object(
+                &prepared.session,
+                &config,
+                &format!("catalog/commits/{id}.enc"),
+                MAX_ENCRYPTED,
+            )?;
             runner.check()?;
             let document = decode_catalog(&bytes, &prepared.master, id)?;
             runner.check()?;
@@ -554,17 +799,29 @@ mod unix {
     }
 
     fn find_rclone() -> Option<PathBuf> {
-        std::env::split_paths(&std::env::var_os("PATH")?).filter(|p| p.is_absolute()).find_map(|dir| {
-            let path = dir.join("rclone").canonicalize().ok()?;
-            let meta = path.metadata().ok()?;
-            (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
-        })
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|p| p.is_absolute())
+            .find_map(|dir| {
+                let path = dir.join("rclone").canonicalize().ok()?;
+                let meta = path.metadata().ok()?;
+                (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
+            })
     }
 
     fn supported_version(bytes: &[u8]) -> bool {
-        let Some(version) = std::str::from_utf8(bytes).ok().and_then(|s| s.lines().next()).and_then(|s| s.strip_prefix("rclone v")) else { return false; };
+        let Some(version) = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.lines().next())
+            .and_then(|s| s.strip_prefix("rclone v"))
+        else {
+            return false;
+        };
         let mut parts = version.split('.');
-        parts.next() == Some("1") && parts.next().and_then(|s| s.parse::<u32>().ok()).is_some_and(|minor| minor >= 60)
+        parts.next() == Some("1")
+            && parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|minor| minor >= 60)
     }
 
     #[derive(serde::Deserialize)]
@@ -577,31 +834,56 @@ mod unix {
 
     impl Runner {
         fn check(&self) -> ReadResult<()> {
-            if self.cancel.load(Ordering::SeqCst) { return Err(SCOPE_CHANGED); }
-            if Instant::now() >= self.deadline { return Err("The local catalog read exceeded its time limit."); }
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(SCOPE_CHANGED);
+            }
+            if Instant::now() >= self.deadline {
+                return Err("The local catalog read exceeded its time limit.");
+            }
             Ok(())
         }
 
-        fn object(&self, session: &EphemeralRcloneSession, config: &SecretDir, key: &str, max: usize) -> ReadResult<Vec<u8>> {
+        fn object(
+            &self,
+            session: &EphemeralRcloneSession,
+            config: &SecretDir,
+            key: &str,
+            max: usize,
+        ) -> ReadResult<Vec<u8>> {
             let remote = format!("{}:{}/{}", session.remote_name, session.root, key);
             let base: Vec<OsString> = vec![
-                "--config".into(), config.0.join("rclone.conf").into_os_string(),
-                "--ask-password=false".into(), "--retries=1".into(), "--low-level-retries=1".into(),
-                "--contimeout=5s".into(), "--timeout=10s".into(), "--log-level=ERROR".into(),
+                "--config".into(),
+                config.0.join("rclone.conf").into_os_string(),
+                "--ask-password=false".into(),
+                "--retries=1".into(),
+                "--low-level-retries=1".into(),
+                "--contimeout=5s".into(),
+                "--timeout=10s".into(),
+                "--log-level=ERROR".into(),
             ];
             let mut args = base.clone();
             args.extend(["lsjson".into(), "--stat".into(), remote.clone().into()]);
             let bytes = self.run(&args, 16 * 1024)?;
-            let stat: Stat = serde_json::from_slice(&bytes).map_err(|_| "The provider returned invalid catalog object metadata.")?;
+            let stat: Stat = serde_json::from_slice(&bytes)
+                .map_err(|_| "The provider returned invalid catalog object metadata.")?;
             if stat.is_dir || stat.size == 0 || stat.size > max as u64 {
                 return Err("Catalog metadata is empty, oversized, or not an ordinary object.");
             }
             let mut args = base;
-            args.extend(["cat".into(), "--head".into(), (max + 1).to_string().into(),
-                "--max-transfer".into(), (max + 1).to_string().into(), "--cutoff-mode=hard".into(), remote.into()]);
+            args.extend([
+                "cat".into(),
+                "--head".into(),
+                (max + 1).to_string().into(),
+                "--max-transfer".into(),
+                (max + 1).to_string().into(),
+                "--cutoff-mode=hard".into(),
+                remote.into(),
+            ]);
             let bytes = self.run(&args, max)?;
             if bytes.len() as u64 != stat.size {
-                return Err("Catalog metadata changed or was truncated during the read. Try again.");
+                return Err(
+                    "Catalog metadata changed or was truncated during the read. Try again.",
+                );
             }
             Ok(bytes)
         }
@@ -611,10 +893,27 @@ mod unix {
             let mut command = Command::new(&self.executable);
             // Do not inherit RCLONE_CONFIG_*, proxy credentials, or unrelated
             // cloud credentials. Every remote is defined by the saved profile.
-            command.env_clear().args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = ReapedChild(command.spawn().map_err(|_| "The local rclone executable could not start.")?);
-            let mut stdout = child.0.stdout.take().ok_or("Local rclone output is unavailable.")?;
-            let mut stderr = child.0.stderr.take().ok_or("Local rclone error output is unavailable.")?;
+            command
+                .env_clear()
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = ReapedChild(
+                command
+                    .spawn()
+                    .map_err(|_| "The local rclone executable could not start.")?,
+            );
+            let mut stdout = child
+                .0
+                .stdout
+                .take()
+                .ok_or("Local rclone output is unavailable.")?;
+            let mut stderr = child
+                .0
+                .stderr
+                .take()
+                .ok_or("Local rclone error output is unavailable.")?;
             nonblocking(&stdout).map_err(|_| "Could not bound local rclone output.")?;
             nonblocking(&stderr).map_err(|_| "Could not bound local rclone error output.")?;
             let until = (Instant::now() + COMMAND_TIMEOUT).min(self.deadline);
@@ -624,10 +923,18 @@ mod unix {
             let mut err_done = false;
             loop {
                 self.check()?;
-                if Instant::now() >= until { return Err("The storage metadata request timed out. No empty catalog was assumed."); }
+                if Instant::now() >= until {
+                    return Err(
+                        "The storage metadata request timed out. No empty catalog was assumed.",
+                    );
+                }
                 out_done |= drain(&mut stdout, &mut out, max_stdout)?;
                 err_done |= drain(&mut stderr, &mut err, 16 * 1024)?;
-                if let Some(status) = child.0.try_wait().map_err(|_| "Could not inspect the local catalog process.")? {
+                if let Some(status) = child
+                    .0
+                    .try_wait()
+                    .map_err(|_| "Could not inspect the local catalog process.")?
+                {
                     if !status.success() {
                         // Never expose raw stderr: providers may include URLs,
                         // request headers, config values, or account identifiers.
@@ -637,7 +944,9 @@ mod unix {
                             "The provider metadata read failed. Check the saved authorization, read/list permission, connection, and local rclone support. This is not an empty library."
                         });
                     }
-                    if out_done && err_done { return Ok(out); }
+                    if out_done && err_done {
+                        return Ok(out);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -647,7 +956,9 @@ mod unix {
     fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
         // SAFETY: both calls operate on a live pipe descriptor owned by this worker.
         let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        if flags < 0
+            || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -661,7 +972,11 @@ mod unix {
             match pipe.read(&mut buffer) {
                 Ok(0) => return Ok(true),
                 Ok(n) => {
-                    if output.len().saturating_add(n) > max { return Err("The provider metadata response exceeded the local output limit."); }
+                    if output.len().saturating_add(n) > max {
+                        return Err(
+                            "The provider metadata response exceeded the local output limit.",
+                        );
+                    }
                     output.extend_from_slice(&buffer[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -688,8 +1003,18 @@ mod unix {
         fn temporary_credentials_are_private_and_removed_on_drop() {
             let dir = SecretDir::create_in(&std::env::temp_dir(), "fixture only").unwrap();
             let path = dir.0.clone();
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
-            assert_eq!(fs::metadata(path.join("rclone.conf")).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(path.join("rclone.conf"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
             drop(dir);
             assert!(!path.exists());
         }
@@ -702,8 +1027,14 @@ mod unix {
             drop(child);
             let mut status = 0;
             // SAFETY: waitpid only queries the child PID created by this test.
-            assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, -1);
-            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
             assert!(dir.0.join("rclone.conf").exists());
             let path = dir.0.clone();
             drop(dir);
@@ -714,7 +1045,8 @@ mod unix {
         fn cancellation_stops_a_running_local_child() {
             let cancel = Arc::new(AtomicBool::new(false));
             let runner = Runner {
-                executable: PathBuf::from("/bin/sleep"), cancel: cancel.clone(),
+                executable: PathBuf::from("/bin/sleep"),
+                cancel: cancel.clone(),
                 deadline: Instant::now() + Duration::from_secs(5),
             };
             let signal = std::thread::spawn(move || {
@@ -737,11 +1069,20 @@ mod tests {
 
     fn fixture() -> CatalogDocument {
         let mut doc = CatalogDocument::empty();
-        doc.upsert_bundle(AppId::desktop("game"), "Game".into(), CatalogBundle {
-            bundle_id: Uuid::new_v4(), commit_id: Uuid::new_v4(), parent_bundle_id: None,
-            captured_at: chrono::Utc::now(), source_instance_id: Uuid::new_v4(),
-            mode: BackupMode::CompleteApplication, logical_size: 10, stored_incremental_size: 5,
-        });
+        doc.upsert_bundle(
+            AppId::desktop("game"),
+            "Game".into(),
+            CatalogBundle {
+                bundle_id: Uuid::new_v4(),
+                commit_id: Uuid::new_v4(),
+                parent_bundle_id: None,
+                captured_at: chrono::Utc::now(),
+                source_instance_id: Uuid::new_v4(),
+                mode: BackupMode::CompleteApplication,
+                logical_size: 10,
+                stored_incremental_size: 5,
+            },
+        );
         doc
     }
 
@@ -751,7 +1092,9 @@ mod tests {
             let mut bytes = b"NLZ1".to_vec();
             bytes.extend(zstd::bulk::compress(&json, 3).unwrap());
             bytes
-        } else { json };
+        } else {
+            json
+        };
         wrap_envelope(&derive_keys(master).catalog, b"catalog", &bytes).unwrap()
     }
 
@@ -761,7 +1104,11 @@ mod tests {
         let mut doc = fixture();
         doc.apps.clear();
         doc.heads.clear();
-        for id in ["bottles:My Game", "bottles:My_Game", "wine:遊戲 café:edition"] {
+        for id in [
+            "bottles:My Game",
+            "bottles:My_Game",
+            "wine:遊戲 café:edition",
+        ] {
             let mut app = fixture().apps.remove(0);
             app.app_id = AppId(id.into());
             doc.heads.push(app.app_id.clone());
@@ -769,10 +1116,22 @@ mod tests {
         }
         // These distinct canonical IDs collide under storage_safe(). Neither is
         // used to address an object by the metadata-only reader.
-        assert_eq!(doc.apps[0].app_id.storage_safe(), doc.apps[1].app_id.storage_safe());
-        let decoded = decode_catalog(&encoded(&doc, &master, false), &master, doc.catalog_commit_id).unwrap();
+        assert_eq!(
+            doc.apps[0].app_id.storage_safe(),
+            doc.apps[1].app_id.storage_safe()
+        );
+        let decoded = decode_catalog(
+            &encoded(&doc, &master, false),
+            &master,
+            doc.catalog_commit_id,
+        )
+        .unwrap();
         assert_eq!(decoded.apps[2].app_id.as_str(), "wine:遊戲 café:edition");
-        for invalid in [" ".to_string(), "wine:bad\nname".to_string(), "x".repeat(257)] {
+        for invalid in [
+            " ".to_string(),
+            "wine:bad\nname".to_string(),
+            "x".repeat(257),
+        ] {
             doc.apps[0].app_id = AppId(invalid);
             assert!(validate_catalog(&doc, doc.catalog_commit_id).is_err());
         }
@@ -783,8 +1142,13 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         register_read(&id).unwrap();
         cancel_read(&id).unwrap();
-        assert!(matches!(CatalogReadRequest::claim(&id), Err(AppError::Cancelled)));
-        assert!(!requests().lock().contains_key(&Uuid::parse_str(&id).unwrap()));
+        assert!(matches!(
+            CatalogReadRequest::claim(&id),
+            Err(AppError::Cancelled)
+        ));
+        assert!(!requests()
+            .lock()
+            .contains_key(&Uuid::parse_str(&id).unwrap()));
         cancel_read(&id).unwrap();
     }
 
@@ -804,7 +1168,9 @@ mod tests {
         let worker_cancel = second.cancellation_flag();
         drop(second);
         assert!(worker_cancel.load(Ordering::SeqCst));
-        assert!(!requests().lock().contains_key(&Uuid::parse_str(&second_id).unwrap()));
+        assert!(!requests()
+            .lock()
+            .contains_key(&Uuid::parse_str(&second_id).unwrap()));
     }
 
     #[test]
@@ -813,8 +1179,19 @@ mod tests {
         let master = MasterKey::from_bytes([7; 32]);
         for compressed in [false, true] {
             let bytes = encoded(&doc, &master, compressed);
-            assert_eq!(decode_catalog(&bytes, &master, doc.catalog_commit_id).unwrap().apps.len(), 1);
-            assert!(decode_catalog(&bytes, &MasterKey::from_bytes([8; 32]), doc.catalog_commit_id).is_err());
+            assert_eq!(
+                decode_catalog(&bytes, &master, doc.catalog_commit_id)
+                    .unwrap()
+                    .apps
+                    .len(),
+                1
+            );
+            assert!(decode_catalog(
+                &bytes,
+                &MasterKey::from_bytes([8; 32]),
+                doc.catalog_commit_id
+            )
+            .is_err());
             assert!(decode_catalog(&bytes, &master, Uuid::new_v4()).is_err());
             let mut tampered = bytes;
             let last = tampered.len() - 1;
@@ -854,28 +1231,49 @@ mod tests {
     #[test]
     fn metadata_never_claims_installation_launch_or_restore_readiness() {
         let response = catalog_response(42, fixture());
-        assert_eq!(response.cloud_catalog_state, LaunchCloudCatalogState::Available);
+        assert_eq!(
+            response.cloud_catalog_state,
+            LaunchCloudCatalogState::Available
+        );
         let item = &response.items[0];
         assert_eq!(item.target_state, LaunchTargetState::Unknown);
         assert!(!item.installed && !item.launchable && !item.restore_required);
         assert!(item.in_shared_storage);
-        assert_eq!(catalog_response(42, CatalogDocument::empty()).cloud_catalog_state, LaunchCloudCatalogState::Empty);
+        assert_eq!(
+            catalog_response(42, CatalogDocument::empty()).cloud_catalog_state,
+            LaunchCloudCatalogState::Empty
+        );
     }
 
     #[test]
     fn scope_tracks_account_profile_credentials_key_and_destination() {
-        use crate::models::{app_state::SharedStorageProfileSecret, application_bundle::ProfileReference};
+        use crate::models::{
+            app_state::SharedStorageProfileSecret, application_bundle::ProfileReference,
+        };
         let mut state = PersistedAppState::default();
         state.credentials.vast_api_key = "account-a".into();
         state.shared_storage_profiles.push(ProfileReference {
-            id: "profile".into(), display_name: "Storage".into(), provider_label: "S3".into(),
-            provider: Some(StorageProvider::AmazonS3), bucket: Some("bucket".into()),
-            prefix: Some("prefix".into()), active: true, destination_ready: false,
+            id: "profile".into(),
+            display_name: "Storage".into(),
+            provider_label: "S3".into(),
+            provider: Some(StorageProvider::AmazonS3),
+            bucket: Some("bucket".into()),
+            prefix: Some("prefix".into()),
+            active: true,
+            destination_ready: false,
         });
-        state.shared_storage_credentials.profiles.insert("profile".into(), SharedStorageProfileSecret {
-            credentials: StorageCredential::S3 { access_key_id: "key".into(), secret_access_key: "secret".into(), session_token: None },
-            provider_fields: Default::default(), repository_key_hex: "01".repeat(32),
-        });
+        state.shared_storage_credentials.profiles.insert(
+            "profile".into(),
+            SharedStorageProfileSecret {
+                credentials: StorageCredential::S3 {
+                    access_key_id: "key".into(),
+                    secret_access_key: "secret".into(),
+                    session_token: None,
+                },
+                provider_fields: Default::default(),
+                repository_key_hex: "01".repeat(32),
+            },
+        );
         let original = scope(&state).unwrap();
         let mut changed = state.clone();
         changed.credentials.vast_api_key = "account-b".into();
@@ -887,12 +1285,20 @@ mod tests {
         changed.shared_storage_credentials.repository_key_hex = "02".repeat(32);
         assert_ne!(scope(&changed), Some(original));
         changed = state.clone();
-        changed.shared_storage_credentials.profiles.get_mut("profile").unwrap().provider_fields.insert("endpoint".into(), "https://other.invalid".into());
+        changed
+            .shared_storage_credentials
+            .profiles
+            .get_mut("profile")
+            .unwrap()
+            .provider_fields
+            .insert("endpoint".into(), "https://other.invalid".into());
         assert_ne!(scope(&changed), Some(original));
         state.shared_storage_profiles[0].active = false;
         assert!(scope(&state).is_none());
         state.shared_storage_profiles[0].active = true;
-        state.shared_storage_profiles.push(state.shared_storage_profiles[0].clone());
+        state
+            .shared_storage_profiles
+            .push(state.shared_storage_profiles[0].clone());
         assert!(scope(&state).is_none());
     }
 
@@ -918,10 +1324,25 @@ mod tests {
     #[test]
     fn catalog_roots_normalize_boundary_slashes_without_rewriting_object_keys() {
         assert_eq!(normalize_catalog_root("bucket/").unwrap(), "bucket");
-        assert_eq!(normalize_catalog_root("bucket/prefix///").unwrap(), "bucket/prefix");
-        assert_eq!(normalize_catalog_root("Noland Shared Storage/").unwrap(), "Noland Shared Storage");
+        assert_eq!(
+            normalize_catalog_root("bucket/prefix///").unwrap(),
+            "bucket/prefix"
+        );
+        assert_eq!(
+            normalize_catalog_root("Noland Shared Storage/").unwrap(),
+            "Noland Shared Storage"
+        );
         assert_eq!(normalize_catalog_root("bucket/a b/").unwrap(), "bucket/a b");
-        for invalid in ["", "/", "/bucket", "bucket/../other", "bucket/./other", "bucket//other", "bucket\\other", "bucket\nother"] {
+        for invalid in [
+            "",
+            "/",
+            "/bucket",
+            "bucket/../other",
+            "bucket/./other",
+            "bucket//other",
+            "bucket\\other",
+            "bucket\nother",
+        ] {
             assert!(normalize_catalog_root(invalid).is_err());
         }
     }
@@ -930,11 +1351,22 @@ mod tests {
     fn only_an_authenticated_empty_document_is_empty() {
         let doc = CatalogDocument::empty();
         let master = MasterKey::from_bytes([3; 32]);
-        let decoded = decode_catalog(&encoded(&doc, &master, false), &master, doc.catalog_commit_id).unwrap();
-        assert_eq!(catalog_response(1, decoded).cloud_catalog_state, LaunchCloudCatalogState::Empty);
+        let decoded = decode_catalog(
+            &encoded(&doc, &master, false),
+            &master,
+            doc.catalog_commit_id,
+        )
+        .unwrap();
+        assert_eq!(
+            catalog_response(1, decoded).cloud_catalog_state,
+            LaunchCloudCatalogState::Empty
+        );
         assert!(decode_catalog(b"", &master, doc.catalog_commit_id).is_err());
         let response = unavailable(1, LaunchCloudCatalogState::Failed, "incomplete publication");
-        assert_eq!(response.cloud_catalog_state, LaunchCloudCatalogState::Failed);
+        assert_eq!(
+            response.cloud_catalog_state,
+            LaunchCloudCatalogState::Failed
+        );
         assert!(response.items.is_empty());
     }
 }

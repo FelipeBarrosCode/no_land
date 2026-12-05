@@ -162,10 +162,15 @@ impl PlannedScope {
         reviewed_allowlist: &[RootMapping],
         requested: &[RootMapping],
     ) -> Result<Self, ScopeError> {
-        let display_number = session.display.strip_prefix(':')
+        let display_number = session
+            .display
+            .strip_prefix(':')
             .and_then(|number| number.parse::<u16>().ok());
-        if session.identity.instance_id == 0 || session.identity.session_generation == 0
-            || session.user != "noland-stream" || session.uid == 0 || session.gid == 0
+        if session.identity.instance_id == 0
+            || session.identity.session_generation == 0
+            || session.user != "noland-stream"
+            || session.uid == 0
+            || session.gid == 0
             || session.paths != CURRENT_SESSION_PATHS
             || !display_number.is_some_and(|number| {
                 (190..290).contains(&number) && session.display == format!(":{number}")
@@ -201,15 +206,31 @@ impl PlannedScope {
         })
     }
 
-    pub fn identity(&self) -> ScopeIdentity { self.identity }
-    pub fn owner(&self) -> (u32, u32) { (self.uid, self.gid) }
-    pub fn display(&self) -> &str { &self.display }
-    pub fn session_paths(&self) -> SessionPaths<'static> { CURRENT_SESSION_PATHS }
-    pub fn roots(&self) -> &[RootMapping] { &self.roots }
-    pub fn pending_requirements(&self) -> &'static [PendingRequirement] { PENDING }
+    pub fn identity(&self) -> ScopeIdentity {
+        self.identity
+    }
+    pub fn owner(&self) -> (u32, u32) {
+        (self.uid, self.gid)
+    }
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+    pub fn session_paths(&self) -> SessionPaths<'static> {
+        CURRENT_SESSION_PATHS
+    }
+    pub fn roots(&self) -> &[RootMapping] {
+        &self.roots
+    }
+    pub fn pending_requirements(&self) -> &'static [PendingRequirement] {
+        PENDING
+    }
 
     pub fn check_identity(&self, current: ScopeIdentity) -> Result<(), ScopeError> {
-        if self.identity == current { Ok(()) } else { Err(ScopeError::StaleScope) }
+        if self.identity == current {
+            Ok(())
+        } else {
+            Err(ScopeError::StaleScope)
+        }
     }
 
     /// Strict lexical restore candidate only. Validate raw manifest paths BEFORE
@@ -273,7 +294,8 @@ impl PlannedScope {
 fn validate_mapping(root: &RootMapping) -> Result<(), ScopeError> {
     // App identity is metadata, not a path component. Existing discovery IDs
     // include namespace colons and user-supplied Unicode application names.
-    if root.app_id.trim().is_empty() || root.app_id.len() > 256
+    if root.app_id.trim().is_empty()
+        || root.app_id.len() > 256
         || root.app_id.chars().any(char::is_control)
     {
         return Err(ScopeError::MappingMismatch);
@@ -287,22 +309,35 @@ fn validate_mapping(root: &RootMapping) -> Result<(), ScopeError> {
     if !matches!(namespace, "config" | "data" | "Documents" | "Games") {
         return Err(ScopeError::ForbiddenRoot);
     }
-    let app_component = app_path.split('/').next().ok_or(ScopeError::ForbiddenRoot)?;
-    if app_component.starts_with('.') { return Err(ScopeError::ForbiddenRoot); }
+    let app_component = app_path
+        .split('/')
+        .next()
+        .ok_or(ScopeError::ForbiddenRoot)?;
+    if app_component.starts_with('.') {
+        return Err(ScopeError::ForbiddenRoot);
+    }
     match &root.logical_root {
         LogicalRoot::Home if matches!(namespace, "Documents" | "Games") => {
-            if root.logical_relative != relative { return Err(ScopeError::MappingMismatch); }
+            if root.logical_relative != relative {
+                return Err(ScopeError::MappingMismatch);
+            }
         }
         LogicalRoot::XdgConfigHome if namespace == "config" => {
-            if root.logical_relative != app_path { return Err(ScopeError::MappingMismatch); }
+            if root.logical_relative != app_path {
+                return Err(ScopeError::MappingMismatch);
+            }
         }
         LogicalRoot::XdgDataHome if namespace == "data" => {
-            if root.logical_relative != app_path { return Err(ScopeError::MappingMismatch); }
+            if root.logical_relative != app_path {
+                return Err(ScopeError::MappingMismatch);
+            }
         }
         LogicalRoot::AppInstallRoot { app_id }
             if namespace == "Games" && app_id == &root.app_id =>
         {
-            if !root.logical_relative.is_empty() { return Err(ScopeError::MappingMismatch); }
+            if !root.logical_relative.is_empty() {
+                return Err(ScopeError::MappingMismatch);
+            }
         }
         _ => return Err(ScopeError::MappingMismatch),
     }
@@ -313,9 +348,13 @@ fn validate_mapping(root: &RootMapping) -> Result<(), ScopeError> {
 // syntax instead of normalizing it into a different reviewed mapping. No URL
 // decoding or shell expansion is performed; callers must not transform the result.
 fn validate_relative(path: &str) -> Result<(), ScopeError> {
-    if path.is_empty() || path.contains('\\') || path.contains(':')
+    if path.is_empty()
+        || path.contains('\\')
+        || path.contains(':')
         || path.chars().any(char::is_control)
-        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err(ScopeError::InvalidPath);
     }
@@ -328,9 +367,13 @@ fn validate_absolute(path: &str) -> Result<(), ScopeError> {
 
 /// Component-boundary prefix, including an empty logical install-root prefix.
 fn below<'a>(path: &'a str, root: &str) -> Option<&'a str> {
-    if root.is_empty() { Some(path) }
-    else if path == root { Some("") }
-    else { path.strip_prefix(root)?.strip_prefix('/') }
+    if root.is_empty() {
+        Some(path)
+    } else if path == root {
+        Some("")
+    } else {
+        path.strip_prefix(root)?.strip_prefix('/')
+    }
 }
 
 fn overlaps(a: &str, b: &str) -> bool {
@@ -343,22 +386,67 @@ fn overlaps(a: &str, b: &str) -> bool {
 fn reject_sensitive(path: &str) -> Result<(), ScopeError> {
     for component in path.split('/') {
         let name = component.to_ascii_lowercase();
-        if matches!(name.as_str(),
-            "cache" | ".cache" | "shadercache" | "gpu-cache" | "code cache"
-            | "run" | "pulse" | ".pulse" | "sunshine" | "credentials" | "keys"
-            | ".ssh" | ".gnupg" | ".pki" | ".aws" | ".azure" | "gcloud"
-            | "keyrings" | "kwalletd" | "kwalletd5" | "kwalletd6"
-            | "google-chrome" | "google-chrome-beta" | "google-chrome-unstable"
-            | "chromium" | "chromium-browser" | "brave-browser" | "microsoft-edge"
-            | "mozilla" | ".mozilla" | "firefox" | "vivaldi" | "opera"
-            | "steam" | ".steam" | ".local" | ".config" | ".noland"
-            | "xauthority" | ".xauthority" | ".iceauthority" | "no-system-bus"
-            | "health.json" | "health.tmp" | "logs" | "tmp" | "login data"
-            | "web data" | "local state" | "cert9.db" | "key4.db")
-            || ["secret", "credential", "cookie", "token", "keychain"]
-                .iter().any(|part| name.contains(part))
-            || [".pem", ".key", ".log", ".sock", ".socket", ".pid", ".lock", ".tmp"]
-                .iter().any(|suffix| name.ends_with(suffix))
+        if matches!(
+            name.as_str(),
+            "cache"
+                | ".cache"
+                | "shadercache"
+                | "gpu-cache"
+                | "code cache"
+                | "run"
+                | "pulse"
+                | ".pulse"
+                | "sunshine"
+                | "credentials"
+                | "keys"
+                | ".ssh"
+                | ".gnupg"
+                | ".pki"
+                | ".aws"
+                | ".azure"
+                | "gcloud"
+                | "keyrings"
+                | "kwalletd"
+                | "kwalletd5"
+                | "kwalletd6"
+                | "google-chrome"
+                | "google-chrome-beta"
+                | "google-chrome-unstable"
+                | "chromium"
+                | "chromium-browser"
+                | "brave-browser"
+                | "microsoft-edge"
+                | "mozilla"
+                | ".mozilla"
+                | "firefox"
+                | "vivaldi"
+                | "opera"
+                | "steam"
+                | ".steam"
+                | ".local"
+                | ".config"
+                | ".noland"
+                | "xauthority"
+                | ".xauthority"
+                | ".iceauthority"
+                | "no-system-bus"
+                | "health.json"
+                | "health.tmp"
+                | "logs"
+                | "tmp"
+                | "login data"
+                | "web data"
+                | "local state"
+                | "cert9.db"
+                | "key4.db"
+        ) || ["secret", "credential", "cookie", "token", "keychain"]
+            .iter()
+            .any(|part| name.contains(part))
+            || [
+                ".pem", ".key", ".log", ".sock", ".socket", ".pid", ".lock", ".tmp",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
             || name.contains(".log.")
         {
             return Err(ScopeError::ForbiddenRoot);
@@ -372,19 +460,27 @@ mod tests {
     use super::*;
 
     fn identity() -> ScopeIdentity {
-        ScopeIdentity { instance_id: 42, session_generation: 7 }
+        ScopeIdentity {
+            instance_id: 42,
+            session_generation: 7,
+        }
     }
 
     fn session() -> SessionDescriptor<'static> {
         SessionDescriptor {
-            identity: identity(), user: "noland-stream", uid: 999, gid: 999,
-            display: ":190", paths: CURRENT_SESSION_PATHS,
+            identity: identity(),
+            user: "noland-stream",
+            uid: 999,
+            gid: 999,
+            display: ":190",
+            paths: CURRENT_SESSION_PATHS,
         }
     }
 
     fn data_root() -> RootMapping {
         RootMapping {
-            app_id: "example-game".into(), source: format!("{HOME}/data/example-game/saves"),
+            app_id: "example-game".into(),
+            source: format!("{HOME}/data/example-game/saves"),
             logical_root: LogicalRoot::XdgDataHome,
             logical_relative: "example-game/saves".into(),
         }
@@ -395,12 +491,23 @@ mod tests {
         let root = data_root();
         let plan = PlannedScope::new(session(), &[root.clone()], &[root.clone()]).unwrap();
         let source = format!("{}/slot 1.sav", root.source);
-        let (logical, relative) = plan.plan_snapshot_path(identity(), &root.app_id, &source).unwrap();
+        let (logical, relative) = plan
+            .plan_snapshot_path(identity(), &root.app_id, &source)
+            .unwrap();
         assert_eq!(logical.as_token(), "$XDG_DATA_HOME");
         assert_eq!(relative, "example-game/saves/slot 1.sav");
-        assert_eq!(plan.plan_restore_path(identity(), &root.app_id, &logical, &relative).unwrap(), source);
-        assert!(plan.pending_requirements().contains(&PendingRequirement::ExplicitOperationApproval));
-        assert_eq!(plan.session_paths().cache, "/opt/noland/runtime/session/cache");
+        assert_eq!(
+            plan.plan_restore_path(identity(), &root.app_id, &logical, &relative)
+                .unwrap(),
+            source
+        );
+        assert!(plan
+            .pending_requirements()
+            .contains(&PendingRequirement::ExplicitOperationApproval));
+        assert_eq!(
+            plan.session_paths().cache,
+            "/opt/noland/runtime/session/cache"
+        );
     }
 
     #[test]
@@ -410,8 +517,14 @@ mod tests {
             root.app_id = app_id.into();
             let plan = PlannedScope::new(session(), &[root.clone()], &[root.clone()]).unwrap();
             let source = format!("{}/slot.sav", root.source);
-            let (logical, relative) = plan.plan_snapshot_path(identity(), app_id, &source).unwrap();
-            assert_eq!(plan.plan_restore_path(identity(), app_id, &logical, &relative).unwrap(), source);
+            let (logical, relative) = plan
+                .plan_snapshot_path(identity(), app_id, &source)
+                .unwrap();
+            assert_eq!(
+                plan.plan_restore_path(identity(), app_id, &logical, &relative)
+                    .unwrap(),
+                source
+            );
         }
     }
 
@@ -420,45 +533,85 @@ mod tests {
         let root = data_root();
         let plan = PlannedScope::new(session(), &[root.clone()], &[root]).unwrap();
         for current in [
-            ScopeIdentity { instance_id: 43, ..identity() },
-            ScopeIdentity { session_generation: 8, ..identity() },
+            ScopeIdentity {
+                instance_id: 43,
+                ..identity()
+            },
+            ScopeIdentity {
+                session_generation: 8,
+                ..identity()
+            },
         ] {
             assert_eq!(plan.check_identity(current), Err(ScopeError::StaleScope));
         }
         let mut changed = session();
         changed.paths.config = "/opt/noland/runtime/session/.config";
-        assert_eq!(PlannedScope::new(changed, &[], &[]), Err(ScopeError::InvalidSession));
+        assert_eq!(
+            PlannedScope::new(changed, &[], &[]),
+            Err(ScopeError::InvalidSession)
+        );
         let mut changed = session();
         changed.uid = 0;
-        assert_eq!(PlannedScope::new(changed, &[], &[]), Err(ScopeError::InvalidSession));
+        assert_eq!(
+            PlannedScope::new(changed, &[], &[]),
+            Err(ScopeError::InvalidSession)
+        );
     }
 
     #[test]
     fn no_automatic_allowlist_or_source_to_logical_substitution() {
         let root = data_root();
-        assert_eq!(PlannedScope::new(session(), &[], &[root.clone()]), Err(ScopeError::NotAllowlisted));
+        assert_eq!(
+            PlannedScope::new(session(), &[], &[root.clone()]),
+            Err(ScopeError::NotAllowlisted)
+        );
         let mut renamed = root.clone();
         renamed.logical_relative = "other-game/saves".into();
-        assert_eq!(PlannedScope::new(session(), &[renamed.clone()], &[renamed]), Err(ScopeError::MappingMismatch));
+        assert_eq!(
+            PlannedScope::new(session(), &[renamed.clone()], &[renamed]),
+            Err(ScopeError::MappingMismatch)
+        );
         let mut narrower = root.clone();
         narrower.source.push_str("/worlds");
         narrower.logical_relative.push_str("/worlds");
-        assert_eq!(PlannedScope::new(session(), &[root], &[narrower]), Err(ScopeError::NotAllowlisted));
+        assert_eq!(
+            PlannedScope::new(session(), &[root], &[narrower]),
+            Err(ScopeError::NotAllowlisted)
+        );
     }
 
     #[test]
     fn rejects_broad_private_and_external_roots_even_if_allowlisted() {
-        for relative in ["", "config", "data", "cache/game", "run/game", "credentials/game",
-            "Documents", "Games", ".ssh/game", "config/sunshine", "config/google-chrome/Default",
-            "config/pulse", "data/keyrings", "data/game/keys", "data/game/cache"]
-        {
+        for relative in [
+            "",
+            "config",
+            "data",
+            "cache/game",
+            "run/game",
+            "credentials/game",
+            "Documents",
+            "Games",
+            ".ssh/game",
+            "config/sunshine",
+            "config/google-chrome/Default",
+            "config/pulse",
+            "data/keyrings",
+            "data/game/keys",
+            "data/game/cache",
+        ] {
             let mut root = data_root();
             root.source = format!("{HOME}/{relative}");
-            assert!(PlannedScope::new(session(), &[root.clone()], &[root]).is_err(), "{relative}");
+            assert!(
+                PlannedScope::new(session(), &[root.clone()], &[root]).is_err(),
+                "{relative}"
+            );
         }
-        for source in ["/opt/noland", "/workspace/game", "/home/gamer/game",
-            "/opt/noland/runtime/session-other/data/game"]
-        {
+        for source in [
+            "/opt/noland",
+            "/workspace/game",
+            "/home/gamer/game",
+            "/opt/noland/runtime/session-other/data/game",
+        ] {
             let mut root = data_root();
             root.source = source.into();
             assert!(PlannedScope::new(session(), &[root.clone()], &[root]).is_err());
@@ -469,15 +622,36 @@ mod tests {
     fn restore_rejects_traversal_aliases_secrets_and_prefix_siblings() {
         let root = data_root();
         let plan = PlannedScope::new(session(), &[root.clone()], &[root.clone()]).unwrap();
-        for relative in ["", "/etc/passwd", "../escape", "example-game/saves/../escape",
-            "example-game/saves/./file", "example-game//saves/file", "example-game/saves/",
-            "example-game/saves\\file", "C:/file", "example-game/saves/\0file",
-            "example-game/saves/credentials.json", "example-game/saves/cache/file",
-            "example-game/saves-other/file", "example-game/saves"]
-        {
-            assert!(plan.plan_restore_path(identity(), &root.app_id, &root.logical_root, relative).is_err(), "{relative:?}");
+        for relative in [
+            "",
+            "/etc/passwd",
+            "../escape",
+            "example-game/saves/../escape",
+            "example-game/saves/./file",
+            "example-game//saves/file",
+            "example-game/saves/",
+            "example-game/saves\\file",
+            "C:/file",
+            "example-game/saves/\0file",
+            "example-game/saves/credentials.json",
+            "example-game/saves/cache/file",
+            "example-game/saves-other/file",
+            "example-game/saves",
+        ] {
+            assert!(
+                plan.plan_restore_path(identity(), &root.app_id, &root.logical_root, relative)
+                    .is_err(),
+                "{relative:?}"
+            );
         }
-        assert!(plan.plan_restore_path(identity(), "other-app", &root.logical_root, "example-game/saves/file").is_err());
+        assert!(plan
+            .plan_restore_path(
+                identity(),
+                "other-app",
+                &root.logical_root,
+                "example-game/saves/file"
+            )
+            .is_err());
     }
 
     #[test]
@@ -491,28 +665,51 @@ mod tests {
         let forward = PlannedScope::new(session(), &policy, &policy).unwrap();
         let reverse = PlannedScope::new(session(), &policy, &[second, first.clone()]).unwrap();
         assert_eq!(forward, reverse);
-        assert_eq!(PlannedScope::new(session(), &policy, &[first.clone(), first.clone()]), Err(ScopeError::OverlappingRoots));
+        assert_eq!(
+            PlannedScope::new(session(), &policy, &[first.clone(), first.clone()]),
+            Err(ScopeError::OverlappingRoots)
+        );
         let mut child = first.clone();
         child.source.push_str("/worlds");
         child.logical_relative.push_str("/worlds");
         let overlapping = [first, child];
-        assert_eq!(PlannedScope::new(session(), &overlapping, &overlapping), Err(ScopeError::OverlappingRoots));
+        assert_eq!(
+            PlannedScope::new(session(), &overlapping, &overlapping),
+            Err(ScopeError::OverlappingRoots)
+        );
     }
 
     #[test]
     fn home_and_install_roots_are_narrow_and_cannot_alias_each_other() {
         let home = RootMapping {
-            app_id: "example-game".into(), source: format!("{HOME}/Games/example-game"),
-            logical_root: LogicalRoot::Home, logical_relative: "Games/example-game".into(),
+            app_id: "example-game".into(),
+            source: format!("{HOME}/Games/example-game"),
+            logical_root: LogicalRoot::Home,
+            logical_relative: "Games/example-game".into(),
         };
         let install = RootMapping {
-            logical_root: LogicalRoot::AppInstallRoot { app_id: home.app_id.clone() },
-            logical_relative: String::new(), ..home.clone()
+            logical_root: LogicalRoot::AppInstallRoot {
+                app_id: home.app_id.clone(),
+            },
+            logical_relative: String::new(),
+            ..home.clone()
         };
         let plan = PlannedScope::new(session(), &[install.clone()], &[install.clone()]).unwrap();
-        assert_eq!(plan.plan_restore_path(identity(), &install.app_id, &install.logical_root, "bin/game").unwrap(), format!("{}/bin/game", install.source));
+        assert_eq!(
+            plan.plan_restore_path(
+                identity(),
+                &install.app_id,
+                &install.logical_root,
+                "bin/game"
+            )
+            .unwrap(),
+            format!("{}/bin/game", install.source)
+        );
         assert!(PlannedScope::new(session(), &[home.clone()], &[home.clone()]).is_ok());
         let aliases = [home, install];
-        assert_eq!(PlannedScope::new(session(), &aliases, &aliases), Err(ScopeError::OverlappingRoots));
+        assert_eq!(
+            PlannedScope::new(session(), &aliases, &aliases),
+            Err(ScopeError::OverlappingRoots)
+        );
     }
 }

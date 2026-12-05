@@ -12,8 +12,8 @@ use anyhow::{anyhow, ensure, Context, Result};
 use futures_util::future::try_join_all;
 use noland_network_contracts::docker_stream::{
     DockerRelayFailure, DockerRelayMediaCounters, DockerRelaySnapshot, DockerRelayState,
-    DockerStreamService as Service, TransportKind,
-    DOCKER_REQUIRED_DATAGRAM_CAPACITY, DOCKER_SERVICE_TAG_BYTES,
+    DockerStreamService as Service, TransportKind, DOCKER_REQUIRED_DATAGRAM_CAPACITY,
+    DOCKER_SERVICE_TAG_BYTES,
 };
 use quinn::{
     crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
@@ -99,8 +99,10 @@ impl RelayDiagnostics {
             snapshot.sampled_rtt_change_us = snapshot.rtt_us.map(|previous| previous.abs_diff(rtt));
             snapshot.rtt_us = Some(rtt);
             snapshot.max_datagram_bytes = connection.max_datagram_size();
-            snapshot.max_media_payload_bytes = snapshot.max_datagram_bytes
-                .map(|size| size.saturating_sub(DOCKER_SERVICE_TAG_BYTES).min(MAX_MEDIA_PAYLOAD));
+            snapshot.max_media_payload_bytes = snapshot.max_datagram_bytes.map(|size| {
+                size.saturating_sub(DOCKER_SERVICE_TAG_BYTES)
+                    .min(MAX_MEDIA_PAYLOAD)
+            });
             snapshot.quic_path_udp_payload_mtu = Some(stats.path.current_mtu);
             snapshot.quic_path_sent_packets = stats.path.sent_packets;
             snapshot.quic_path_lost_packets = stats.path.lost_packets;
@@ -174,7 +176,11 @@ struct Session(Connection, Arc<RelayDiagnostics>);
 
 impl Session {
     fn verify(connection: Connection, expected_peer: &CertificateDer<'_>) -> Result<Self> {
-        Self::verify_with_diagnostics(connection, expected_peer, Arc::new(RelayDiagnostics::default()))
+        Self::verify_with_diagnostics(
+            connection,
+            expected_peer,
+            Arc::new(RelayDiagnostics::default()),
+        )
     }
 
     fn verify_with_diagnostics(
@@ -277,7 +283,13 @@ pub async fn run_desktop(
     server_leaf: &CertificateDer<'_>,
     localhost: Ipv4Addr,
 ) -> Result<()> {
-    run_desktop_with_diagnostics(connecting, server_leaf, localhost, Arc::new(RelayDiagnostics::default())).await
+    run_desktop_with_diagnostics(
+        connecting,
+        server_leaf,
+        localhost,
+        Arc::new(RelayDiagnostics::default()),
+    )
+    .await
 }
 
 /// Same pinned /1 transport, with a caller-owned, local-only diagnostic snapshot.
@@ -292,7 +304,9 @@ pub async fn run_desktop_with_diagnostics(
         "Desktop relay must bind IPv4 loopback"
     );
     let session = Session::verify_with_diagnostics(
-        timeout(SETUP_DEADLINE, connecting).await??, server_leaf, diagnostics,
+        timeout(SETUP_DEADLINE, connecting).await??,
+        server_leaf,
+        diagnostics,
     )?;
     let mut listeners = Vec::new();
     for service in Service::ALL
@@ -437,7 +451,8 @@ async fn bind_media(desktop: Option<Ipv4Addr>) -> Result<Vec<MediaSocket>> {
 }
 
 fn require_datagram_capacity(connection: &Connection) -> Result<usize> {
-    let capacity = connection.max_datagram_size()
+    let capacity = connection
+        .max_datagram_size()
         .context("QUIC datagrams were not negotiated")?;
     ensure!(
         capacity >= DOCKER_REQUIRED_DATAGRAM_CAPACITY,
@@ -507,7 +522,8 @@ async fn forward_media(
             let count = if let Some(peer) = &media.desktop_peer {
                 let (count, address) = media.socket.recv_from(&mut buffer).await?;
                 diagnostics.record(|c| c.local_udp_received += 1);
-                if !address.ip().is_loopback() || peer.get().is_some_and(|owner| owner != &address) {
+                if !address.ip().is_loopback() || peer.get().is_some_and(|owner| owner != &address)
+                {
                     diagnostics.record(|c| c.unowned_peer_drops += 1);
                     continue;
                 }
@@ -526,7 +542,7 @@ async fn forward_media(
                     Ok(count) => {
                         diagnostics.record(|c| c.local_udp_received += 1);
                         count
-                    },
+                    }
                     // Moonlight starts audio pings after SETUP, before Sunshine
                     // binds media ports at ANNOUNCE. Linux reports the resulting
                     // ICMP refusal here; it must not tear down RTSP or QUIC.
@@ -571,7 +587,7 @@ async fn forward_media(
                     // Capacity can shrink between the preflight and enqueue.
                     // Fail closed immediately if the static budget no longer fits.
                     diagnostics.check_capacity(connection)?;
-                },
+                }
                 Err(error) => {
                     diagnostics.record(|c| c.quic_send_errors += 1);
                     return Err(error.into());

@@ -144,11 +144,15 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
-        native_root.join("moonlight-common-c/src/VideoDepacketizer.c").display()
+        native_root
+            .join("moonlight-common-c/src/VideoDepacketizer.c")
+            .display()
     );
     println!(
         "cargo:rerun-if-changed={}",
-        native_root.join("moonlight-common-c/src/Limelight.h").display()
+        native_root
+            .join("moonlight-common-c/src/Limelight.h")
+            .display()
     );
     println!(
         "cargo:rerun-if-changed={}",

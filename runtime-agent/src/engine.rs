@@ -104,6 +104,8 @@ pub fn register_selected(store: &Store, file: &Path, make_executable: bool) -> R
         file,
         profile: PROFILE.into(),
         appimage,
+        writable_app: true,
+        writable_paths: Vec::new(),
     };
     atomic_json(
         &store.data.join("apps").join(format!("{}.json", app.id)),
@@ -123,8 +125,6 @@ fn is_nvidia_runtime_library(name: &str) -> bool {
     // them in drags the parent's obsolete GTK/PCRE ABI into a modern image.
     (name.starts_with("libnvidia-")
         && !name.starts_with("libnvidia-gtk")
-        // NVIDIA ships parallel OpenSSL 1.1/3 PKCS#11 adapters. Ubuntu24 uses
-        // OpenSSL 3; the legacy optional adapter is not a graphics dependency.
         && !name.starts_with("libnvidia-pkcs11.so"))
         || [
             "libGLX_nvidia.so",
@@ -286,40 +286,56 @@ fn driver_manifest(
     Ok(manifest)
 }
 
-fn bind_input_devices(
-    spec: &mut crate::launch_spec::LaunchSpec,
-    input: &Path,
-    udev: &Path,
-    sys: &Path,
-) {
+fn bind_input_devices(command: &mut Command, input: &Path, udev: &Path, sys: &Path) {
     // Bind the directory, not individual event/js nodes, so controllers added
     // after launch remain visible. Parent device permissions still apply.
     if input.is_dir() {
-        spec.bindings.push(crate::launch_spec::Binding {
-            source: input.into(),
-            destination: "/dev/input".into(),
-            read_only: false,
-            device: true,
-        });
+        command.arg("--dev-bind").arg(input).arg("/dev/input");
         // SDL/libudev use the parent's device properties to classify gamepads.
         if udev.is_dir() {
-            spec.bind(udev, "/run/udev", true);
+            command.arg("--ro-bind").arg(udev).arg("/run/udev");
         }
         // udev resolves /sys/class/input symlinks into /sys/devices and looks
         // up device numbers under /sys/dev/char. Keep that tree consistent.
         if sys.is_dir() {
-            spec.bind(sys, "/sys", true);
+            command.arg("--ro-bind").arg(sys).arg("/sys");
         }
     }
 }
 
-fn launch_spec(
+fn bind_gpu_devices(command: &mut Command, devices: &[PathBuf]) {
+    // Direct access to every GPU node the parent grants us. No GPU scheduler,
+    // VRAM quota, power/clock adjustment, or software-rendering layer is added.
+    for device in devices {
+        command.arg("--dev-bind").arg(device).arg(device);
+    }
+}
+
+fn bwrap(
     store: &Store,
     session: &Session,
     gpu: &Gpu,
     data: &Path,
     app_directory: &Path,
-) -> Result<crate::launch_spec::LaunchSpec> {
+) -> Result<Command> {
+    bwrap_with_view(store, session, gpu, data, app_directory, AppView::ReadOnly)
+}
+
+#[derive(Clone, Copy)]
+enum AppView<'a> {
+    ReadOnly,
+    Selected(&'a App, &'a Path),
+    Writable,
+}
+
+fn bwrap_with_view(
+    store: &Store,
+    session: &Session,
+    gpu: &Gpu,
+    data: &Path,
+    app_directory: &Path,
+    view: AppView<'_>,
+) -> Result<Command> {
     let root = store.root()?;
     artifact::validate_root(&root)?;
     gpu.validate_dependencies(&root)?;
@@ -362,9 +378,146 @@ fn launch_spec(
         session.dir.join("group"),
         format!("{group}\n{}:x:{}:\n", d.user, d.gid),
     )?;
+    if session.engine == noland_runtime_contracts::session::ExecutionEngine::Proot {
+        return proot_command(&root, session, gpu, data, app_directory, view);
+    }
+    let mut c = clean_command("timeout");
+    // Caller adjusts the timeout for supervised application launches.
+    c.args([
+        "--signal=TERM",
+        "--kill-after=5",
+        "30",
+        "bwrap",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-uts",
+        // A cgroup namespace changes visibility, not membership or capacity.
+        // Keep the parent's CPU affinity/quotas; never add a runtime-only cap.
+        "--unshare-cgroup-try",
+        "--cap-drop",
+        "ALL",
+        "--uid",
+        &d.uid.to_string(),
+        "--gid",
+        &d.gid.to_string(),
+        "--ro-bind",
+    ])
+    .arg(&root)
+    .arg("/")
+    .args([
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind",
+    ])
+    .arg(&run)
+    .arg("/run/noland")
+    .args([
+        "--dir",
+        "/tmp/.X11-unix",
+        "--ro-bind",
+        session.x_socket.to_str().context("Invalid X socket")?,
+        session.x_socket.to_str().context("Invalid X socket")?,
+        "--ro-bind",
+    ])
+    .arg(&session.authority)
+    .arg("/run/noland/Xauthority")
+    .arg("--ro-bind")
+    .arg(session.dir.join("passwd"))
+    .arg("/etc/passwd")
+    .arg("--ro-bind")
+    .arg(session.dir.join("group"))
+    .arg("/etc/group")
+    .args(["--bind", "/dev/shm", "/dev/shm"]);
+    bind_application_paths(&mut c, data, app_directory, view);
+    c.arg("--ro-bind")
+        .arg(&gpu.directory)
+        .arg("/opt/noland-driver");
+    bind_gpu_devices(&mut c, &gpu.devices);
+    bind_input_devices(
+        &mut c,
+        Path::new("/dev/input"),
+        Path::new("/run/udev"),
+        Path::new("/sys"),
+    );
+    for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/localtime"] {
+        if Path::new(path).is_file() {
+            c.args(["--ro-bind", path, path]);
+        }
+    }
+    if let Some(socket) = &d.pulse_socket {
+        c.arg("--ro-bind").arg(socket).arg("/run/noland/pulse");
+    }
+    let cookie = session.config_home.join("pulse/cookie");
+    if cookie.is_file() {
+        c.arg("--ro-bind")
+            .arg(&cookie)
+            .arg("/run/noland/pulse-cookie");
+    }
+    c.args([
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/local/bin:/usr/bin:/bin",
+        "--setenv",
+        "HOME",
+        "/home/runtime",
+        "--setenv",
+        "USER",
+        &d.user,
+        "--setenv",
+        "LOGNAME",
+        &d.user,
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "DISPLAY",
+        &d.display,
+        "--setenv",
+        "XAUTHORITY",
+        "/run/noland/Xauthority",
+        "--setenv",
+        "XDG_RUNTIME_DIR",
+        "/run/noland",
+        "--setenv",
+        "XDG_CONFIG_HOME",
+        "/home/runtime/.config",
+        "--setenv",
+        "XDG_DATA_HOME",
+        "/home/runtime/.local/share",
+        "--setenv",
+        "XDG_CACHE_HOME",
+        "/home/runtime/.cache",
+        "--setenv",
+        "LD_LIBRARY_PATH",
+        "/opt/noland-driver",
+        "--setenv",
+        "__EGL_VENDOR_LIBRARY_FILENAMES",
+        "/opt/noland-driver/egl.json",
+        "--setenv",
+        "VK_ICD_FILENAMES",
+        "/opt/noland-driver/vulkan.json",
+        "--setenv",
+        "PULSE_SERVER",
+        "unix:/run/noland/pulse",
+        "--setenv",
+        "PULSE_COOKIE",
+        "/run/noland/pulse-cookie",
+    ]);
+    finish_bwrap_command(&mut c, data, view)?;
+    Ok(c)
+}
+
+fn proot_command(
+    root: &Path,
+    session: &Session,
+    gpu: &Gpu,
+    data: &Path,
+    app_directory: &Path,
+    view: AppView<'_>,
+) -> Result<Command> {
+    let d = &session.descriptor;
     let mut spec = crate::launch_spec::LaunchSpec {
         engine: session.engine,
-        root,
+        root: root.into(),
         uid: d.uid,
         gid: d.gid,
         bindings: Vec::new(),
@@ -373,29 +526,35 @@ fn launch_spec(
         argv: vec!["/usr/bin/dbus-run-session".into(), "--".into()],
     };
     let tmp = session.dir.join("tmp");
-    let guest_run = session.dir.join("guest-run");
+    let run = session.dir.join("guest-run");
     private_dir(&tmp.join(".X11-unix"))?;
-    private_dir(&guest_run)?;
+    private_dir(&run)?;
     spec.bind(&tmp, "/tmp", false);
-    spec.bind(&guest_run, "/run", false);
-    spec.bind(&run, "/run/noland", false);
+    spec.bind(&run, "/run", false);
+    spec.bind(session.dir.join("run"), "/run/noland", false);
     spec.bind(&session.x_socket, &session.x_socket, true);
     spec.bind(&session.authority, "/run/noland/Xauthority", true);
     spec.bind(session.dir.join("passwd"), "/etc/passwd", true);
     spec.bind(session.dir.join("group"), "/etc/group", true);
     spec.bind("/dev/shm", "/dev/shm", false);
     spec.bind(data, "/home/runtime", false);
-    spec.bind(app_directory, "/app", true);
+    if let AppView::Selected(app, view) = view {
+        crate::portable::bind_spec(&mut spec, app, view, data)?;
+    } else {
+        spec.bind(app_directory, "/app", !matches!(view, AppView::Writable));
+    }
     spec.bind(&gpu.directory, "/opt/noland-driver", true);
     for device in &gpu.devices {
         spec.device(device);
     }
-    bind_input_devices(
-        &mut spec,
-        Path::new("/dev/input"),
-        Path::new("/run/udev"),
-        Path::new("/sys"),
-    );
+    if Path::new("/dev/input").is_dir() {
+        spec.device("/dev/input");
+        for path in ["/run/udev", "/sys"] {
+            if Path::new(path).is_dir() {
+                spec.bind(path, path, true);
+            }
+        }
+    }
     for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/localtime"] {
         if Path::new(path).is_file() {
             spec.bind(path, path, true);
@@ -406,7 +565,7 @@ fn launch_spec(
     }
     let cookie = session.config_home.join("pulse/cookie");
     if cookie.is_file() {
-        spec.bind(&cookie, "/run/noland/pulse-cookie", true);
+        spec.bind(cookie, "/run/noland/pulse-cookie", true);
     }
     for (key, value) in [
         ("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -431,17 +590,210 @@ fn launch_spec(
     ] {
         spec.environment.insert(key.into(), value.into());
     }
-    Ok(spec)
+    spec.command(Some(30))
 }
 
-fn probe_command(
-    store: &Store,
-    session: &Session,
-    gpu: &Gpu,
-    data: &Path,
-    app_directory: &Path,
-) -> Result<Command> {
-    launch_spec(store, session, gpu, data, app_directory)?.command(Some(30))
+fn bind_application_paths(c: &mut Command, data: &Path, app_directory: &Path, view: AppView<'_>) {
+    c.arg("--bind")
+        .arg(data)
+        .arg("/home/runtime")
+        .arg(if matches!(view, AppView::Writable) {
+            "--bind"
+        } else {
+            "--ro-bind"
+        })
+        .arg(app_directory)
+        .arg("/app");
+}
+
+// All optional mounts belong before the first command terminator. Keep the
+// original Command so clean_command's environment is preserved.
+fn finish_bwrap_command(c: &mut Command, data: &Path, view: AppView<'_>) -> Result<()> {
+    if let AppView::Selected(app, view) = view {
+        crate::portable::bind_view(c, app, view, data)?;
+    }
+    c.args(["--chdir", "/app", "--", "/usr/bin/dbus-run-session", "--"]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod bwrap_layout_tests {
+    use super::*;
+
+    #[test]
+    fn proot_preserves_writable_views_managed_display_and_guest_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let data = root.join("home");
+        let source = root.join("source");
+        let view = root.join("view");
+        for path in [&data, &source, &view] {
+            private_dir(path).unwrap();
+        }
+        let app = App {
+            id: "proot-layout".into(),
+            name: "Layout".into(),
+            file: source.join("game"),
+            profile: PROFILE.into(),
+            appimage: false,
+            writable_app: false,
+            writable_paths: vec!["saves".into()],
+        };
+        let session = Session {
+            descriptor: noland_runtime_contracts::SessionDescriptor {
+                display: ":42".into(),
+                authority_source: "/managed/auth".into(),
+                user: "gamer".into(),
+                uid: 1000,
+                gid: 1000,
+                home: data.clone(),
+                pulse_socket: Some("/managed/pulse".into()),
+                driver_identity: None,
+            },
+            dir: root.join("session"),
+            authority: "/managed/auth".into(),
+            x_socket: "/tmp/.X11-unix/X42".into(),
+            engine: noland_runtime_contracts::session::ExecutionEngine::Proot,
+            config_home: data.join("config"),
+            generation: Some("generation".into()),
+        };
+        let gpu = Gpu {
+            libraries: BTreeMap::new(),
+            devices: vec!["/dev/nvidia0".into()],
+            directory: root.join("driver"),
+        };
+        for policy in [AppView::Writable, AppView::Selected(&app, &view)] {
+            let command = proot_command(&root, &session, &gpu, &data, &view, policy).unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.iter().any(|arg| arg == crate::launch_spec::PROOT));
+            assert_eq!(args.iter().filter(|arg| arg.ends_with(":/app")).count(), 1);
+            assert!(args.contains(&format!("{}:/app", view.display())));
+            assert!(args.contains(&"DISPLAY=:42".into()));
+            assert!(args.contains(&"/tmp/.X11-unix/X42:/tmp/.X11-unix/X42".into()));
+            assert!(args.contains(&"/dev/nvidia0:/dev/nvidia0".into()));
+            assert!(args.contains(&"LD_LIBRARY_PATH=/opt/noland-driver".into()));
+            assert!(!command.get_envs().any(|(key, _)| key == "LD_LIBRARY_PATH"));
+            assert!(args.ends_with(&["/usr/bin/dbus-run-session".into(), "--".into()]));
+        }
+    }
+
+    #[test]
+    fn full_workspace_mount_and_executable_are_writable_before_the_command_boundary() {
+        let mut command = clean_command("timeout");
+        command.args(["30", "bwrap", "--ro-bind", "/runtime-image", "/"]);
+        bind_application_paths(
+            &mut command,
+            Path::new("/private-home"),
+            Path::new("/private-workspace/view"),
+            AppView::Writable,
+        );
+        finish_bwrap_command(&mut command, Path::new("/private-home"), AppView::Writable).unwrap();
+        command.arg("/app/AppRun");
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "30",
+                "bwrap",
+                "--ro-bind",
+                "/runtime-image",
+                "/",
+                "--bind",
+                "/private-home",
+                "/home/runtime",
+                "--bind",
+                "/private-workspace/view",
+                "/app",
+                "--chdir",
+                "/app",
+                "--",
+                "/usr/bin/dbus-run-session",
+                "--",
+                "/app/AppRun"
+            ]
+        );
+    }
+
+    #[test]
+    fn production_mount_and_command_tail_keep_portable_mounts_before_terminator() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let data = root.join("home");
+        let source = root.join("game");
+        let view = root.join("view");
+        for path in [&data, &source, &view] {
+            private_dir(path).unwrap();
+        }
+        let app = App {
+            id: "layout-test".into(),
+            name: "Layout".into(),
+            file: source.join("main"),
+            profile: PROFILE.into(),
+            appimage: false,
+            writable_app: false,
+            writable_paths: vec!["user".into()],
+        };
+        // Compose the same mount-prefix and actual DBus-tail builders used by
+        // bwrap_with_view, then append the executable exactly as supervise does.
+        for enabled in [false, true] {
+            let mut command = clean_command("timeout");
+            command
+                .env("NOLAND_LAYOUT_TEST", "preserved")
+                .args(["30", "bwrap"]);
+            let policy = if enabled {
+                AppView::Selected(&app, &view)
+            } else {
+                AppView::ReadOnly
+            };
+            bind_application_paths(&mut command, &data, &source, policy);
+            finish_bwrap_command(&mut command, &data, policy).unwrap();
+            command.arg("/app/main");
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let boundary = args.iter().position(|arg| arg == "--").unwrap();
+            assert_eq!(
+                &args[boundary..],
+                ["--", "/usr/bin/dbus-run-session", "--", "/app/main"]
+            );
+            assert_eq!(&args[boundary - 2..boundary], ["--chdir", "/app"]);
+            let mut expected = vec![
+                "30",
+                "bwrap",
+                "--bind",
+                data.to_str().unwrap(),
+                "/home/runtime",
+                "--ro-bind",
+                source.to_str().unwrap(),
+                "/app",
+            ];
+            if enabled {
+                expected.extend([
+                    "--ro-bind",
+                    source.to_str().unwrap(),
+                    "/home/runtime/.noland-source",
+                    "--bind",
+                    view.to_str().unwrap(),
+                    "/app",
+                    "--ro-bind",
+                    app.file.to_str().unwrap(),
+                    "/app/main",
+                ]);
+            }
+            // Exact prefix also proves asset binding follows HOME, and the
+            // private /app view follows the default read-only /app bind.
+            assert_eq!(&args[..boundary - 2], expected);
+            assert_eq!(command.get_program(), "timeout");
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == "NOLAND_LAYOUT_TEST"
+                    && value == Some(std::ffi::OsStr::new("preserved"))));
+        }
+    }
 }
 
 fn check(name: &str, result: Result<String>) -> Check {
@@ -459,6 +811,32 @@ fn check(name: &str, result: Result<String>) -> Check {
     }
 }
 
+fn cpu_access(parent_status: &str, runtime_status: &str) -> Result<String> {
+    fn allowed(status: &str) -> Result<&str> {
+        let list = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .map(str::trim)
+            .filter(|list| !list.is_empty())
+            .context("CPU affinity is unavailable")?;
+        anyhow::ensure!(
+            list.bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b',' | b'-')),
+            "Invalid CPU affinity"
+        );
+        Ok(list)
+    }
+    let parent = allowed(parent_status)?;
+    let runtime = allowed(runtime_status)?;
+    anyhow::ensure!(
+        parent == runtime,
+        "Runtime CPU affinity ({runtime}) differs from the parent ({parent}); CPU access must not be narrowed by the runtime"
+    );
+    Ok(format!(
+        "Runtime and parent allow the same CPUs: {parent}. Provider/parent quotas and scheduling still apply."
+    ))
+}
+
 pub fn doctor(store: &Store) -> Result<Status> {
     let mut report = status(store)?;
     let probe = (|| -> Result<Vec<Check>> {
@@ -467,7 +845,20 @@ pub fn doctor(store: &Store) -> Result<Status> {
         let gpu = Gpu::discover(&session)?;
         let home = session.dir.join("probe-home");
         private_dir(&home)?;
-        let mut checks = Vec::new();
+        let mut checks = vec![check(
+            "cpu-access",
+            (|| -> Result<String> {
+                let parent = fs::read_to_string("/proc/self/status")?;
+                let output = bwrap(store, &session, &gpu, &home, &home)?
+                    .args(["/bin/cat", "/proc/self/status"])
+                    .output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Cannot inspect runtime CPU affinity"
+                );
+                cpu_access(&parent, &String::from_utf8(output.stdout)?)
+            })(),
+        )];
         for (name, args, expected) in [
             (
                 "namespace-glibc",
@@ -485,7 +876,7 @@ pub fn doctor(store: &Store) -> Result<Status> {
             ("audio", vec!["/usr/bin/pactl", "info"], "Server Name"),
         ] {
             let result = (|| -> Result<String> {
-                let output = probe_command(store, &session, &gpu, &home, &home)?
+                let output = bwrap(store, &session, &gpu, &home, &home)?
                     .args(&args)
                     .output()?;
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -515,7 +906,7 @@ pub fn doctor(store: &Store) -> Result<Status> {
         checks.push(check(
             "rendered-surface",
             (|| -> Result<String> {
-                let output = probe_command(store, &session, &gpu, &home, &home)?
+                let output = bwrap(store, &session, &gpu, &home, &home)?
                     .args([
                         "/usr/bin/timeout",
                         "8",
@@ -611,23 +1002,127 @@ pub fn process_start_identity(pid: u32) -> Option<String> {
 }
 
 pub fn supervise(store: &Store, id: &str) -> Result<()> {
+    let _app_lock = crate::portable::lock(store, id)?;
     let app = store.app(id)?;
     let session = Session::discover(store)?;
     session.refresh_authority()?;
     let gpu = Gpu::discover(&session)?;
     let data = store.data.join("app-data").join(id);
     private_dir(&data)?;
+    let binding = crate::storage::launch_binding(store, &app)?;
+    let (app_directory, executable, writable) = if let Some(binding) = &binding {
+        if !app.appimage {
+            (
+                binding.install_root.clone(),
+                PathBuf::from("/app").join(&binding.portable.entry_relative),
+                app.writable_app,
+            )
+        } else {
+            let (source, executable) = materialize_application(store, &app, &session, &gpu)?;
+            (source, executable, false)
+        }
+    } else if app.writable_app {
+        let workspace = if let Some(workspace) = crate::workspace::existing(store, &app)? {
+            workspace
+        } else {
+            let (source, executable) = materialize_application(store, &app, &session, &gpu)?;
+            crate::workspace::prepare(store, &app, &source, executable.strip_prefix("/app")?)?
+        };
+        (workspace.directory, workspace.executable, true)
+    } else {
+        let (source, executable) = materialize_application(store, &app, &session, &gpu)?;
+        (source, executable, false)
+    };
+    let selected = if !writable && !app.writable_paths.is_empty() {
+        Some(crate::portable::prepare(store, &app)?)
+    } else {
+        None
+    };
+    let view = if writable {
+        AppView::Writable
+    } else if let Some(selected) = &selected {
+        AppView::Selected(&app, selected)
+    } else {
+        AppView::ReadOnly
+    };
+    let c = bwrap_with_view(store, &session, &gpu, &data, &app_directory, view)?;
+    let mut args = c.get_args().map(|s| s.to_os_string()).collect::<Vec<_>>();
+    let backend = if session.engine == noland_runtime_contracts::session::ExecutionEngine::Proot {
+        crate::launch_spec::PROOT
+    } else {
+        "bwrap"
+    };
+    let index = args
+        .iter()
+        .position(|a| a == backend)
+        .context("Missing backend")?;
+    args.drain(..=index);
+    if let Some(binding) = &binding {
+        if !app.appimage {
+            for i in 0..args.len().saturating_sub(1) {
+                if args[i] == "--chdir" || args[i] == "-w" {
+                    args[i + 1] = PathBuf::from("/app")
+                        .join(&binding.portable.working_dir_relative)
+                        .into_os_string();
+                }
+            }
+        }
+    }
+    let mut command = clean_command(backend);
+    command.envs(
+        c.get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key, value))),
+    );
+    command.args(args).arg(executable);
+    if let Some(binding) = &binding {
+        command.args(&binding.portable.arguments);
+    }
+    let status = command.status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Application exited unsuccessfully ({status}); consult the launch log"
+    );
+    Ok(())
+}
+
+/// AppImage extraction still runs only as the approved desktop user, never in
+/// the elevated package helper. Native ELF inspection does not execute the app.
+pub(crate) fn dependency_files(store: &Store, app: &App) -> Result<(PathBuf, PathBuf)> {
+    if let Some(workspace) = crate::workspace::existing(store, app)? {
+        let relative = workspace.executable.strip_prefix("/app")?;
+        let entry = crate::workspace::resolve_entry(&workspace.directory, relative)?;
+        return Ok((workspace.directory, entry));
+    }
+    source_files(store, app)
+}
+
+pub(crate) fn source_files(store: &Store, app: &App) -> Result<(PathBuf, PathBuf)> {
+    if !app.appimage {
+        let directory = app
+            .file
+            .parent()
+            .context("Missing application directory")?
+            .to_owned();
+        return Ok((directory, app.file.clone()));
+    }
+    let session = Session::discover(store)?;
+    session.refresh_authority()?;
+    let gpu = Gpu::discover(&session)?;
+    let (directory, executable) = materialize_application(store, app, &session, &gpu)?;
+    let relative = executable.strip_prefix("/app")?;
+    Ok((directory.clone(), directory.join(relative)))
+}
+
+fn materialize_application(
+    store: &Store,
+    app: &App,
+    session: &Session,
+    gpu: &Gpu,
+) -> Result<(PathBuf, PathBuf)> {
     let directory = app.file.parent().context("Missing application directory")?;
     let name = app.file.file_name().context("Missing application name")?;
     let mut executable = PathBuf::from("/app").join(name);
     let mut app_directory = directory.to_path_buf();
-    let binding = crate::storage::launch_binding(store, &app)?;
-    if !app.appimage {
-        if let Some(binding) = &binding {
-            app_directory = binding.install_root.clone();
-            executable = PathBuf::from("/app").join(&binding.portable.entry_relative);
-        }
-    }
     if app.appimage {
         let digest = artifact::sha256(&app.file)?;
         let cache = store.data.join("cache").join(format!("appimage-{digest}"));
@@ -638,13 +1133,23 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
                 .join("cache")
                 .join(format!("extract-{}", uuid::Uuid::new_v4()));
             private_dir(&staging)?;
-            let mut spec = launch_spec(store, &session, &gpu, &staging, directory)?;
-            spec.argv.push(executable.into_os_string());
-            spec.argv.push("--appimage-extract".into());
+            let mut c = bwrap(store, session, gpu, &staging, directory)?;
+            c.arg(executable).arg("--appimage-extract");
             // Extraction happens in the writable HOME, as the real desktop UID.
-            spec.working_directory = "/home/runtime".into();
-            let status = spec
-                .command(Some(30))?
+            let args = c.get_args().map(|s| s.to_os_string()).collect::<Vec<_>>();
+            let mut replacement = clean_command("timeout");
+            replacement.envs(
+                c.get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            );
+            let mut args = args;
+            for i in 0..args.len().saturating_sub(1) {
+                if args[i] == "--chdir" || args[i] == "-w" {
+                    args[i + 1] = "/home/runtime".into();
+                }
+            }
+            let status = replacement
+                .args(args)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()?;
@@ -664,24 +1169,7 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
         app_directory = cache.join("squashfs-root");
         executable = "/app/AppRun".into();
     }
-    let mut spec = launch_spec(store, &session, &gpu, &data, &app_directory)?;
-    if let Some(binding) = &binding {
-        if !app.appimage {
-            spec.working_directory =
-                PathBuf::from("/app").join(&binding.portable.working_dir_relative);
-        }
-    }
-    spec.argv.push(executable.into_os_string());
-    if let Some(binding) = &binding {
-        spec.argv
-            .extend(binding.portable.arguments.iter().map(Into::into));
-    }
-    let status = spec.command(None)?.status()?;
-    anyhow::ensure!(
-        status.success(),
-        "Application exited unsuccessfully ({status}); consult the launch log"
-    );
-    Ok(())
+    Ok((app_directory, executable))
 }
 
 pub fn create_shortcut(store: &Store, id: Option<&str>) -> Result<PathBuf> {
@@ -739,18 +1227,56 @@ pub fn create_shortcut(store: &Store, id: Option<&str>) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod driver_tests {
-    fn input_spec() -> crate::launch_spec::LaunchSpec {
-        crate::launch_spec::LaunchSpec {
-            engine: Default::default(),
-            root: "/image".into(),
-            uid: 1000,
-            gid: 1000,
-            bindings: Vec::new(),
-            environment: Default::default(),
-            working_directory: "/app".into(),
-            argv: vec!["/app/game".into()],
+    #[test]
+    fn gpu_nodes_are_bound_directly_without_reducing_the_parent_device_set() {
+        let devices = [
+            "/dev/nvidia0",
+            "/dev/nvidia1",
+            "/dev/nvidiactl",
+            "/dev/nvidia-modeset",
+            "/dev/nvidia-uvm",
+            "/dev/nvidia-uvm-tools",
+            "/dev/dri/renderD128",
+        ]
+        .map(std::path::PathBuf::from);
+        let mut command = std::process::Command::new("bwrap");
+        super::bind_gpu_devices(&mut command, &devices);
+        let expected = devices
+            .iter()
+            .flat_map(|device| {
+                [
+                    std::ffi::OsStr::new("--dev-bind"),
+                    device.as_os_str(),
+                    device.as_os_str(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn cpu_access_keeps_sparse_and_large_parent_allocations_intact() {
+        for list in ["0", "0-14", "0-3,8,10-12", "0-255"] {
+            let parent = format!("Name:\tlauncher\nCpus_allowed_list:\t{list}\n");
+            let runtime = format!("Name:\tcat\nCpus_allowed_list:\t{list}\n");
+            assert!(super::cpu_access(&parent, &runtime).unwrap().contains(list));
         }
     }
+
+    #[test]
+    fn cpu_access_reports_narrowed_missing_or_invalid_affinity() {
+        let parent = "Cpus_allowed_list:\t0-14\n";
+        let narrowed = "Cpus_allowed_list:\t0-3\n";
+        assert!(super::cpu_access(parent, narrowed)
+            .unwrap_err()
+            .to_string()
+            .contains("differs from the parent"));
+        for invalid in ["", "Cpus_allowed_list:\n", "Cpus_allowed_list:\tunknown\n"] {
+            assert!(super::cpu_access(parent, invalid).is_err());
+            assert!(super::cpu_access(invalid, parent).is_err());
+        }
+    }
+
     #[test]
     fn input_devices_and_optional_udev_metadata_are_shared() {
         let temp = tempfile::tempdir().unwrap();
@@ -760,25 +1286,20 @@ mod driver_tests {
         std::fs::create_dir(&input).unwrap();
         std::fs::create_dir(&udev).unwrap();
         std::fs::create_dir(&sys).unwrap();
-        let mut spec = input_spec();
-        super::bind_input_devices(&mut spec, &input, &udev, &sys);
-        let bindings = spec
-            .bindings
-            .iter()
-            .map(|b| {
-                (
-                    &b.source,
-                    b.destination.to_string_lossy().into_owned(),
-                    b.device,
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut command = std::process::Command::new("bwrap");
+        super::bind_input_devices(&mut command, &input, &udev, &sys);
         assert_eq!(
-            bindings,
+            command.get_args().collect::<Vec<_>>(),
             vec![
-                (&input, "/dev/input".into(), true),
-                (&udev, "/run/udev".into(), false),
-                (&sys, "/sys".into(), false),
+                std::ffi::OsStr::new("--dev-bind"),
+                input.as_os_str(),
+                std::ffi::OsStr::new("/dev/input"),
+                std::ffi::OsStr::new("--ro-bind"),
+                udev.as_os_str(),
+                std::ffi::OsStr::new("/run/udev"),
+                std::ffi::OsStr::new("--ro-bind"),
+                sys.as_os_str(),
+                std::ffi::OsStr::new("/sys"),
             ]
         );
     }
@@ -789,22 +1310,19 @@ mod driver_tests {
         let input = temp.path().join("input");
         let udev = temp.path().join("missing-udev");
         let sys = temp.path().join("missing-sys");
-        let mut spec = input_spec();
-        super::bind_input_devices(&mut spec, &input, &udev, &sys);
-        assert!(spec.bindings.is_empty());
+        let mut command = std::process::Command::new("bwrap");
+        super::bind_input_devices(&mut command, &input, &udev, &sys);
+        assert_eq!(command.get_args().count(), 0);
 
         std::fs::create_dir(&input).unwrap();
-        super::bind_input_devices(&mut spec, &input, &udev, &sys);
+        super::bind_input_devices(&mut command, &input, &udev, &sys);
         assert_eq!(
-            spec.bindings
-                .iter()
-                .map(|b| (
-                    &b.source,
-                    b.destination.to_string_lossy().into_owned(),
-                    b.device
-                ))
-                .collect::<Vec<_>>(),
-            vec![(&input, "/dev/input".into(), true),]
+            command.get_args().collect::<Vec<_>>(),
+            vec![
+                std::ffi::OsStr::new("--dev-bind"),
+                input.as_os_str(),
+                std::ffi::OsStr::new("/dev/input"),
+            ]
         );
     }
 
@@ -813,7 +1331,6 @@ mod driver_tests {
         for name in [
             "libnvidia-glcore.so.580.105.08",
             "libnvidia-egl-wayland.so.1",
-            "libnvidia-pkcs11-openssl3.so.595.99.02",
             "libGLX_nvidia.so.0",
             "libEGL_nvidia.so.0",
             "libcuda.so.1",
@@ -828,7 +1345,6 @@ mod driver_tests {
         for name in [
             "libnvidia-gtk2.so.580.105.08",
             "libnvidia-gtk3.so.580.105.08",
-            "libnvidia-pkcs11.so.595.99.02",
             "libgtk-x11-2.0.so.0",
             "libpcre.so.3",
             "libc.so.6",

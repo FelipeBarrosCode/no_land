@@ -88,13 +88,22 @@ struct DiagnosticsFile(PathBuf);
 
 impl DiagnosticsFile {
     fn new(directory: &Path, private_key: &Path) -> Result<Self> {
-        ensure!(private_key.parent() == Some(directory), "Diagnostics must share the private identity directory");
+        ensure!(
+            private_key.parent() == Some(directory),
+            "Diagnostics must share the private identity directory"
+        );
         let metadata = std::fs::symlink_metadata(directory)?;
-        ensure!(metadata.is_dir(), "Diagnostics directory must not be a symlink");
+        ensure!(
+            metadata.is_dir(),
+            "Diagnostics directory must not be a symlink"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            ensure!(metadata.permissions().mode() & 0o077 == 0, "Diagnostics directory must be private");
+            ensure!(
+                metadata.permissions().mode() & 0o077 == 0,
+                "Diagnostics directory must be private"
+            );
         }
         #[cfg(not(unix))]
         anyhow::bail!("Private relay diagnostics storage is not implemented on this platform");
@@ -103,7 +112,10 @@ impl DiagnosticsFile {
 
     fn publish(&self, diagnostics: &RelayDiagnostics) -> Result<()> {
         let bytes = serde_json::to_vec(&diagnostics.snapshot())?;
-        ensure!(bytes.len() <= DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES, "Relay diagnostics exceeded the local size bound");
+        ensure!(
+            bytes.len() <= DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES,
+            "Relay diagnostics exceeded the local size bound"
+        );
         let temporary = self.0.join("diagnostics-v1.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -112,13 +124,17 @@ impl DiagnosticsFile {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temporary).context("Unable to create private relay diagnostics")?;
+        let mut file = options
+            .open(&temporary)
+            .context("Unable to create private relay diagnostics")?;
         let result = (|| {
             file.write_all(&bytes)?;
             drop(file);
             std::fs::rename(&temporary, self.0.join(DOCKER_RELAY_DIAGNOSTICS_FILE))
         })();
-        if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
         result.context("Unable to publish private relay diagnostics")
     }
 
@@ -175,17 +191,25 @@ async fn relay(args: Args, diagnostics: Arc<RelayDiagnostics>) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     // Smoke-test socket creation without credentials, forwarding, or a public bind.
-    if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--check-runtime")]) {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--check-runtime")])
+    {
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let _quic = Endpoint::client(loopback).context("Unable to bind the QUIC UDP socket")?;
-        let _tcp = tokio::net::TcpListener::bind(loopback).await.context("Unable to bind the GameStream TCP socket")?;
+        let _tcp = tokio::net::TcpListener::bind(loopback)
+            .await
+            .context("Unable to bind the GameStream TCP socket")?;
         return Ok(());
     }
     let args = Args::parse();
     let lifetime = Duration::from_secs(args.lifetime_seconds.into());
     let diagnostics = Arc::new(RelayDiagnostics::default());
     let output = if let Some(directory) = &args.diagnostics_directory {
-        ensure!(matches!(&args.side, Side::Desktop { .. }), "Local diagnostics are supported only for the desktop relay");
+        ensure!(
+            matches!(&args.side, Side::Desktop { .. }),
+            "Local diagnostics are supported only for the desktop relay"
+        );
         let output = DiagnosticsFile::new(directory, &args.private_key)?;
         output.publish(&diagnostics)?;
         Some(output)
@@ -201,7 +225,7 @@ async fn main() -> Result<()> {
                 // Never emit arbitrary filesystem errors or paths to telemetry.
                 let _ = output.report(&diagnostics).await;
                 std::future::pending::<Result<()>>().await
-            },
+            }
             None => std::future::pending::<Result<()>>().await,
         }
     };
@@ -213,8 +237,15 @@ async fn main() -> Result<()> {
         signal = tokio::signal::ctrl_c() => signal.context("Unable to listen for relay termination"),
         result = reporting => result,
     };
-    diagnostics.finish(result.as_ref().err().map(|_| DockerRelayFailure::SessionFailed));
+    diagnostics.finish(
+        result
+            .as_ref()
+            .err()
+            .map(|_| DockerRelayFailure::SessionFailed),
+    );
     // Preserve the transport result even if the final best-effort sample fails.
-    if let Some(output) = output { let _ = output.publish(&diagnostics); }
+    if let Some(output) = output {
+        let _ = output.publish(&diagnostics);
+    }
     result
 }

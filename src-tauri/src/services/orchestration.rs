@@ -1,5 +1,6 @@
 use std::{
     fs,
+    future::Future,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::Duration,
@@ -33,7 +34,7 @@ use super::{
     nvidia_headless::NvidiaHeadlessService,
     package_manager::prepare_provisioning_packages,
     post_wireguard_setup::initialize_post_wireguard_flow,
-    provisioning::{join_lanes, measure},
+    provisioning::{boxed_stage, join_lanes, measure},
     remote_exec::RemoteExec,
     shared_storage::agent_runtime::ensure_state_agent,
     ssh_keys::SshKeyService,
@@ -295,7 +296,9 @@ impl OrchestrationService {
     ) -> AppResult<()> {
         let mut guard = context.orchestration_guard.lock().await;
         if context.quit_rental_cleanup.load(Ordering::SeqCst) {
-            return Err(AppError::Command("Cannot start provisioning while shutting down rentals to quit.".into()));
+            return Err(AppError::Command(
+                "Cannot start provisioning while shutting down rentals to quit.".into(),
+            ));
         }
         if let OrchestrationStartRequest::ExistingInstance(id) = &request {
             super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(*id)?;
@@ -665,7 +668,10 @@ async fn run_orchestration(
     }
 
     super::runtime_backend::require_new_rental(offer.execution_backend)?;
-    context.feedback.require_rental_enrollment(&context, offer.execution_backend).await?;
+    context
+        .feedback
+        .require_rental_enrollment(&context, offer.execution_backend)
+        .await?;
 
     match vast.list_instances().await {
         Ok(existing_instances) => {
@@ -1118,7 +1124,7 @@ async fn run_orchestration(
     measure("packages_after_gpu", prepare_provisioning_packages(&remote)).await?;
     let display_instance = instance.clone();
     let display_remote = remote.clone();
-    let display_setup = Box::pin(async {
+    let display_setup = boxed_stage(|| async {
         let instance = &display_instance;
         let remote = &display_remote;
         let sunshine = SunshineService {
@@ -1313,7 +1319,7 @@ async fn run_orchestration(
 
         Ok::<(), AppError>(())
     });
-    let network_setup = Box::pin(async {
+    let network_setup = boxed_stage(|| async {
         match vast.get_instance(instance.id).await {
             Ok(refreshed_instance) => {
                 instance.public_ip = refreshed_instance.public_ip;
@@ -2156,7 +2162,7 @@ async fn run_existing_instance_orchestration(
     measure("packages_after_gpu", prepare_provisioning_packages(&remote)).await?;
     let display_instance = instance.clone();
     let display_remote = remote.clone();
-    let display_setup = Box::pin(async {
+    let display_setup = boxed_stage(|| async {
         let instance = &display_instance;
         let remote = &display_remote;
         let sunshine = SunshineService {
@@ -2351,7 +2357,7 @@ async fn run_existing_instance_orchestration(
 
         Ok::<(), AppError>(())
     });
-    let network_setup = Box::pin(async {
+    let network_setup = boxed_stage(|| async {
         match vast.get_instance(instance.id).await {
             Ok(refreshed_instance) => {
                 instance.public_ip = refreshed_instance.public_ip;
@@ -3353,7 +3359,6 @@ fn parse_reboot_marker_value(stdout: &str, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-
 fn looks_like_ssh_connectivity_refusal(stderr: &str) -> bool {
     let normalized = stderr.to_ascii_lowercase();
     normalized.contains("connection refused")
@@ -3390,7 +3395,6 @@ async fn reservation_snapshot_from_list(
         .into_iter()
         .find(|candidate| candidate.id == instance_id))
 }
-
 
 async fn verify_instance_reserved_in_account(
     app: &AppHandle,
@@ -3439,11 +3443,16 @@ async fn verify_instance_reserved_in_account(
 
         let listed = reservation_snapshot_from_list(vast, instance_id).await?;
         if let Some(mut instance) = listed {
-            if let Some(snapshot) = last_get_instance_snapshot.as_ref().filter(|snapshot| snapshot.id == instance_id) {
+            if let Some(snapshot) = last_get_instance_snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.id == instance_id)
+            {
                 if !instance.has_runtime_metadata() {
                     instance.image_runtype = snapshot.image_runtype.clone();
                     instance.vm = snapshot.vm;
-                } else if snapshot.has_runtime_metadata() && snapshot.execution_backend() != instance.execution_backend() {
+                } else if snapshot.has_runtime_metadata()
+                    && snapshot.execution_backend() != instance.execution_backend()
+                {
                     instance.image_runtype = "conflicting Vast runtime metadata".into();
                     instance.vm = None;
                 }
@@ -3544,7 +3553,6 @@ async fn verify_instance_reserved_in_account(
         "Instance {instance_id} was not confirmed under your Vast account reservations after {VERIFY_ATTEMPTS} checks. {diagnostic}"
     )))
 }
-
 
 fn summarize_verification_output(output: &str) -> String {
     const MAX_LINES: usize = 18;
@@ -3951,7 +3959,33 @@ async fn server_step_is_completed(
         .unwrap_or(false)
 }
 
-pub(crate) async fn mark_server_step_completed(
+// These checkpoints are awaited many times inside the large provisioning
+// state machines. Keep their futures out of every caller's debug poll frame.
+pub(crate) fn mark_server_step_completed<'a>(
+    context: &'a AppContext,
+    instance_id: u64,
+    step: ProvisionStepMarker,
+    state: OrchestrationState,
+    status: &'a str,
+    ssh_host: &'a str,
+    ssh_port: u16,
+    offer_id: Option<u64>,
+) -> impl Future<Output = AppResult<()>> + 'a {
+    boxed_stage(move || {
+        mark_server_step_completed_inner(
+            context,
+            instance_id,
+            step,
+            state,
+            status,
+            ssh_host,
+            ssh_port,
+            offer_id,
+        )
+    })
+}
+
+async fn mark_server_step_completed_inner(
     context: &AppContext,
     instance_id: u64,
     step: ProvisionStepMarker,
@@ -4080,7 +4114,18 @@ fn sanitize_ssh_user(value: &str) -> String {
         .to_string()
 }
 
-async fn emit_transition(
+fn emit_transition<'a>(
+    app: &'a AppHandle,
+    context: &'a AppContext,
+    state: OrchestrationState,
+    message: &'a str,
+    details: Option<String>,
+    is_error: bool,
+) -> impl Future<Output = ()> + 'a {
+    boxed_stage(move || emit_transition_inner(app, context, state, message, details, is_error))
+}
+
+async fn emit_transition_inner(
     app: &AppHandle,
     context: &AppContext,
     state: OrchestrationState,
@@ -4130,4 +4175,48 @@ async fn emit_transition(
     };
 
     context.emit_progress(app, event).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_checkpoints_do_not_embed_state_snapshots() {
+        fn future_size<F: Future>(
+            _: impl FnOnce(
+                &'static AppHandle,
+                &'static AppContext,
+                OrchestrationState,
+                &'static str,
+                Option<String>,
+                bool,
+            ) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        // Inspect the return type without constructing an app or loading state.
+        assert!(future_size(emit_transition) < 1024);
+    }
+
+    #[test]
+    fn server_step_checkpoints_do_not_embed_state_snapshots() {
+        fn future_size<F: Future>(
+            _: impl FnOnce(
+                &'static AppContext,
+                u64,
+                ProvisionStepMarker,
+                OrchestrationState,
+                &'static str,
+                &'static str,
+                u16,
+                Option<u64>,
+            ) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        assert!(future_size(mark_server_step_completed) < 1024);
+    }
 }

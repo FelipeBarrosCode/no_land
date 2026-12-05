@@ -12,9 +12,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{
-    provisioning::measure, remote_exec::RemoteExec, vast_api::VastApiClient,
-};
+use super::{provisioning::measure, remote_exec::RemoteExec, vast_api::VastApiClient};
 use crate::{
     errors::{AppError, AppResult},
     models::{app_state::ExecutionBackend, vast::VastInstance},
@@ -75,16 +73,18 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     let context = &job.context;
     let snapshot = &job.initial;
     let instance_id = job.instance_id;
-    let (instance, sunshine, relay) = job.stage(ProvisionStage::VerifyRental, async {
-        // Fail before remote setup if approved precompiled uploads are missing.
-        // Never compile Sunshine on a paid runtime container.
-        let sunshine = read_artifact(artifacts::Kind::Sunshine).await?;
-        let relay = read_artifact(artifacts::Kind::Relay).await?;
-        // Validate the local client before spending time changing the rental.
-        artifacts::read_desktop_relay().await?;
-        let instance = wait_for_rental(job).await?;
-        Ok((instance, sunshine, relay))
-    }).await?;
+    let (instance, sunshine, relay) = job
+        .stage(ProvisionStage::VerifyRental, async {
+            // Fail before remote setup if approved precompiled uploads are missing.
+            // Never compile Sunshine on a paid runtime container.
+            let sunshine = read_artifact(artifacts::Kind::Sunshine).await?;
+            let relay = read_artifact(artifacts::Kind::Relay).await?;
+            // Validate the local client before spending time changing the rental.
+            artifacts::read_desktop_relay().await?;
+            let instance = wait_for_rental(job).await?;
+            Ok((instance, sunshine, relay))
+        })
+        .await?;
     let key = &snapshot.ssh.private_key_path;
     let data_dir = context
         .state_store
@@ -99,43 +99,49 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
         private_key_path: key.clone(),
         ssh_password: String::new(),
     };
-    job.stage(ProvisionStage::WaitForSsh, wait_for_ssh(job, &remote, &known_hosts)).await?;
+    job.stage(
+        ProvisionStage::WaitForSsh,
+        wait_for_ssh(job, &remote, &known_hosts),
+    )
+    .await?;
     job.stage(ProvisionStage::PrepareContainer, async {
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let script = format!("{PREPARE_TOOLS}\n{SCRIPT}");
-    let command_line = format!(
-        "sh -c '{}' noland-setup {nonce}",
-        script.replace('\'', "'\\''")
-    );
-    let mut command = remote.automation_command(&command_line, &known_hosts)?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    tokio::time::timeout(SSH_TIMEOUT, async {
-        let mut child = command
-            .spawn()
-            .map_err(|_| AppError::Command("Could not start managed SSH".into()))?;
-        let stdout = child.stdout.take().ok_or_else(invalid_report)?;
-        let stderr = child.stderr.take().ok_or_else(invalid_report)?;
-        let (buffer, diagnostics) =
-            tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
-        let status = child.wait().await.map_err(|_| invalid_report())?;
-        if !status.success() {
-            return Err(AppError::Provisioning(
-                ssh_failure_hint(&diagnostics).into(),
-            ));
-        }
-        parse_setup_result(&buffer, &nonce)
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let script = format!("{PREPARE_TOOLS}\n{SCRIPT}");
+        let command_line = format!(
+            "sh -c '{}' noland-setup {nonce}",
+            script.replace('\'', "'\\''")
+        );
+        let mut command = remote.automation_command(&command_line, &known_hosts)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        tokio::time::timeout(SSH_TIMEOUT, async {
+            let mut child = command
+                .spawn()
+                .map_err(|_| AppError::Command("Could not start managed SSH".into()))?;
+            let stdout = child.stdout.take().ok_or_else(invalid_report)?;
+            let stderr = child.stderr.take().ok_or_else(invalid_report)?;
+            let (buffer, diagnostics) =
+                tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+            let status = child.wait().await.map_err(|_| invalid_report())?;
+            if !status.success() {
+                return Err(AppError::Provisioning(
+                    ssh_failure_hint(&diagnostics).into(),
+                ));
+            }
+            parse_setup_result(&buffer, &nonce)
+        })
+        .await
+        .map_err(|_| AppError::Timeout("Docker package setup timed out".into()))??;
+        Ok(())
     })
-    .await
-    .map_err(|_| AppError::Timeout("Docker package setup timed out".into()))??;
-    Ok(())
-    }).await?;
+    .await?;
     job.stage(ProvisionStage::InstallCompatibilityRuntime, async {
         job.check_boundary().await?;
         install_compatibility_runtime(&remote, &known_hosts, instance_id).await
-    }).await?;
+    })
+    .await?;
     job.stage(ProvisionStage::PrepareNvidia, async {
     // Vast, not the container, owns the driver. Do not run the VM repair/reboot path.
     run_scoped_step(&remote, &known_hosts, instance_id, "NOLAND_NVIDIA_RUNTIME_V1", r#"
@@ -148,61 +154,94 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     }).await?;
     // Provision authorization permits uploading verified local artifacts. The
     // package step above establishes the per-rental SSH host pin.
-    let sunshine = job.stage(ProvisionStage::UploadSunshine, async {
-        job.check_authorization().await?;
-        upload_artifact(&remote, &known_hosts, instance_id, "sunshine", sunshine, job).await
-    }).await?;
+    let sunshine = job
+        .stage(ProvisionStage::UploadSunshine, async {
+            job.check_authorization().await?;
+            upload_artifact(
+                &remote,
+                &known_hosts,
+                instance_id,
+                "sunshine",
+                sunshine,
+                job,
+            )
+            .await
+        })
+        .await?;
     job.stage(ProvisionStage::InstallSunshine, async {
-    job.check_authorization().await?;
-    measure(
-        "docker_install_sunshine",
-        install_artifact(&remote, &known_hosts, instance_id, sunshine),
-    )
-    .await
-    }).await?;
-    let relay = job.stage(ProvisionStage::UploadRelay, async {
         job.check_authorization().await?;
-        upload_artifact(&remote, &known_hosts, instance_id, "relay", relay, job).await
-    }).await?;
+        measure(
+            "docker_install_sunshine",
+            install_artifact(&remote, &known_hosts, instance_id, sunshine),
+        )
+        .await
+    })
+    .await?;
+    let relay = job
+        .stage(ProvisionStage::UploadRelay, async {
+            job.check_authorization().await?;
+            upload_artifact(&remote, &known_hosts, instance_id, "relay", relay, job).await
+        })
+        .await?;
     job.stage(ProvisionStage::InstallRelay, async {
-    job.check_authorization().await?;
-    measure(
-        "docker_install_relay",
-        install_artifact(&remote, &known_hosts, instance_id, relay),
-    )
-    .await
-    }).await?;
-    let (configuration, edid) = job.stage(ProvisionStage::ConfigureDesktop, async {
-    // Reuse the KVM encoder/quality policy, but the container adapter enforces
-    // loopback-only services, allocation-scoped NVIDIA Xorg and XTEST input.
-    let sunshine = super::sunshine::SunshineService {
-        defaults: context.config.sunshine.clone(),
-    };
-    let configuration = STANDARD.encode(sunshine.render_config("nvfbc", ""));
-    // Normalize to base64 before putting EDID into the fixed SSH command; the
-    // remote adapter also validates every EDID block and checksum before use.
-    let edid = STANDARD.decode(snapshot.sunshine.headless_edid_base64.trim())
-        .map_err(|_| AppError::InvalidInput("The saved display EDID is invalid. Regenerate it in Settings.".into()))?;
-    if edid.is_empty() {
-        return Err(AppError::InvalidInput("Save a display EDID in Settings before provisioning the NVIDIA desktop.".into()));
-    }
-    let edid = STANDARD.encode(edid);
-    job.check_authorization().await?;
-    run_scoped_step(&remote, &known_hosts, instance_id, "NOLAND_SUNSHINE_STARTUP_V1", &desktop_command(&configuration, &edid, "replace-configure"), Duration::from_secs(115)).await?;
-    Ok((configuration, edid))
-    }).await?;
+        job.check_authorization().await?;
+        measure(
+            "docker_install_relay",
+            install_artifact(&remote, &known_hosts, instance_id, relay),
+        )
+        .await
+    })
+    .await?;
+    let (configuration, edid) = job
+        .stage(ProvisionStage::ConfigureDesktop, async {
+            // Reuse the KVM encoder/quality policy, but the container adapter enforces
+            // loopback-only services, allocation-scoped NVIDIA Xorg and XTEST input.
+            let sunshine = super::sunshine::SunshineService {
+                defaults: context.config.sunshine.clone(),
+            };
+            let configuration = STANDARD.encode(sunshine.render_config("nvfbc", ""));
+            // Normalize to base64 before putting EDID into the fixed SSH command; the
+            // remote adapter also validates every EDID block and checksum before use.
+            let edid = STANDARD
+                .decode(snapshot.sunshine.headless_edid_base64.trim())
+                .map_err(|_| {
+                    AppError::InvalidInput(
+                        "The saved display EDID is invalid. Regenerate it in Settings.".into(),
+                    )
+                })?;
+            if edid.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "Save a display EDID in Settings before provisioning the NVIDIA desktop."
+                        .into(),
+                ));
+            }
+            let edid = STANDARD.encode(edid);
+            job.check_authorization().await?;
+            run_scoped_step(
+                &remote,
+                &known_hosts,
+                instance_id,
+                "NOLAND_SUNSHINE_STARTUP_V1",
+                &desktop_command(&configuration, &edid, "replace-configure"),
+                Duration::from_secs(115),
+            )
+            .await?;
+            Ok((configuration, edid))
+        })
+        .await?;
     job.stage(ProvisionStage::StartSunshine, async {
-    let startup = desktop_command(&configuration, &edid, "start");
-    run_scoped_step(
-        &remote,
-        &known_hosts,
-        instance_id,
-        "NOLAND_SUNSHINE_STARTUP_V1",
-        &startup,
-        Duration::from_secs(115),
-    )
-    .await
-    }).await?;
+        let startup = desktop_command(&configuration, &edid, "start");
+        run_scoped_step(
+            &remote,
+            &known_hosts,
+            instance_id,
+            "NOLAND_SUNSHINE_STARTUP_V1",
+            &startup,
+            Duration::from_secs(115),
+        )
+        .await
+    })
+    .await?;
     job.stage(ProvisionStage::InstallDefaultApps, async {
         job.check_authorization().await?;
         let script = format!("timeout --kill-after=5s 1500s python3 -I -B - \"$1\" <<'NOLAND_DEFAULT_APPS_PY'\n{INSTALL_DEFAULT_APPS}\nNOLAND_DEFAULT_APPS_PY");
@@ -223,19 +262,34 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     )).await.map(|relay| RelayCleanup(Some(relay)))
     }).await?;
     let relay = cleanup.0.as_ref().expect("new provisioning relay");
-    let paired = job.stage(ProvisionStage::PairMoonlight, async {
-        measure("moonlight_pairing", super::docker_pairing::pair(
-            context, moonlight, &remote, &known_hosts, instance_id, relay.loopback,
-            &snapshot.credentials,
-        )).await?;
-        if !relay.is_running() {
-            return Err(AppError::Provisioning("The Docker relay stopped before provisioning completed.".into()));
-        }
-        Ok(())
-    }).await;
+    let paired = job
+        .stage(ProvisionStage::PairMoonlight, async {
+            measure(
+                "moonlight_pairing",
+                super::docker_pairing::pair(
+                    context,
+                    moonlight,
+                    &remote,
+                    &known_hosts,
+                    instance_id,
+                    relay.loopback,
+                    &snapshot.credentials,
+                ),
+            )
+            .await?;
+            if !relay.is_running() {
+                return Err(AppError::Provisioning(
+                    "The Docker relay stopped before provisioning completed.".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await;
     // Provisioning only needs a temporary control session. Play creates a fresh relay.
     let stopped = relay.stop().await;
-    if stopped.is_ok() { cleanup.0 = None; }
+    if stopped.is_ok() {
+        cleanup.0 = None;
+    }
     paired?;
     stopped?;
     // Pairing/control access is not evidence of decoded video or delivered input.
@@ -250,14 +304,20 @@ struct RelayCleanup(Option<super::docker_stream_transport::RelaySession>);
 impl Drop for RelayCleanup {
     fn drop(&mut self) {
         if let Some(relay) = self.0.take() {
-            tauri::async_runtime::spawn(async move { let _ = relay.stop().await; });
+            tauri::async_runtime::spawn(async move {
+                let _ = relay.stop().await;
+            });
         }
     }
 }
 
 async fn wait_for_rental(job: &jobs::Run) -> AppResult<VastInstance> {
     let context = &job.context;
-    let vast = VastApiClient::new(context.http_client.clone(), context.config.vast_base_url.clone(), job.initial.credentials.vast_api_key.clone());
+    let vast = VastApiClient::new(
+        context.http_client.clone(),
+        context.config.vast_base_url.clone(),
+        job.initial.credentials.vast_api_key.clone(),
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
         job.check_boundary().await?;
@@ -268,23 +328,42 @@ async fn wait_for_rental(job: &jobs::Run) -> AppResult<VastInstance> {
                 let mut owned = rows.into_iter().filter(|row| row.id == job.instance_id);
                 let instance = owned.next();
                 if owned.next().is_some() {
-                    return Err(AppError::InvalidInput("Vast returned ambiguous rental ownership data".into()));
+                    return Err(AppError::InvalidInput(
+                        "Vast returned ambiguous rental ownership data".into(),
+                    ));
                 }
                 if let Some(instance) = instance {
-                    if instance.execution_backend().is_some_and(|backend| backend != ExecutionBackend::Docker) {
-                        return Err(AppError::InvalidInput("This owned rental is not a Docker container".into()));
+                    if instance
+                        .execution_backend()
+                        .is_some_and(|backend| backend != ExecutionBackend::Docker)
+                    {
+                        return Err(AppError::InvalidInput(
+                            "This owned rental is not a Docker container".into(),
+                        ));
                     }
-                    if matches!(instance.status.trim().to_ascii_lowercase().as_str(), "inactive" | "stopped" | "exited" | "destroyed" | "deleted" | "failed" | "error") {
+                    if matches!(
+                        instance.status.trim().to_ascii_lowercase().as_str(),
+                        "inactive"
+                            | "stopped"
+                            | "exited"
+                            | "destroyed"
+                            | "deleted"
+                            | "failed"
+                            | "error"
+                    ) {
                         return Err(AppError::Provisioning("The Docker rental stopped before startup completed. It was not restarted or replaced.".into()));
                     }
-                    if instance.execution_backend() == Some(ExecutionBackend::Docker) && instance.status.eq_ignore_ascii_case("running")
-                        && instance.ssh_port > 0 && valid_ssh_host(&instance.ssh_host) {
+                    if instance.execution_backend() == Some(ExecutionBackend::Docker)
+                        && instance.status.eq_ignore_ascii_case("running")
+                        && instance.ssh_port > 0
+                        && valid_ssh_host(&instance.ssh_host)
+                    {
                         return Ok(instance);
                     }
                 }
             }
             Ok(Err(AppError::Authentication)) => return Err(AppError::Authentication),
-            _ => {},
+            _ => {}
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(AppError::Timeout("Vast did not confirm an owned, running Docker rental with SSH metadata within five minutes. Resume this rental; no replacement was requested.".into()));
@@ -303,7 +382,9 @@ async fn wait_between_probes(job: &jobs::Run) -> AppResult<()> {
 
 async fn wait_for_ssh(job: &jobs::Run, remote: &RemoteExec, known_hosts: &Path) -> AppResult<()> {
     if remote.private_key_path.trim().is_empty() || !Path::new(&remote.private_key_path).is_file() {
-        return Err(AppError::InvalidInput("The managed SSH private key is unavailable".into()));
+        return Err(AppError::InvalidInput(
+            "The managed SSH private key is unavailable".into(),
+        ));
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
@@ -312,27 +393,49 @@ async fn wait_for_ssh(job: &jobs::Run, remote: &RemoteExec, known_hosts: &Path) 
         let id = job.instance_id;
         let line = format!("if {{ [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }} && {{ [ -z \"${{CONTAINER_ID:-}}\" ] || [ \"$CONTAINER_ID\" = '{id}' ]; }}; then printf 'NOLAND_SSH_READY {nonce}\\n'; fi");
         let mut command = remote.automation_command(&line, known_hosts)?;
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let result = tokio::time::timeout(Duration::from_secs(20), async {
-            let mut child = command.spawn().map_err(|_| AppError::Command("Could not start managed SSH".into()))?;
+            let mut child = command
+                .spawn()
+                .map_err(|_| AppError::Command("Could not start managed SSH".into()))?;
             let stdout = child.stdout.take().ok_or_else(invalid_report)?;
             let stderr = child.stderr.take().ok_or_else(invalid_report)?;
-            let (output, diagnostics) = tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+            let (output, diagnostics) =
+                tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
             let status = child.wait().await.map_err(|_| invalid_report())?;
             if status.success() {
-                if String::from_utf8_lossy(&output).trim() == format!("NOLAND_SSH_READY {nonce}") { return Ok(true); }
-                return Err(AppError::Provisioning("SSH answered but did not confirm this container's scope".into()));
+                if String::from_utf8_lossy(&output).trim() == format!("NOLAND_SSH_READY {nonce}") {
+                    return Ok(true);
+                }
+                return Err(AppError::Provisioning(
+                    "SSH answered but did not confirm this container's scope".into(),
+                ));
             }
             let text = String::from_utf8_lossy(&diagnostics).to_ascii_lowercase();
-            if text.contains("permission denied") || text.contains("host key verification failed") || text.contains("remote host identification has changed") {
-                return Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into()));
+            if text.contains("permission denied")
+                || text.contains("host key verification failed")
+                || text.contains("remote host identification has changed")
+            {
+                return Err(AppError::Provisioning(
+                    ssh_failure_hint(&diagnostics).into(),
+                ));
             }
             Ok(false)
-        }).await;
+        })
+        .await;
         job.check_boundary().await?;
-        match result { Ok(Ok(true)) => return Ok(()), Ok(Err(error)) => return Err(error), _ => {} }
+        match result {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            _ => {}
+        }
         if tokio::time::Instant::now() >= deadline {
-            return Err(AppError::Timeout("The owned Docker rental did not accept managed SSH within three minutes".into()));
+            return Err(AppError::Timeout(
+                "The owned Docker rental did not accept managed SSH within three minutes".into(),
+            ));
         }
         wait_between_probes(job).await?;
     }
@@ -450,7 +553,10 @@ async fn install_compatibility_runtime(
     // verification and pinned SSH supply authorization; the ID only checks scope.
     let line = format!("python3 -I -B - {instance_id}");
     let mut command = remote.pinned_automation_command(&line, known_hosts)?;
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     tokio::time::timeout(COMPATIBILITY_RUNTIME_TIMEOUT, async {
         let mut child = command.spawn().map_err(|_| AppError::Command(
             "Could not start managed SSH for PRoot Next installation".into(),
@@ -501,7 +607,9 @@ fn parse_compatibility_runtime_result(
         Some("install_failed" | "installer_error") => "the installer could not finish; check disk space and managed path permissions before resuming",
         _ => "no single verified successful result was returned for this rental",
     };
-    Err(AppError::Provisioning(format!("PRoot Next installation failed: {reason}.")))
+    Err(AppError::Provisioning(format!(
+        "PRoot Next installation failed: {reason}."
+    )))
 }
 
 async fn read_artifact(kind: artifacts::Kind) -> AppResult<Artifact> {
@@ -523,7 +631,10 @@ struct ArtifactPhaseFailure {
 
 impl From<AppError> for ArtifactPhaseFailure {
     fn from(error: AppError) -> Self {
-        Self { error, retryable: false }
+        Self {
+            error,
+            retryable: false,
+        }
     }
 }
 
@@ -538,7 +649,9 @@ async fn upload_artifact(
     job.check_boundary().await?;
     let mut existing = UploadedArtifact {
         nonce: uuid::Uuid::new_v4().simple().to_string(),
-        kind, byte_len: artifact.bytes.len(), digest: artifact.digest.clone(),
+        kind,
+        byte_len: artifact.bytes.len(),
+        digest: artifact.digest.clone(),
         already_installed: false,
     };
     if artifact_is_current(remote, known_hosts, instance_id, &existing).await? {
@@ -557,7 +670,15 @@ async fn upload_artifact(
             digest: artifact.digest.clone(),
             already_installed: false,
         };
-        match artifact_phase(remote, known_hosts, instance_id, &uploaded, Some(&artifact.bytes)).await {
+        match artifact_phase(
+            remote,
+            known_hosts,
+            instance_id,
+            &uploaded,
+            Some(&artifact.bytes),
+        )
+        .await
+        {
             Ok(()) => return Ok(uploaded),
             Err(failure) if failure.retryable && attempt < ARTIFACT_UPLOAD_ATTEMPTS => {
                 tracing::warn!(kind, attempt, "Retrying interrupted Docker artifact upload");
@@ -587,7 +708,9 @@ async fn install_artifact(
         };
     }
     // Never automatically retry package installation or service mutations.
-    artifact_phase(remote, known_hosts, instance_id, &artifact, None).await.map_err(|failure| failure.error)
+    artifact_phase(remote, known_hosts, instance_id, &artifact, None)
+        .await
+        .map_err(|failure| failure.error)
 }
 
 async fn artifact_is_current(
@@ -599,20 +722,34 @@ async fn artifact_is_current(
     let line = format!(
         "sh -c '{}' noland-check {} {instance_id} {} {} {} check",
         INSTALL_ARTIFACT.replace('\'', "'\\''"),
-        artifact.nonce, artifact.kind, artifact.byte_len, artifact.digest,
+        artifact.nonce,
+        artifact.kind,
+        artifact.byte_len,
+        artifact.digest,
     );
     let mut command = remote.pinned_automation_command(&line, known_hosts)?;
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut child = command.spawn().map_err(|_| AppError::Command("Could not start artifact precheck".into()))?;
+        let mut child = command
+            .spawn()
+            .map_err(|_| AppError::Command("Could not start artifact precheck".into()))?;
         let stdout = child.stdout.take().ok_or_else(invalid_report)?;
         let stderr = child.stderr.take().ok_or_else(invalid_report)?;
-        let (output, diagnostics) = tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+        let (output, diagnostics) =
+            tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
         if !child.wait().await.map_err(|_| invalid_report())?.success() {
-            return Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into()));
+            return Err(AppError::Provisioning(
+                ssh_failure_hint(&diagnostics).into(),
+            ));
         }
         parse_artifact_precheck(&output, &artifact.nonce)
-    }).await.map_err(|_| AppError::Timeout("Docker artifact precheck timed out".into()))?
+    })
+    .await
+    .map_err(|_| AppError::Timeout("Docker artifact precheck timed out".into()))?
 }
 
 fn parse_artifact_precheck(output: &[u8], nonce: &str) -> AppResult<bool> {
@@ -630,7 +767,11 @@ async fn transmit_artifact(
     mut stdin: tokio::process::ChildStdin,
     bytes: Option<&[u8]>,
 ) -> std::io::Result<()> {
-    let sent = if let Some(bytes) = bytes { stdin.write_all(bytes).await } else { Ok(()) };
+    let sent = if let Some(bytes) = bytes {
+        stdin.write_all(bytes).await
+    } else {
+        Ok(())
+    };
     let closed = stdin.shutdown().await;
     // Closing a pipe explicitly guarantees EOF independently of future/drop
     // scheduling while stdout and stderr are still being drained.
@@ -646,7 +787,11 @@ async fn artifact_phase(
     bytes: Option<&[u8]>,
 ) -> Result<(), ArtifactPhaseFailure> {
     let phase = if bytes.is_some() { "upload" } else { "install" };
-    let deadline = if bytes.is_some() { ARTIFACT_UPLOAD_TIMEOUT } else { ARTIFACT_INSTALL_TIMEOUT };
+    let deadline = if bytes.is_some() {
+        ARTIFACT_UPLOAD_TIMEOUT
+    } else {
+        ARTIFACT_INSTALL_TIMEOUT
+    };
     let line = format!(
         "sh -c '{}' noland-install {} {instance_id} {} {} {} {phase}",
         INSTALL_ARTIFACT.replace('\'', "'\\''"),
@@ -678,7 +823,13 @@ async fn artifact_phase(
             });
         }
         let result = if bytes.is_some() {
-            parse_artifact_result(&buffer, &artifact.nonce, artifact.kind, sent.is_ok(), "uploaded")
+            parse_artifact_result(
+                &buffer,
+                &artifact.nonce,
+                artifact.kind,
+                sent.is_ok(),
+                "uploaded",
+            )
         } else {
             parse_install_result(&buffer, &artifact.nonce, artifact.kind, sent.is_ok())
         };
@@ -695,20 +846,37 @@ async fn artifact_phase(
 }
 
 fn retryable_upload_report(output: &[u8], nonce: &str) -> bool {
-    let Ok(output) = std::str::from_utf8(output) else { return false; };
+    let Ok(output) = std::str::from_utf8(output) else {
+        return false;
+    };
     let marker = format!("NOLAND_DOCKER_INSTALL_V1 {nonce} ");
     let mut rows = output.lines().filter_map(|line| line.strip_prefix(&marker));
-    matches!((rows.next(), rows.next()), (Some("transfer_failed" | "invalid_size"), None))
+    matches!(
+        (rows.next(), rows.next()),
+        (Some("transfer_failed" | "invalid_size"), None)
+    )
 }
 
 fn retryable_ssh_transfer(diagnostics: &[u8]) -> bool {
     let text = String::from_utf8_lossy(diagnostics).to_ascii_lowercase();
     // Authentication/trust failures are never transient transport retries.
-    if text.contains("permission denied") || text.contains("host key verification failed")
-        || text.contains("remote host identification has changed") { return false; }
-    ["timed out", "connection reset", "connection closed", "broken pipe",
-     "connection refused", "could not resolve hostname", "kex_exchange_identification"]
-        .iter().any(|message| text.contains(message))
+    if text.contains("permission denied")
+        || text.contains("host key verification failed")
+        || text.contains("remote host identification has changed")
+    {
+        return false;
+    }
+    [
+        "timed out",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "connection refused",
+        "could not resolve hostname",
+        "kex_exchange_identification",
+    ]
+    .iter()
+    .any(|message| text.contains(message))
 }
 fn parse_install_result(
     output: &[u8],
@@ -745,7 +913,11 @@ fn parse_artifact_result(
     };
     Err(AppError::Provisioning(format!(
         "Docker {kind} {} failed: {reason}.",
-        if expected == "uploaded" { "upload" } else { "installation" }
+        if expected == "uploaded" {
+            "upload"
+        } else {
+            "installation"
+        }
     )))
 }
 
@@ -815,8 +987,15 @@ mod tests {
 
     #[test]
     fn artifact_precheck_requires_current_scoped_live_success() {
-        assert_eq!(parse_artifact_precheck(b"NOLAND_DOCKER_INSTALL_V1 run current\n", "run").unwrap(), true);
-        assert_eq!(parse_artifact_precheck(b"NOLAND_DOCKER_INSTALL_V1 run needs_install\n", "run").unwrap(), false);
+        assert_eq!(
+            parse_artifact_precheck(b"NOLAND_DOCKER_INSTALL_V1 run current\n", "run").unwrap(),
+            true
+        );
+        assert_eq!(
+            parse_artifact_precheck(b"NOLAND_DOCKER_INSTALL_V1 run needs_install\n", "run")
+                .unwrap(),
+            false
+        );
         for output in [
             "NOLAND_DOCKER_INSTALL_V1 other current\n",
             "NOLAND_DOCKER_INSTALL_V1 run current\nNOLAND_DOCKER_INSTALL_V1 run current\n",
@@ -834,11 +1013,23 @@ mod tests {
             let line = format!("NOLAND_DOCKER_INSTALL_V1 run {reason}\n");
             assert!(retryable_upload_report(line.as_bytes(), "run"));
             assert!(!retryable_upload_report(line.as_bytes(), "other"));
-            assert!(!retryable_upload_report(format!("{line}{line}").as_bytes(), "run"));
-        }
-        for reason in ["invalid_digest", "wrong_rental", "needs_root", "staging_missing", "temp_failed", "uploaded", "installed"] {
             assert!(!retryable_upload_report(
-                format!("NOLAND_DOCKER_INSTALL_V1 run {reason}\n").as_bytes(), "run"
+                format!("{line}{line}").as_bytes(),
+                "run"
+            ));
+        }
+        for reason in [
+            "invalid_digest",
+            "wrong_rental",
+            "needs_root",
+            "staging_missing",
+            "temp_failed",
+            "uploaded",
+            "installed",
+        ] {
+            assert!(!retryable_upload_report(
+                format!("NOLAND_DOCKER_INSTALL_V1 run {reason}\n").as_bytes(),
+                "run"
             ));
         }
         assert!(!retryable_upload_report(&[0xff], "run"));
@@ -847,14 +1038,23 @@ mod tests {
 
     #[test]
     fn upload_never_retries_ssh_authentication_or_host_identity_failures() {
-        for message in ["Connection timed out", "Connection reset by peer", "Broken pipe",
-                        "Connection closed by remote host", "Connection refused"] {
+        for message in [
+            "Connection timed out",
+            "Connection reset by peer",
+            "Broken pipe",
+            "Connection closed by remote host",
+            "Connection refused",
+        ] {
             assert!(retryable_ssh_transfer(message.as_bytes()));
         }
-        for message in ["Permission denied (publickey)", "Host key verification failed",
-                        "REMOTE HOST IDENTIFICATION HAS CHANGED", "",
-                        "Permission denied (publickey). Connection closed",
-                        "Host key verification failed. Connection reset"] {
+        for message in [
+            "Permission denied (publickey)",
+            "Host key verification failed",
+            "REMOTE HOST IDENTIFICATION HAS CHANGED",
+            "",
+            "Permission denied (publickey). Connection closed",
+            "Host key verification failed. Connection reset",
+        ] {
             assert!(!retryable_ssh_transfer(message.as_bytes()));
         }
     }
@@ -864,16 +1064,23 @@ mod tests {
     async fn artifact_sender_closes_stdin_before_waiting_for_remote_output() {
         let mut child = tokio::process::Command::new("sh")
             .args(["-c", "cat >/dev/null; printf 'received\\n'"])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .kill_on_drop(true).spawn().unwrap();
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let payload = vec![42; 1024 * 1024];
         let result = tokio::time::timeout(Duration::from_secs(5), async {
-            let transmit = async { Ok::<_, AppError>(transmit_artifact(stdin, Some(&payload)).await) };
+            let transmit =
+                async { Ok::<_, AppError>(transmit_artifact(stdin, Some(&payload)).await) };
             tokio::try_join!(transmit, read_ssh_output(stdout), read_ssh_output(stderr))
-        }).await.expect("receiver must observe EOF without a transfer deadline");
+        })
+        .await
+        .expect("receiver must observe EOF without a transfer deadline");
         let (sent, output, _) = result.unwrap();
         assert!(sent.is_ok());
         assert_eq!(output, b"received\n");
@@ -892,8 +1099,12 @@ mod tests {
         assert!(parse_install_result(installed, "run", "sunshine", true).is_ok());
         assert!(parse_artifact_result(
             &[uploaded.as_slice(), uploaded.as_slice()].concat(),
-            "run", "sunshine", true, "uploaded"
-        ).is_err());
+            "run",
+            "sunshine",
+            true,
+            "uploaded"
+        )
+        .is_err());
     }
 
     #[test]
@@ -916,11 +1127,35 @@ mod tests {
         assert!(parse_compatibility_runtime_result(line, 43, true, true).is_err());
         assert!(parse_compatibility_runtime_result(line, 42, false, true).is_err());
         assert!(parse_compatibility_runtime_result(line, 42, true, false).is_err());
-        assert!(parse_compatibility_runtime_result(&[line.as_slice(), line.as_slice()].concat(), 42, true, true).is_err());
-        assert!(parse_compatibility_runtime_result(b"NOLAND_DOCKER_SETUP_V1 42 pass\n", 42, true, true).is_err());
-        assert!(parse_compatibility_runtime_result(b"NOLAND_DOCKER_SETUP_V1 42 artifact_mismatch\n", 42, true, false).is_err());
+        assert!(parse_compatibility_runtime_result(
+            &[line.as_slice(), line.as_slice()].concat(),
+            42,
+            true,
+            true
+        )
+        .is_err());
+        assert!(parse_compatibility_runtime_result(
+            b"NOLAND_DOCKER_SETUP_V1 42 pass\n",
+            42,
+            true,
+            true
+        )
+        .is_err());
+        assert!(parse_compatibility_runtime_result(
+            b"NOLAND_DOCKER_SETUP_V1 42 artifact_mismatch\n",
+            42,
+            true,
+            false
+        )
+        .is_err());
         assert!(parse_compatibility_runtime_result(b"", 42, true, true).is_err());
-        assert!(parse_compatibility_runtime_result(&[b"banner\n".as_slice(), line.as_slice()].concat(), 42, true, true).is_err());
+        assert!(parse_compatibility_runtime_result(
+            &[b"banner\n".as_slice(), line.as_slice()].concat(),
+            42,
+            true,
+            true
+        )
+        .is_err());
     }
 
     #[test]

@@ -45,7 +45,7 @@ esac
 # not a separate folder. Delete only the exact probe object.
 remote_probe="${destination%/}/.noland-healthcheck/${marker}.txt"
 printf '%s' "$marker" > "$scratch/probe.txt" || exit 20
-if ! run_rclone copyto "${no_create[@]}" -- "$scratch/probe.txt" "$remote_probe" > /dev/null; then
+if ! run_rclone copyto ${no_create[@]+"${no_create[@]}"} -- "$scratch/probe.txt" "$remote_probe" > /dev/null; then
   exit 23
 fi
 if ! run_rclone cat --count "$((${#marker} + 1))" -- "$remote_probe" > "$scratch/read.txt" ||

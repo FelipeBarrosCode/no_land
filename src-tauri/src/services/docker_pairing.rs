@@ -166,7 +166,8 @@ pub(crate) async fn pair(
 ) -> AppResult<String> {
     if instance_id == 0 || !loopback.is_loopback() || !known_hosts.is_file() {
         return Err(AppError::InvalidInput(
-            "Pairing requires an instance, a relay IPv4 loopback, and existing SSH host pins".into(),
+            "Pairing requires an instance, a relay IPv4 loopback, and existing SSH host pins"
+                .into(),
         ));
     }
     check_authorization(context, credentials, instance_id).await?;
@@ -174,7 +175,9 @@ pub(crate) async fn pair(
     let username = &credentials.app_username;
     let password = &credentials.app_password;
     if username.trim().is_empty() || username.contains(':') || password.is_empty() {
-        return Err(AppError::InvalidInput("Sunshine app credentials are required".into()));
+        return Err(AppError::InvalidInput(
+            "Sunshine app credentials are required".into(),
+        ));
     }
     let repository = moonlight.repository.as_ref();
     let secrets = moonlight.secret_store.as_ref();
@@ -182,22 +185,41 @@ pub(crate) async fn pair(
     // Do not let bootstrap silently repair an existing, damaged identity.
     let configuration = repository.snapshot().map_err(pairing_error)?;
     if let Some(identity) = configuration.identity {
-        load_existing_identity(identity, secrets).await.map_err(pairing_error)?;
-    } else if configuration.hosts.values().any(|host| host.pairing.is_some()) {
-        return Err(AppError::State("Existing pairings have no Moonlight identity; explicit repair is required".into()));
+        load_existing_identity(identity, secrets)
+            .await
+            .map_err(pairing_error)?;
+    } else if configuration
+        .hosts
+        .values()
+        .any(|host| host.pairing.is_some())
+    {
+        return Err(AppError::State(
+            "Existing pairings have no Moonlight identity; explicit repair is required".into(),
+        ));
     }
     check_authorization(context, credentials, instance_id).await?;
-    let host_id = ensure_host(repository, instance_id, loopback).await.map_err(pairing_error)?;
-    if configuration.hosts.get(&host_id).and_then(|host| host.pairing.as_ref())
-        .is_some_and(|pairing| pairing.status == PairingStatus::Paired) {
+    let host_id = ensure_host(repository, instance_id, loopback)
+        .await
+        .map_err(pairing_error)?;
+    if configuration
+        .hosts
+        .get(&host_id)
+        .and_then(|host| host.pairing.as_ref())
+        .is_some_and(|pairing| pairing.status == PairingStatus::Paired)
+    {
         // A saved flag alone is not completion: prove current authenticated control
         // access with the existing identity/certificate instead of pairing again.
         verify_apps(moonlight, &host_id).await?;
         check_authorization(context, credentials, instance_id).await?;
         return Ok(host_id);
     }
-    let session = pairing::begin_pairing(repository, sessions, &host_id).await.map_err(pairing_error)?;
-    let cleanup = PairingSessionCleanup { sessions, id: session.id.clone() };
+    let session = pairing::begin_pairing(repository, sessions, &host_id)
+        .await
+        .map_err(pairing_error)?;
+    let cleanup = PairingSessionCleanup {
+        sessions,
+        id: session.id.clone(),
+    };
     let result = tokio::time::timeout(Duration::from_secs(120),
         pairing::complete_pairing_with_stage1_authorization(
             repository, secrets, sessions, &session.id,
@@ -215,7 +237,8 @@ pub(crate) async fn pair(
     ).await;
     drop(cleanup);
     check_authorization(context, credentials, instance_id).await?;
-    result.map_err(|_| AppError::Timeout("Docker Moonlight pairing timed out".into()))?
+    result
+        .map_err(|_| AppError::Timeout("Docker Moonlight pairing timed out".into()))?
         .map_err(pairing_error)?;
 
     verify_apps(moonlight, &host_id).await?;
@@ -224,8 +247,8 @@ pub(crate) async fn pair(
 }
 
 async fn verify_apps(moonlight: &MoonlightManager, host_id: &str) -> AppResult<()> {
-    let client = ReqwestGameStreamHttpClient::new(moonlight.secret_store.clone())
-        .map_err(pairing_error)?;
+    let client =
+        ReqwestGameStreamHttpClient::new(moonlight.secret_store.clone()).map_err(pairing_error)?;
     tokio::time::timeout(
         Duration::from_secs(15),
         list_remote_apps(moonlight.repository.as_ref(), moonlight.secret_store.as_ref(), &client, host_id, RefreshPolicy::ForceRefresh),
@@ -240,12 +263,19 @@ async fn verify_apps(moonlight: &MoonlightManager, host_id: &str) -> AppResult<(
     Ok(())
 }
 
-async fn check_authorization(context: &AppContext, expected: &CredentialsState, instance_id: u64) -> AppResult<()> {
+async fn check_authorization(
+    context: &AppContext,
+    expected: &CredentialsState,
+    instance_id: u64,
+) -> AppResult<()> {
     use std::sync::atomic::Ordering;
     let current = context.load_state().await.credentials;
-    if current.vast_api_key != expected.vast_api_key || current.app_username != expected.app_username
-        || current.app_password != expected.app_password || context.cancel_requested.load(Ordering::SeqCst)
-        || context.quit_rental_cleanup.load(Ordering::SeqCst) {
+    if current.vast_api_key != expected.vast_api_key
+        || current.app_username != expected.app_username
+        || current.app_password != expected.app_password
+        || context.cancel_requested.load(Ordering::SeqCst)
+        || context.quit_rental_cleanup.load(Ordering::SeqCst)
+    {
         return Err(AppError::Cancelled);
     }
     super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(instance_id)
@@ -269,11 +299,20 @@ async fn ensure_host(
     loopback: Ipv4Addr,
 ) -> Result<String, MoonlightError> {
     let host_id = format!("instance-{instance_id}");
-    let addresses = HostAddresses { overlay: Some(loopback.to_string()), lan: None, external: None };
-    let ports = HostPorts { http: 47989, https: Some(47984) };
+    let addresses = HostAddresses {
+        overlay: Some(loopback.to_string()),
+        lan: None,
+        external: None,
+    };
+    let ports = HostPorts {
+        http: 47989,
+        https: Some(47984),
+    };
     if repository.snapshot()?.hosts.contains_key(&host_id) {
         repository.update(|configuration| {
-            let host = configuration.hosts.get_mut(&host_id)
+            let host = configuration
+                .hosts
+                .get_mut(&host_id)
                 .ok_or_else(|| MoonlightError::Validation("Pairing host disappeared".into()))?;
             host.display_name = format!("Instance {instance_id}");
             host.addresses = addresses;
@@ -282,10 +321,17 @@ async fn ensure_host(
             Ok(())
         })?;
     } else {
-        register_host(repository, RegisterHostRequest {
-            host_id: host_id.clone(), display_name: format!("Instance {instance_id}"),
-            addresses, ports, explicit_address_type: Some(AddressType::Overlay),
-        }).await?;
+        register_host(
+            repository,
+            RegisterHostRequest {
+                host_id: host_id.clone(),
+                display_name: format!("Instance {instance_id}"),
+                addresses,
+                ports,
+                explicit_address_type: Some(AddressType::Overlay),
+            },
+        )
+        .await?;
     }
     Ok(host_id)
 }
@@ -293,7 +339,10 @@ async fn ensure_host(
 async fn authorize(remote: &RemoteExec, known_hosts: &Path, payload: &[u8]) -> AppResult<()> {
     let command_line = format!("python3 -c '{}'", AUTHORIZE.replace('\'', "'\\''"));
     let mut command = remote.pinned_automation_command(&command_line, known_hosts)?;
-    command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     tokio::time::timeout(Duration::from_secs(60), async {
         let failure = || AppError::Provisioning(
             "Private Sunshine PIN authorization failed; check pinned SSH, session configuration and existing app credentials".into());
@@ -315,13 +364,23 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_removes_only_its_shared_session() {
-        let directory = std::env::temp_dir().join(format!("docker-pairing-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("docker-pairing-{}", uuid::Uuid::new_v4()));
         let repository = JsonMoonlightStateRepository::new(directory.join("state.json"));
-        let host_id = ensure_host(&repository, 123, Ipv4Addr::LOCALHOST).await.unwrap();
+        let host_id = ensure_host(&repository, 123, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
         let sessions = pairing::PairingSessionStore::default();
-        let own = pairing::begin_pairing(&repository, &sessions, &host_id).await.unwrap();
-        let other = pairing::begin_pairing(&repository, &sessions, &host_id).await.unwrap();
-        drop(PairingSessionCleanup { sessions: &sessions, id: own.id.clone() });
+        let own = pairing::begin_pairing(&repository, &sessions, &host_id)
+            .await
+            .unwrap();
+        let other = pairing::begin_pairing(&repository, &sessions, &host_id)
+            .await
+            .unwrap();
+        drop(PairingSessionCleanup {
+            sessions: &sessions,
+            id: own.id.clone(),
+        });
         assert!(sessions.get(&own.id).unwrap().is_none());
         assert!(sessions.get(&other.id).unwrap().is_some());
         std::fs::remove_dir_all(directory).unwrap();
@@ -329,26 +388,39 @@ mod tests {
 
     #[tokio::test]
     async fn registration_reuses_host_without_clearing_pair_data() {
-        let directory = std::env::temp_dir().join(format!("docker-pairing-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("docker-pairing-{}", uuid::Uuid::new_v4()));
         let repository = JsonMoonlightStateRepository::new(directory.join("state.json"));
-        let id = ensure_host(&repository, 123, Ipv4Addr::new(127, 0, 0, 2)).await.unwrap();
-        repository.update(|configuration| {
-            let host = configuration.hosts.get_mut(&id).unwrap();
-            host.pairing = Some(crate::moonlight::domain::PersistedPairing {
-                status: crate::moonlight::domain::PairingStatus::Paired,
-                server_certificate_pem: "existing-certificate".into(),
-                server_certificate_sha256: "existing-fingerprint".into(),
-                paired_at: "existing-time".into(),
-            });
-            host.last_selected_app_id = Some(42);
-            Ok(())
-        }).unwrap();
-        assert_eq!(ensure_host(&repository, 123, Ipv4Addr::new(127, 0, 0, 3)).await.unwrap(), id);
+        let id = ensure_host(&repository, 123, Ipv4Addr::new(127, 0, 0, 2))
+            .await
+            .unwrap();
+        repository
+            .update(|configuration| {
+                let host = configuration.hosts.get_mut(&id).unwrap();
+                host.pairing = Some(crate::moonlight::domain::PersistedPairing {
+                    status: crate::moonlight::domain::PairingStatus::Paired,
+                    server_certificate_pem: "existing-certificate".into(),
+                    server_certificate_sha256: "existing-fingerprint".into(),
+                    paired_at: "existing-time".into(),
+                });
+                host.last_selected_app_id = Some(42);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            ensure_host(&repository, 123, Ipv4Addr::new(127, 0, 0, 3))
+                .await
+                .unwrap(),
+            id
+        );
         let host = repository.get_host(&id).unwrap();
         assert_eq!(host.addresses.overlay.as_deref(), Some("127.0.0.3"));
         assert_eq!(host.ports.https, Some(47984));
         assert_eq!(host.last_selected_app_id, Some(42));
-        assert_eq!(host.pairing.unwrap().server_certificate_pem, "existing-certificate");
+        assert_eq!(
+            host.pairing.unwrap().server_certificate_pem,
+            "existing-certificate"
+        );
         assert_eq!(repository.snapshot().unwrap().hosts.len(), 1);
         std::fs::remove_dir_all(directory).unwrap();
     }

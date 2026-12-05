@@ -1,6 +1,12 @@
 //! Display/service controls for an already provisioned, pinned Docker rental.
 //! No provisioning, pairing, SSH trust enrollment, or host/container reboot.
-use std::{future::Future, path::Path, process::Stdio, sync::atomic::{AtomicBool, Ordering}, time::Duration};
+use std::{
+    future::Future,
+    path::Path,
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
@@ -17,7 +23,10 @@ use super::{
     runtime_backend::require_docker_test_build,
     vast_api::VastApiClient,
 };
-use crate::{errors::{AppError, AppResult}, models::app_state::ExecutionBackend};
+use crate::{
+    errors::{AppError, AppResult},
+    models::app_state::ExecutionBackend,
+};
 
 const SCRIPT: &str = include_str!("../../../streaming-images/vast-docker/startup-sunshine-x11.py");
 const OUTPUT_LIMIT: u64 = 64 * 1024;
@@ -85,26 +94,45 @@ async fn scoped<T>(
 
 async fn bounded_output(reader: impl AsyncRead + Unpin) -> AppResult<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes).await.map_err(|_| invalid_report())?;
-    if bytes.len() as u64 > OUTPUT_LIMIT { return Err(invalid_report()); }
+    reader
+        .take(OUTPUT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| invalid_report())?;
+    if bytes.len() as u64 > OUTPUT_LIMIT {
+        return Err(invalid_report());
+    }
     Ok(bytes)
 }
 
 // Mutating callers already hold a lifecycle action reservation. Keep the shared
 // admission mutex until SSH completes so Play cannot enter after the idle check.
-async fn control(context: &AppContext, id: u64, action: &str, mode: Option<DisplayModeSpec>) -> AppResult<(Observation, String)> {
+async fn control(
+    context: &AppContext,
+    id: u64,
+    action: &str,
+    mode: Option<DisplayModeSpec>,
+) -> AppResult<(Observation, String)> {
     require_docker_test_build()?;
     let _orchestration = if action != "status" {
         let guard = context.orchestration_guard.try_lock().map_err(|_| AppError::Provisioning(
             "Stop Docker Play/provisioning and wait for current operations before changing the display or restarting services.".into()))?;
-        if *guard || context.is_stream_network_active() || docker_play::ensure_play_idle().is_err() {
-            return Err(AppError::Provisioning("Stop Docker Play/provisioning before changing the display or restarting services.".into()));
+        if *guard || context.is_stream_network_active() || docker_play::ensure_play_idle().is_err()
+        {
+            return Err(AppError::Provisioning(
+                "Stop Docker Play/provisioning before changing the display or restarting services."
+                    .into(),
+            ));
         }
         Some(guard)
-    } else { None };
+    } else {
+        None
+    };
     let snapshot = context.load_state().await;
     let key = snapshot.credentials.vast_api_key;
-    if id == 0 || key.trim().is_empty() { return Err(AppError::Authentication); }
+    if id == 0 || key.trim().is_empty() {
+        return Err(AppError::Authentication);
+    }
     let ssh_started = AtomicBool::new(false);
     let drain_started = (action != "status").then_some(&ssh_started);
     let observation = scoped(context, &key, id, drain_started, async {
@@ -175,54 +203,100 @@ async fn control(context: &AppContext, id: u64, action: &str, mode: Option<Displ
     Ok((observation, key))
 }
 
-fn display_status(observation: Observation, profile: DisplayProfile, edid: &str) -> AppResult<InstanceDisplayStatus> {
+fn display_status(
+    observation: Observation,
+    profile: DisplayProfile,
+    edid: &str,
+) -> AppResult<InstanceDisplayStatus> {
     if observation.installed_profile_hash.len() != 64
-        || !observation.installed_profile_hash.bytes().all(|c| c.is_ascii_hexdigit())
-        || observation.output_name.as_ref().is_some_and(|name| name.len() > 128 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c)))
-    { return Err(invalid_report()); }
-    for mode in [observation.active_mode, observation.selected_mode].into_iter().flatten() {
+        || !observation
+            .installed_profile_hash
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit())
+        || observation.output_name.as_ref().is_some_and(|name| {
+            name.len() > 128
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+        })
+    {
+        return Err(invalid_report());
+    }
+    for mode in [observation.active_mode, observation.selected_mode]
+        .into_iter()
+        .flatten()
+    {
         mode.validate().map_err(|_| invalid_report())?;
     }
-    let bytes = STANDARD.decode(edid).map_err(|_| AppError::InvalidInput("Invalid desired EDID".into()))?;
+    let bytes = STANDARD
+        .decode(edid)
+        .map_err(|_| AppError::InvalidInput("Invalid desired EDID".into()))?;
     let desired_hash = hex::encode(Sha256::digest(bytes));
     Ok(InstanceDisplayStatus {
         desired_profile: profile,
         profile_update_required: desired_hash != observation.installed_profile_hash,
         desired_profile_hash: desired_hash,
         installed_profile_hash: observation.installed_profile_hash,
-        output_name: observation.output_name, active_mode: observation.active_mode,
-        selected_mode: observation.selected_mode, xorg_active: observation.xorg_active,
+        output_name: observation.output_name,
+        active_mode: observation.active_mode,
+        selected_mode: observation.selected_mode,
+        xorg_active: observation.xorg_active,
         sunshine_active: observation.sunshine_active,
     })
 }
 
-pub(crate) async fn status(context: &AppContext, id: u64, profile: DisplayProfile, edid: &str) -> AppResult<InstanceDisplayStatus> {
+pub(crate) async fn status(
+    context: &AppContext,
+    id: u64,
+    profile: DisplayProfile,
+    edid: &str,
+) -> AppResult<InstanceDisplayStatus> {
     display_status(control(context, id, "status", None).await?.0, profile, edid)
 }
 
-pub(crate) async fn apply(context: &AppContext, id: u64, profile: DisplayProfile, edid: &str, mode: DisplayModeSpec) -> AppResult<ApplyDisplayModeResult> {
-    mode.validate().map_err(|error| AppError::InvalidInput(error.to_string()))?;
+pub(crate) async fn apply(
+    context: &AppContext,
+    id: u64,
+    profile: DisplayProfile,
+    edid: &str,
+    mode: DisplayModeSpec,
+) -> AppResult<ApplyDisplayModeResult> {
+    mode.validate()
+        .map_err(|error| AppError::InvalidInput(error.to_string()))?;
     if !profile.advertised_modes.contains(&mode) {
-        return Err(AppError::InvalidInput("The requested mode is not in the desired display profile".into()));
+        return Err(AppError::InvalidInput(
+            "The requested mode is not in the desired display profile".into(),
+        ));
     }
     let (observation, key) = control(context, id, "apply", Some(mode)).await?;
     let status = display_status(observation, profile, edid)?;
-    context.update_state(|state| {
-        // Never write a completed old-account observation into a new account.
-        if state.credentials.vast_api_key != key { return; }
-        if let Some(server) = state.provisioned_servers.iter_mut().find(|server| server.instance_id == id) {
-            server.display.desired_profile_hash = status.desired_profile_hash.clone();
-            server.display.installed_profile_hash = status.installed_profile_hash.clone();
-            server.display.advertised_modes = status.desired_profile.advertised_modes.clone();
-            server.display.selected_mode = status.selected_mode;
-            server.display.active_mode = status.active_mode;
-            server.display.output_name = status.output_name.clone();
-            server.display.applied_at = Some(chrono::Utc::now().to_rfc3339());
-            server.display.last_apply_error = None;
-        }
-    }).await?;
+    context
+        .update_state(|state| {
+            // Never write a completed old-account observation into a new account.
+            if state.credentials.vast_api_key != key {
+                return;
+            }
+            if let Some(server) = state
+                .provisioned_servers
+                .iter_mut()
+                .find(|server| server.instance_id == id)
+            {
+                server.display.desired_profile_hash = status.desired_profile_hash.clone();
+                server.display.installed_profile_hash = status.installed_profile_hash.clone();
+                server.display.advertised_modes = status.desired_profile.advertised_modes.clone();
+                server.display.selected_mode = status.selected_mode;
+                server.display.active_mode = status.active_mode;
+                server.display.output_name = status.output_name.clone();
+                server.display.applied_at = Some(chrono::Utc::now().to_rfc3339());
+                server.display.last_apply_error = None;
+            }
+        })
+        .await?;
     check_scope(context, &key, id).await?;
-    Ok(ApplyDisplayModeResult { status, xorg_restarted: false })
+    Ok(ApplyDisplayModeResult {
+        status,
+        xorg_restarted: false,
+    })
 }
 
 pub(crate) async fn restart(context: &AppContext, id: u64) -> AppResult<String> {

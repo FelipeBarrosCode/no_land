@@ -122,7 +122,16 @@ impl RemoteExec {
             .replace('\\', "/")
             .replace('"', "\\\"");
         if pinned {
-            command.args(["-F", "none", "-o", "IdentityAgent=none", "-o", "UpdateHostKeys=no", "-o", &format!("GlobalKnownHostsFile={}", os.ssh_known_hosts_null_file())]);
+            command.args([
+                "-F",
+                "none",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "UpdateHostKeys=no",
+                "-o",
+                &format!("GlobalKnownHostsFile={}", os.ssh_known_hosts_null_file()),
+            ]);
         }
         command.args([
             "-T",
@@ -143,7 +152,11 @@ impl RemoteExec {
             "-o",
             "PermitLocalCommand=no",
             "-o",
-            if pinned { "StrictHostKeyChecking=yes" } else { "StrictHostKeyChecking=accept-new" },
+            if pinned {
+                "StrictHostKeyChecking=yes"
+            } else {
+                "StrictHostKeyChecking=accept-new"
+            },
             "-o",
             &format!("UserKnownHostsFile=\"{known}\""),
             "-o",

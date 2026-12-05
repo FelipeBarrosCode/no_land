@@ -1,5 +1,14 @@
 //! Account-scoped Docker job journal. Historical stages are observations, never skip tokens.
-use std::{collections::HashMap, future::Future, path::PathBuf, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::Duration,
+};
 
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -12,20 +21,40 @@ use crate::{
     errors::{AppError, AppResult, FrontendError},
     models::app_state::PersistedAppState,
     moonlight::composition::MoonlightManager,
-    services::{app_context::{AppContext, OrchestrationStartRequest}, instance_lifecycle::InstanceLifecycleService, orchestration::OrchestrationService, runtime_backend::require_docker_test_build},
+    services::{
+        app_context::{AppContext, OrchestrationStartRequest},
+        instance_lifecycle::InstanceLifecycleService,
+        orchestration::OrchestrationService,
+        runtime_backend::require_docker_test_build,
+    },
     utils::atomic_file::write_atomically,
 };
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Action { Status, Start, Resume, Stop }
+pub(crate) enum Action {
+    Status,
+    Start,
+    Resume,
+    Stop,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Status { NotStarted, Running, StopRequested, Cancelled, Failed, Interrupted, Succeeded }
+pub(crate) enum Status {
+    NotStarted,
+    Running,
+    StopRequested,
+    Cancelled,
+    Failed,
+    Interrupted,
+    Succeeded,
+}
 
 impl Status {
-    fn active(self) -> bool { matches!(self, Self::Running | Self::StopRequested) }
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::StopRequested)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,13 +83,25 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     fn empty(id: u64) -> Self {
-        Self { version: 1, instance_id: id.to_string(), operation_id: String::new(), revision: 0,
-            status: Status::NotStarted, stage: None, completed_stages: Vec::new(), started_at: None,
-            updated_at: now(), error: None, persistence_error: false }
+        Self {
+            version: 1,
+            instance_id: id.to_string(),
+            operation_id: String::new(),
+            revision: 0,
+            status: Status::NotStarted,
+            stage: None,
+            completed_stages: Vec::new(),
+            started_at: None,
+            updated_at: now(),
+            error: None,
+            persistence_error: false,
+        }
     }
 }
 
-fn now() -> String { chrono::Utc::now().to_rfc3339() }
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
 
 struct Job {
     path: PathBuf,
@@ -72,46 +113,84 @@ struct Job {
 async fn save(path: PathBuf, snapshot: Snapshot) -> AppResult<()> {
     tokio::task::spawn_blocking(move || {
         let bytes = serde_json::to_vec(&snapshot)?;
-        write_atomically(&path, &bytes).map_err(|_| AppError::State("Could not persist Docker provisioning status. Check local app-data storage.".into()))
-    }).await.map_err(|_| AppError::State("Docker status writer stopped".into()))?
+        write_atomically(&path, &bytes).map_err(|_| {
+            AppError::State(
+                "Could not persist Docker provisioning status. Check local app-data storage."
+                    .into(),
+            )
+        })
+    })
+    .await
+    .map_err(|_| AppError::State("Docker status writer stopped".into()))?
 }
 
 async fn job(context: &AppContext, key: &str, id: u64) -> AppResult<Arc<Job>> {
     // The fingerprint partitions authorization scopes; no credential is written to the journal.
     let scope = hex::encode(Sha256::digest(key.trim().as_bytes()));
-    let directory = context.state_store.path().parent().ok_or_else(|| AppError::State("App data is unavailable".into()))?;
-    let path = directory.join("docker-provisioning-v1").join(scope).join(format!("{id}.json"));
+    let directory = context
+        .state_store
+        .path()
+        .parent()
+        .ok_or_else(|| AppError::State("App data is unavailable".into()))?;
+    let path = directory
+        .join("docker-provisioning-v1")
+        .join(scope)
+        .join(format!("{id}.json"));
     static JOBS: OnceLock<Mutex<HashMap<PathBuf, Arc<Job>>>> = OnceLock::new();
     let mut jobs = JOBS.get_or_init(Default::default).lock().await;
-    if let Some(job) = jobs.get(&path) { return Ok(job.clone()); }
+    if let Some(job) = jobs.get(&path) {
+        return Ok(job.clone());
+    }
     let mut snapshot = match tokio::fs::metadata(&path).await {
         Ok(metadata) if metadata.is_file() && metadata.len() <= 64 * 1024 => {
-            serde_json::from_slice::<Snapshot>(&tokio::fs::read(&path).await?)
-                .map_err(|_| AppError::State("Docker provisioning journal is invalid; it was preserved.".into()))?
+            serde_json::from_slice::<Snapshot>(&tokio::fs::read(&path).await?).map_err(|_| {
+                AppError::State("Docker provisioning journal is invalid; it was preserved.".into())
+            })?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Snapshot::empty(id),
-        _ => return Err(AppError::State("Docker provisioning journal is unreadable or oversized; it was preserved.".into())),
+        _ => {
+            return Err(AppError::State(
+                "Docker provisioning journal is unreadable or oversized; it was preserved.".into(),
+            ))
+        }
     };
     if snapshot.version != 1 || snapshot.instance_id != id.to_string() {
-        return Err(AppError::State("Docker provisioning journal scope/version mismatch; it was preserved.".into()));
+        return Err(AppError::State(
+            "Docker provisioning journal scope/version mismatch; it was preserved.".into(),
+        ));
     }
     if snapshot.status.active() {
         snapshot.status = Status::Interrupted;
         snapshot.revision += 1;
         snapshot.updated_at = now();
         snapshot.error = Some(JobError { code: "interrupted".into(), message: "The app stopped before provisioning finished. Resume explicitly to revalidate each stage.".into(), retryable: true });
-        if save(path.clone(), snapshot.clone()).await.is_err() { snapshot.persistence_error = true; }
+        if save(path.clone(), snapshot.clone()).await.is_err() {
+            snapshot.persistence_error = true;
+        }
     }
-    let job = Arc::new(Job { path: path.clone(), snapshot: Mutex::new(snapshot), active: AtomicBool::new(false), stop: AtomicBool::new(false) });
+    let job = Arc::new(Job {
+        path: path.clone(),
+        snapshot: Mutex::new(snapshot),
+        active: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+    });
     jobs.insert(path, job.clone());
     Ok(job)
 }
 
 /// All actions use the existing registered command; status never starts remote work.
-pub(crate) async fn command(app: AppHandle, context: AppContext, id: u64, action: Action, operation_id: Option<String>) -> AppResult<Snapshot> {
+pub(crate) async fn command(
+    app: AppHandle,
+    context: AppContext,
+    id: u64,
+    action: Action,
+    operation_id: Option<String>,
+) -> AppResult<Snapshot> {
     require_docker_test_build()?;
     let initial = context.load_state().await;
-    if initial.credentials.vast_api_key.trim().is_empty() { return Err(AppError::Authentication); }
+    if initial.credentials.vast_api_key.trim().is_empty() {
+        return Err(AppError::Authentication);
+    }
     let job = job(&context, &initial.credentials.vast_api_key, id).await?;
     let result = match action {
         Action::Status => Ok(job.snapshot.lock().await.clone()),
@@ -124,11 +203,23 @@ pub(crate) async fn command(app: AppHandle, context: AppContext, id: u64, action
                 snapshot.revision += 1;
                 snapshot.updated_at = now();
                 // A disk error must not undo an accepted stop request.
-                snapshot.persistence_error = save(job.path.clone(), snapshot.clone()).await.is_err();
+                snapshot.persistence_error =
+                    save(job.path.clone(), snapshot.clone()).await.is_err();
             }
             Ok(snapshot.clone())
         }
-        Action::Start | Action::Resume => start(app, context.clone(), job, initial.clone(), id, action, operation_id.as_deref()).await,
+        Action::Start | Action::Resume => {
+            start(
+                app,
+                context.clone(),
+                job,
+                initial.clone(),
+                id,
+                action,
+                operation_id.as_deref(),
+            )
+            .await
+        }
     };
     if context.load_state().await.credentials.vast_api_key != initial.credentials.vast_api_key {
         return Err(AppError::Cancelled);
@@ -138,23 +229,46 @@ pub(crate) async fn command(app: AppHandle, context: AppContext, id: u64, action
 
 fn require_operation(snapshot: &Snapshot, expected: Option<&str>) -> AppResult<()> {
     if snapshot.operation_id.is_empty() || expected != Some(snapshot.operation_id.as_str()) {
-        return Err(AppError::InvalidInput("Docker job changed. Read its current status before stopping or resuming.".into()));
+        return Err(AppError::InvalidInput(
+            "Docker job changed. Read its current status before stopping or resuming.".into(),
+        ));
     }
     Ok(())
 }
 
-async fn start(app: AppHandle, context: AppContext, job: Arc<Job>, initial: PersistedAppState, id: u64, action: Action, expected: Option<&str>) -> AppResult<Snapshot> {
+async fn start(
+    app: AppHandle,
+    context: AppContext,
+    job: Arc<Job>,
+    initial: PersistedAppState,
+    id: u64,
+    action: Action,
+    expected: Option<&str>,
+) -> AppResult<Snapshot> {
     let mut snapshot = job.snapshot.lock().await;
-    if matches!(action, Action::Resume) { require_operation(&snapshot, expected)?; }
-    if job.active.load(Ordering::SeqCst) || (!matches!(action, Action::Resume) && snapshot.status != Status::NotStarted) {
+    if matches!(action, Action::Resume) {
+        require_operation(&snapshot, expected)?;
+    }
+    if job.active.load(Ordering::SeqCst)
+        || (!matches!(action, Action::Resume) && snapshot.status != Status::NotStarted)
+    {
         return Ok(snapshot.clone());
     }
     // No network or filesystem work while holding the shared admission mutex.
-    let mut guard = context.orchestration_guard.try_lock().map_err(|_| AppError::Provisioning("Another machine operation is starting. Try again when it finishes.".into()))?;
+    let mut guard = context.orchestration_guard.try_lock().map_err(|_| {
+        AppError::Provisioning(
+            "Another machine operation is starting. Try again when it finishes.".into(),
+        )
+    })?;
     if *guard || context.is_stream_network_active() {
-        return Err(AppError::Provisioning("Stop the current provisioning or streaming operation before provisioning Docker.".into()));
+        return Err(AppError::Provisioning(
+            "Stop the current provisioning or streaming operation before provisioning Docker."
+                .into(),
+        ));
     }
-    if context.quit_rental_cleanup.load(Ordering::SeqCst) { return Err(AppError::Cancelled); }
+    if context.quit_rental_cleanup.load(Ordering::SeqCst) {
+        return Err(AppError::Cancelled);
+    }
     InstanceLifecycleService::ensure_actions_idle()?;
     InstanceLifecycleService::ensure_not_destroying(id)?;
     *guard = true;
@@ -164,7 +278,9 @@ async fn start(app: AppHandle, context: AppContext, job: Arc<Job>, initial: Pers
     job.stop.store(false, Ordering::SeqCst);
     job.active.store(true, Ordering::SeqCst);
     drop(guard);
-    let lease = Lease { inner: Some((app.clone(), context.clone(), job.clone(), id, epoch)) };
+    let lease = Lease {
+        inner: Some((app.clone(), context.clone(), job.clone(), id, epoch)),
+    };
     let mut next = Snapshot::empty(id);
     next.operation_id = uuid::Uuid::new_v4().to_string();
     next.revision = snapshot.revision + 1;
@@ -181,7 +297,14 @@ async fn start(app: AppHandle, context: AppContext, job: Arc<Job>, initial: Pers
     }
     *snapshot = next.clone();
     drop(snapshot);
-    let run = Run { context, initial, job, instance_id: id, epoch, authorization_lost: AtomicBool::new(false) };
+    let run = Run {
+        context,
+        initial,
+        job,
+        instance_id: id,
+        epoch,
+        authorization_lost: AtomicBool::new(false),
+    };
     tauri::async_runtime::spawn(async move {
         let manager = app.state::<MoonlightManager>();
         let result = std::panic::AssertUnwindSafe(Box::pin(super::run(&run, manager.inner())))
@@ -196,13 +319,17 @@ async fn start(app: AppHandle, context: AppContext, job: Arc<Job>, initial: Pers
 /// a successful paid allocation as a failed rental or cause a replacement allocation.
 pub(crate) async fn after_rental(app: AppHandle, context: AppContext, id: u64, expected_key: &str) {
     let initial = context.load_state().await;
-    if initial.credentials.vast_api_key != expected_key { return; }
+    if initial.credentials.vast_api_key != expected_key {
+        return;
+    }
     let result = match job(&context, expected_key, id).await {
         Ok(job) => start(app, context.clone(), job, initial, id, Action::Start, None).await,
         Err(error) => Err(error),
     };
     if result.is_err() {
-        if context.load_state().await.credentials.vast_api_key != expected_key { return; }
+        if context.load_state().await.credentials.vast_api_key != expected_key {
+            return;
+        }
         if let Ok(job) = job(&context, expected_key, id).await {
             let mut snapshot = job.snapshot.lock().await;
             if !job.active.load(Ordering::SeqCst) && snapshot.status == Status::NotStarted {
@@ -211,11 +338,15 @@ pub(crate) async fn after_rental(app: AppHandle, context: AppContext, id: u64, e
                 snapshot.revision += 1;
                 snapshot.updated_at = now();
                 snapshot.error = Some(JobError { code: "start_failed".into(), message: "The rental was accepted, but provisioning could not start. Resume this rental; do not rent a replacement.".into(), retryable: true });
-                snapshot.persistence_error = save(job.path.clone(), snapshot.clone()).await.is_err();
+                snapshot.persistence_error =
+                    save(job.path.clone(), snapshot.clone()).await.is_err();
             }
         }
         // Do not log provider responses/credentials from admission errors.
-        tracing::warn!(instance_id = id, "Docker rental accepted but provisioning admission failed");
+        tracing::warn!(
+            instance_id = id,
+            "Docker rental accepted but provisioning admission failed"
+        );
     }
 }
 
@@ -233,18 +364,25 @@ impl Run {
         let current = self.context.load_state().await;
         let before = &self.initial.credentials;
         let after = &current.credentials;
-        if before.vast_api_key != after.vast_api_key || before.app_username != after.app_username || before.app_password != after.app_password
-            || self.context.provisioning_epoch.load(Ordering::SeqCst) != self.epoch {
+        if before.vast_api_key != after.vast_api_key
+            || before.app_username != after.app_username
+            || before.app_password != after.app_password
+            || self.context.provisioning_epoch.load(Ordering::SeqCst) != self.epoch
+        {
             self.authorization_lost.store(true, Ordering::SeqCst);
         }
-        if self.authorization_lost.load(Ordering::SeqCst) { return Err(AppError::Cancelled); }
+        if self.authorization_lost.load(Ordering::SeqCst) {
+            return Err(AppError::Cancelled);
+        }
         Ok(())
     }
 
     pub async fn check_boundary(&self) -> AppResult<()> {
         self.check_authorization().await?;
-        if self.job.stop.load(Ordering::SeqCst) || self.context.cancel_requested.load(Ordering::SeqCst)
-            || self.context.quit_rental_cleanup.load(Ordering::SeqCst) {
+        if self.job.stop.load(Ordering::SeqCst)
+            || self.context.cancel_requested.load(Ordering::SeqCst)
+            || self.context.quit_rental_cleanup.load(Ordering::SeqCst)
+        {
             return Err(AppError::Cancelled);
         }
         InstanceLifecycleService::ensure_not_destroying(self.instance_id)
@@ -263,7 +401,11 @@ impl Run {
         Ok(())
     }
 
-    pub async fn stage<T>(&self, stage: ProvisionStage, work: impl Future<Output = AppResult<T>>) -> AppResult<T> {
+    pub async fn stage<T>(
+        &self,
+        stage: ProvisionStage,
+        work: impl Future<Output = AppResult<T>>,
+    ) -> AppResult<T> {
         self.check_boundary().await?;
         self.update(|snapshot| snapshot.stage = Some(stage)).await?;
         let mut work = Box::pin(work);
@@ -272,7 +414,9 @@ impl Run {
         let observe_authorization = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                if self.check_authorization().await.is_err() { break; }
+                if self.check_authorization().await.is_err() {
+                    break;
+                }
             }
         };
         let result = tokio::select! {
@@ -281,7 +425,8 @@ impl Run {
         };
         self.check_authorization().await?;
         let value = result?;
-        self.update(|snapshot| snapshot.completed_stages.push(stage)).await?;
+        self.update(|snapshot| snapshot.completed_stages.push(stage))
+            .await?;
         self.check_boundary().await?;
         Ok(value)
     }
@@ -294,7 +439,11 @@ impl Run {
         let mut snapshot = self.job.snapshot.lock().await;
         snapshot.revision += 1;
         snapshot.updated_at = now();
-        snapshot.status = match &result { Ok(()) => Status::Succeeded, Err(AppError::Cancelled) => Status::Cancelled, Err(_) => Status::Failed };
+        snapshot.status = match &result {
+            Ok(()) => Status::Succeeded,
+            Err(AppError::Cancelled) => Status::Cancelled,
+            Err(_) => Status::Failed,
+        };
         snapshot.error = result.err().map(|error| {
             let frontend = match error {
                 AppError::Api(_) | AppError::Io(_) | AppError::Serialization(_) => FrontendError {
@@ -319,15 +468,21 @@ impl Run {
     }
 }
 
-struct Lease { inner: Option<(AppHandle, AppContext, Arc<Job>, u64, u64)> }
+struct Lease {
+    inner: Option<(AppHandle, AppContext, Arc<Job>, u64, u64)>,
+}
 impl Lease {
     async fn release(mut self) {
-        if let Some(inner) = self.inner.take() { release(inner).await; }
+        if let Some(inner) = self.inner.take() {
+            release(inner).await;
+        }
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() { tauri::async_runtime::spawn(release(inner)); }
+        if let Some(inner) = self.inner.take() {
+            tauri::async_runtime::spawn(release(inner));
+        }
     }
 }
 
@@ -344,7 +499,9 @@ async fn release((app, context, job, id, epoch): (AppHandle, AppContext, Arc<Job
     }
     let pending = {
         let mut guard = context.orchestration_guard.lock().await;
-        if context.provisioning_epoch.load(Ordering::SeqCst) != epoch || context.provisioning_instance_id.load(Ordering::SeqCst) != id {
+        if context.provisioning_epoch.load(Ordering::SeqCst) != epoch
+            || context.provisioning_instance_id.load(Ordering::SeqCst) != id
+        {
             job.active.store(false, Ordering::SeqCst);
             return;
         }
@@ -357,11 +514,19 @@ async fn release((app, context, job, id, epoch): (AppHandle, AppContext, Arc<Job
     // Honor an explicit KVM switch queued by the existing orchestration API.
     if let Some(pending) = pending {
         let result = match pending {
-            OrchestrationStartRequest::SelectedOffer => OrchestrationService::start_play_flow(app, context).await,
-            OrchestrationStartRequest::ExistingInstance(id) => OrchestrationService::start_play_for_existing_instance(app, context, id).await,
-            OrchestrationStartRequest::ApprovedRental(rental) => OrchestrationService::start_approved_rental(app, context, rental).await,
+            OrchestrationStartRequest::SelectedOffer => {
+                OrchestrationService::start_play_flow(app, context).await
+            }
+            OrchestrationStartRequest::ExistingInstance(id) => {
+                OrchestrationService::start_play_for_existing_instance(app, context, id).await
+            }
+            OrchestrationStartRequest::ApprovedRental(rental) => {
+                OrchestrationService::start_approved_rental(app, context, rental).await
+            }
         };
-        if result.is_err() { tracing::warn!("Queued provisioning could not start after Docker stopped"); }
+        if result.is_err() {
+            tracing::warn!("Queued provisioning could not start after Docker stopped");
+        }
     }
 }
 
@@ -382,12 +547,18 @@ mod tests {
         });
         let mut snapshot: Snapshot = serde_json::from_value(old).unwrap();
         assert!(snapshot.status == Status::Succeeded);
-        assert!(!snapshot.completed_stages.contains(&ProvisionStage::InstallCompatibilityRuntime));
-        snapshot.completed_stages.push(ProvisionStage::InstallCompatibilityRuntime);
+        assert!(!snapshot
+            .completed_stages
+            .contains(&ProvisionStage::InstallCompatibilityRuntime));
+        snapshot
+            .completed_stages
+            .push(ProvisionStage::InstallCompatibilityRuntime);
         let saved = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(saved["version"], 1);
         assert_eq!(saved["completedStages"][12], "installCompatibilityRuntime");
         let restored: Snapshot = serde_json::from_value(saved).unwrap();
-        assert!(restored.completed_stages.contains(&ProvisionStage::InstallCompatibilityRuntime));
+        assert!(restored
+            .completed_stages
+            .contains(&ProvisionStage::InstallCompatibilityRuntime));
     }
 }

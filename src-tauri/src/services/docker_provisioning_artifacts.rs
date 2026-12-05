@@ -1,5 +1,8 @@
 //! Pinned rental artifacts and a platform-gated native desktop relay default.
-use std::{env, path::{Path, PathBuf}};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -67,10 +70,12 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
         descriptor.filename = "noland-docker-relay";
         descriptor.sha256 = "c2f6fb490e53399584f9c05862c4252e29a48ababe9c77c14c0720b6f2d6f08f";
     }
-    let artifact = read_descriptor(descriptor,
-        cfg!(all(target_os = "linux", target_arch = "x86_64")) ||
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
-    ).await?;
+    let artifact = read_descriptor(
+        descriptor,
+        cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || cfg!(all(target_os = "macos", target_arch = "aarch64")),
+    )
+    .await?;
     validate_native_executable(&artifact.bytes)?;
     Ok(artifact)
 }
@@ -85,18 +90,32 @@ fn validate_native_executable(bytes: &[u8]) -> AppResult<()> {
 
 fn native_executable_matches(bytes: &[u8], os: &str, arch: &str) -> bool {
     if os == "macos" && matches!(arch, "aarch64" | "x86_64") {
-        let cpu = if arch == "aarch64" { [0x0c, 0x00, 0x00, 0x01] } else { [0x07, 0x00, 0x00, 0x01] };
-        bytes.len() >= 8 && bytes[..4] == [0xcf, 0xfa, 0xed, 0xfe] &&
-            bytes[4..8] == cpu
+        let cpu = if arch == "aarch64" {
+            [0x0c, 0x00, 0x00, 0x01]
+        } else {
+            [0x07, 0x00, 0x00, 0x01]
+        };
+        bytes.len() >= 8 && bytes[..4] == [0xcf, 0xfa, 0xed, 0xfe] && bytes[4..8] == cpu
     } else if os == "linux" && matches!(arch, "x86_64" | "aarch64") {
         let machine = if arch == "x86_64" { [62, 0] } else { [183, 0] };
-        bytes.len() >= 20 && &bytes[..4] == b"\x7fELF" &&
-            bytes[4] == 2 && bytes[5] == 1 && bytes[18..20] == machine
+        bytes.len() >= 20
+            && &bytes[..4] == b"\x7fELF"
+            && bytes[4] == 2
+            && bytes[5] == 1
+            && bytes[18..20] == machine
     } else if os == "windows" && matches!(arch, "x86_64" | "aarch64") {
-        if bytes.len() < 64 || &bytes[..2] != b"MZ" { return false; }
+        if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+            return false;
+        }
         let pe = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
-        let Some(header) = bytes.get(pe..).and_then(|tail| tail.get(..6)) else { return false; };
-        let machine = if arch == "x86_64" { [0x64, 0x86] } else { [0x64, 0xaa] };
+        let Some(header) = bytes.get(pe..).and_then(|tail| tail.get(..6)) else {
+            return false;
+        };
+        let machine = if arch == "x86_64" {
+            [0x64, 0x86]
+        } else {
+            [0x64, 0xaa]
+        };
         &header[..4] == b"PE\0\0" && header[4..6] == machine
     } else {
         false
@@ -148,22 +167,33 @@ async fn read_descriptor(descriptor: Descriptor, allow_default: bool) -> AppResu
     // fresh development checkouts. Verify compiled pins, not SHA256SUMS.
     // Release binaries must only use bundled resources or explicit overrides.
     #[cfg(debug_assertions)]
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../streaming-images/vast-docker/artifacts")
-        .join(descriptor.directory)
-        .join(descriptor.filename));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../streaming-images/vast-docker/artifacts")
+            .join(descriptor.directory)
+            .join(descriptor.filename),
+    );
 
     // main.rs initializes this from Tauri's platform-specific resource resolver.
     // Use that exact directory, not an ancestor/cwd scan or a downloaded manifest.
     if let Some(root) = env::var_os("NOLAND_TAURI_RESOURCE_DIR") {
         let root = PathBuf::from(root);
         if !root.is_absolute() {
-            return Err(failure("The Tauri resource directory must be absolute.".into()));
+            return Err(failure(
+                "The Tauri resource directory must be absolute.".into(),
+            ));
         }
-        candidates.push(root.join("streaming-artifacts").join(descriptor.directory).join(descriptor.filename));
+        candidates.push(
+            root.join("streaming-artifacts")
+                .join(descriptor.directory)
+                .join(descriptor.filename),
+        );
         // Tauri's array resource layout for explicit ../ source files.
-        candidates.push(root.join("_up_/streaming-images/vast-docker/artifacts")
-            .join(descriptor.directory).join(descriptor.filename));
+        candidates.push(
+            root.join("_up_/streaming-images/vast-docker/artifacts")
+                .join(descriptor.directory)
+                .join(descriptor.filename),
+        );
     }
 
     for path in &candidates {
@@ -173,7 +203,11 @@ async fn read_descriptor(descriptor: Descriptor, allow_default: bool) -> AppResu
             Err(error) => return Err(file_error("inspect", path, descriptor.label, error)),
         }
     }
-    let searched = candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+    let searched = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(failure(format!(
         "Pinned {} is unavailable. Searched: {}. Stage the approved artifact described in streaming-images/vast-docker/provisioning-artifacts.md, or explicitly set both {} and {}. No download or unpinned fallback is permitted.",
         descriptor.label,
@@ -185,23 +219,35 @@ async fn read_descriptor(descriptor: Descriptor, allow_default: bool) -> AppResu
 
 async fn read_verified(path: &Path, pin: &str, label: &str) -> AppResult<Artifact> {
     // Check before opening so an accidental FIFO/device selection is rejected.
-    let metadata = tokio::fs::metadata(path).await
+    let metadata = tokio::fs::metadata(path)
+        .await
         .map_err(|error| file_error("inspect", path, label, error))?;
     if !metadata.is_file() {
-        return Err(failure(format!("The {label} at {} is not a regular file.", path.display())));
+        return Err(failure(format!(
+            "The {label} at {} is not a regular file.",
+            path.display()
+        )));
     }
-    let file = tokio::fs::File::open(path).await
+    let file = tokio::fs::File::open(path)
+        .await
         .map_err(|error| file_error("open", path, label, error))?;
-    let metadata = file.metadata().await
+    let metadata = file
+        .metadata()
+        .await
         .map_err(|error| file_error("inspect opened file", path, label, error))?;
     if !metadata.is_file() {
-        return Err(failure(format!("The {label} at {} is not a regular file.", path.display())));
+        return Err(failure(format!(
+            "The {label} at {} is not a regular file.",
+            path.display()
+        )));
     }
     if metadata.len() == 0 || metadata.len() > MAX_ARTIFACT_BYTES {
         return Err(invalid_size(path, label));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_ARTIFACT_BYTES + 1).read_to_end(&mut bytes).await
+    file.take(MAX_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
         .map_err(|error| file_error("read", path, label, error))?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_ARTIFACT_BYTES {
         return Err(invalid_size(path, label));
@@ -218,15 +264,23 @@ async fn read_verified(path: &Path, pin: &str, label: &str) -> AppResult<Artifac
 }
 
 fn invalid_pin(variable: &str) -> AppError {
-    failure(format!("{variable} must contain exactly 64 ASCII hexadecimal characters (no whitespace)."))
+    failure(format!(
+        "{variable} must contain exactly 64 ASCII hexadecimal characters (no whitespace)."
+    ))
 }
 
 fn invalid_size(path: &Path, label: &str) -> AppError {
-    failure(format!("The {label} at {} must be nonempty and at most {MAX_ARTIFACT_BYTES} bytes.", path.display()))
+    failure(format!(
+        "The {label} at {} must be nonempty and at most {MAX_ARTIFACT_BYTES} bytes.",
+        path.display()
+    ))
 }
 
 fn file_error(action: &str, path: &Path, label: &str, error: std::io::Error) -> AppError {
-    failure(format!("Could not {action} {label} at {}: {error}", path.display()))
+    failure(format!(
+        "Could not {action} {label} at {}: {error}",
+        path.display()
+    ))
 }
 
 fn failure(message: String) -> AppError {
@@ -237,8 +291,10 @@ fn failure(message: String) -> AppError {
 mod tests {
     use super::*;
 
-    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"),
-              all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     #[tokio::test]
     async fn included_desktop_relay_is_resolved_and_native() {
         let artifact = read_desktop_relay().await.unwrap();

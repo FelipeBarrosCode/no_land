@@ -60,6 +60,9 @@ test('busy provisioning offers destruction only for a native-confirmed rental ID
     './ModalFrame': { ModalFrame: 'ModalFrame' },
     '../../lib/i18n': { translate: (key, params) => `${key} ${params?.instanceId ?? ''}`, translateSource: (text) => text, useLocalization: () => ({ t: (key) => key }) },
     '../../lib/provisioningEstimates': { getProvisioningModalEstimate: () => null },
+    '../../lib/storageDeletionProgress': compile(read('src/lib/storageDeletionProgress.ts'), {
+      './i18n': { translate: (key) => key },
+    }),
   });
   function button(instanceId) {
     const tree = BlockingLoaderOverlay({ action: { key: 'provisioning.flow', label: 'Working', startedAt: 0, mode: 'indeterminate', instanceId },
@@ -412,14 +415,14 @@ test('Docker startup waits for the owned container and provider SSH metadata', (
   assert.equal(dockerStartupState(rental), 'available');
 });
 
-test('Docker export shows unmapped apps and submits available apps using fast backups', async () => {
+test('Docker export shows unmapped apps and submits only available apps through fresh browsing', async () => {
   const entries = [
     { path: '/apps/desktop:game', parentPath: '/', name: 'Game', isDir: false },
     { path: '/apps/desktop:firefox', parentPath: '/', name: 'Firefox', isDir: false,
       uploadUnavailableReason: 'Installation paths need mapping' },
   ];
   let index = 0;
-  const states = [entries, false, ['/apps/desktop:game'], {}, null];
+  const states = [false, ['/apps/desktop:game'], {}, null];
   const { SharedStorageExportModal } = compile(read('src/features/shared-storage-manager/SharedStorageExportModal.tsx'), {
     react: {
       useState: () => [states[index++], () => {}],
@@ -430,6 +433,12 @@ test('Docker export shows unmapped apps and submits available apps using fast ba
     '../../components/ui/Button': { Button: 'button' },
     '../../components/ui/ModalFrame': { ModalFrame: 'modal', ModalBody: 'body' },
     '../../components/ui/BlockingLoaderOverlay': { BlockingLoaderOverlay: 'loader' },
+    './StorageDeleteAction': { StorageDeleteAction: 'delete-action' },
+    './StorageBrowseStatus': { StorageBrowseStatus: 'browse-status' },
+    './useStorageBrowse': { useStorageBrowse: () => ({
+      entries, snapshot: { scope: 'docker', freshness: 'fresh' },
+      refreshing: false, preparingHelper: false, error: null, reload() {}, prepareHelper() {},
+    }) },
   });
   const calls = [];
   const tree = SharedStorageExportModal({
@@ -451,9 +460,10 @@ test('Docker export shows unmapped apps and submits available apps using fast ba
   assert.equal(checkboxes.find((node) => node.props['aria-label'] === 'Firefox').props.disabled, true);
   assert.equal(nodes.some((node) => node.type === 'select'), false);
   const submit = nodes.find((node) => node.type === 'button' &&
-    node.props.loadingText === 'generated.639e45361badf069');
+    node.props.loadingText === 'storage.games.upload…');
+  assert.equal(submit.props.disabled, false);
   await submit.props.onClick();
-  assert.equal(calls[0][1], 'fast');
+  assert.equal(calls[0].length, 1);
   assert.deepEqual(Array.from(calls[0][0]), ['/apps/desktop:game']);
 });
 

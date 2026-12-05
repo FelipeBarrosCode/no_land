@@ -7,6 +7,7 @@ import { appQuitDialogReady, cancelAppQuit, confirmAppExit as exitApp, takeAppQu
 import { mcpStatus } from "../lib/mcp";
 import { BlockingLoaderOverlay } from "../components/ui/BlockingLoaderOverlay";
 import { HashRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { CloudStorageActivity } from "../features/shared-storage-manager/CloudStorageActivity";
 import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ModalBody, ModalFrame } from "../components/ui/ModalFrame";
@@ -52,7 +53,7 @@ function RootRoute() {
     (state) => state.instanceActionRunning,
   );
 
-  const blockingAction = useAppStore((state) => state.blockingAction);
+  const blockingAction = useAppStore((state) => state.blockingAction ?? state.backgroundStorageAction);
   const runOnboarding = useAppStore((state) => state.runOnboarding);
   const vastWalletSummary = useAppStore((state) => state.vastWalletSummary);
   const refreshVastWalletSummary = useAppStore(
@@ -1024,24 +1025,7 @@ export function App() {
         />
       )}
 
-      {!isBlocking && blockingAction &&
-        (blockingAction.key === "instance.storage.sync" ||
-          blockingAction.key === "instance.storage.export" ||
-          blockingAction.key === "instance.files.upload") && (
-        <div className="pointer-events-none fixed bottom-4 right-4 z-[105] w-[min(24rem,calc(100vw-2rem))]">
-          <BlockingLoaderOverlay
-            action={blockingAction}
-            inline
-            className="pointer-events-auto p-4"
-            onDestroyWithoutBackup={(id) => destroyInstance(id, true)}
-            onCancel={
-              blockingAction.instanceId != null
-                ? () => void cancelSharedStorageOperation(blockingAction.instanceId as number)
-                : undefined
-            }
-          />
-        </div>
-      )}
+      <CloudStorageActivity />
 
       <FeedbackProgramEntry onboardingComplete={appState?.onboardingCompleted === true} />
       <McpApprovals />

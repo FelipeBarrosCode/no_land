@@ -81,9 +81,13 @@ pub fn create_or_reuse_stream_window<R: Runtime>(
         let _ = window.set_title(title);
         // GTK must map the window before Wayland exposes its native surface.
         #[cfg(target_os = "linux")]
-        window.show().map_err(|error| MoonlightError::Native(error.to_string()))?;
+        window
+            .show()
+            .map_err(|error| MoonlightError::Native(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
-        window.hide().map_err(|error| MoonlightError::Native(error.to_string()))?;
+        window
+            .hide()
+            .map_err(|error| MoonlightError::Native(error.to_string()))?;
         return Ok(window);
     }
 
@@ -142,7 +146,9 @@ fn track_linux_surface_size<R: Runtime>(window: &Window<R>) {
                     // inner_size during dispatch may still return the old one.
                     let size = match event {
                         tauri::WindowEvent::Resized(size) => size,
-                        tauri::WindowEvent::ScaleFactorChanged { new_inner_size, .. } => new_inner_size,
+                        tauri::WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
+                            new_inner_size
+                        }
                         _ => unreachable!(),
                     };
                     surface.width = size.width;
@@ -192,9 +198,9 @@ fn track_linux_surface_size<R: Runtime>(window: &Window<R>) {
 fn linux_surface_visible(window: &gtk::ApplicationWindow) -> bool {
     use gtk::prelude::*;
     window.is_mapped()
-        && !window.window().is_some_and(|window| {
-            window.state().contains(gtk::gdk::WindowState::ICONIFIED)
-        })
+        && !window
+            .window()
+            .is_some_and(|window| window.state().contains(gtk::gdk::WindowState::ICONIFIED))
 }
 
 #[cfg(target_os = "linux")]
@@ -311,11 +317,15 @@ pub fn stream_window_surface_descriptor<R: Runtime>(
         .map_err(|error| MoonlightError::Native(error.to_string()))? as f32;
     let raw_window = window
         .window_handle()
-        .map_err(|error| MoonlightError::Native(format!("stream window surface unavailable: {error}")))?
+        .map_err(|error| {
+            MoonlightError::Native(format!("stream window surface unavailable: {error}"))
+        })?
         .as_raw();
     let raw_display = window
         .display_handle()
-        .map_err(|error| MoonlightError::Native(format!("stream display handle unavailable: {error}")))?
+        .map_err(|error| {
+            MoonlightError::Native(format!("stream display handle unavailable: {error}"))
+        })?
         .as_raw();
 
     surface_descriptor_from_raw_handles(

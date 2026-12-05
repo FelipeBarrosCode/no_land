@@ -48,19 +48,30 @@ fn text(stats: &RuntimeStatistics, probe: Option<&serde_json::Value>) -> String 
         format!("decoded {}", number(p.decoded_fps))
     };
     let timing = if cfg!(target_os = "macos") {
-        format!("Display delay {} ms · decode/queue timing N/A", number(p.display_delay_ms))
+        format!(
+            "Display delay {} ms · decode/queue timing N/A",
+            number(p.display_delay_ms)
+        )
     } else {
-        format!("Decode {} ms · render queue {} ms", number(p.decode_ms), number(p.render_queue_ms))
+        format!(
+            "Decode {} ms · render queue {} ms",
+            number(p.decode_ms),
+            number(p.render_queue_ms)
+        )
     };
-    let host = p.host_processing_ms.map(|v| format!("{v:.1} ms"))
+    let host = p
+        .host_processing_ms
+        .map(|v| format!("{v:.1} ms"))
         .unwrap_or_else(|| "not reported".into());
     let network = if let Some((instance, generation)) = stats.docker_relay {
         let relay = crate::services::docker_stream_transport::diagnostics(instance, generation);
         relay_network_text(relay.as_ref())
     } else {
-        format!("Stream RTT {} ms · RTT variation {} ms",
+        format!(
+            "Stream RTT {} ms · RTT variation {} ms",
             number(stats.estimated_rtt_ms.map(f64::from)),
-            number(stats.estimated_rtt_variance_ms.map(f64::from)))
+            number(stats.estimated_rtt_variance_ms.map(f64::from))
+        )
     };
     let mut result = format!(
         "NO LAND · STREAM STATISTICS\n{} × {} · {} · target {} FPS\nFPS incoming {:.1} · {} · submitted {:.1}\nVideo {:.2} Mbps (encoded payload)\n{}\nHost {} · reassembly {} ms\n{}\nPredecode gaps {:.2}% · local drops {} total\nFEC recovered {} packets · failed {} blocks / tick\nQueues core {} · decode {} · render {}\nPacing {} · packet {} B",
@@ -116,14 +127,16 @@ fn text(stats: &RuntimeStatistics, probe: Option<&serde_json::Value>) -> String 
 fn relay_network_text(
     relay: Option<&crate::services::docker_stream_transport::RelaySessionDiagnostics>,
 ) -> String {
-    let fresh = relay.filter(|r| r.running && r.issue.is_none()
-        && r.sample_age_ms.is_some_and(|age| age < 5000))
+    let fresh = relay
+        .filter(|r| r.running && r.issue.is_none() && r.sample_age_ms.is_some_and(|age| age < 5000))
         .and_then(|r| r.snapshot.as_ref())
         .filter(|s| s.state == noland_network_contracts::docker_stream::DockerRelayState::Active);
     match fresh {
-        Some(s) => format!("QUIC RTT {} ms · sampled RTT change {} ms",
+        Some(s) => format!(
+            "QUIC RTT {} ms · sampled RTT change {} ms",
             number(s.rtt_us.map(|us| us as f64 / 1000.0)),
-            number(s.sampled_rtt_change_us.map(|us| us as f64 / 1000.0))),
+            number(s.sampled_rtt_change_us.map(|us| us as f64 / 1000.0))
+        ),
         None => "QUIC RTT unavailable (relay sample missing or stale)".into(),
     }
 }
@@ -168,7 +181,8 @@ pub fn start(app: AppHandle, enabled: Arc<Mutex<Option<(String, bool)>>>) {
                 let _ = app
                     .state::<crate::moonlight::composition::MoonlightManager>()
                     .runtime
-                    .set_overlay_text(content).await;
+                    .set_overlay_text(content)
+                    .await;
                 continue;
             }
 
@@ -199,7 +213,8 @@ async fn clear_composited_text(app: &AppHandle) {
     let _ = app
         .state::<crate::moonlight::composition::MoonlightManager>()
         .runtime
-        .set_overlay_text(String::new()).await;
+        .set_overlay_text(String::new())
+        .await;
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -238,15 +253,21 @@ mod tests {
         use crate::services::docker_stream_transport::RelaySessionDiagnostics;
         use noland_network_contracts::docker_stream::{DockerRelaySnapshot, DockerRelayState};
         let mut relay = RelaySessionDiagnostics {
-            generation: uuid::Uuid::new_v4(), running: true,
-            sample_age_ms: Some(100), issue: None,
+            generation: uuid::Uuid::new_v4(),
+            running: true,
+            sample_age_ms: Some(100),
+            issue: None,
             snapshot: Some(DockerRelaySnapshot {
-                state: DockerRelayState::Active, rtt_us: Some(12500),
-                sampled_rtt_change_us: Some(1500), ..Default::default()
+                state: DockerRelayState::Active,
+                rtt_us: Some(12500),
+                sampled_rtt_change_us: Some(1500),
+                ..Default::default()
             }),
         };
-        assert_eq!(relay_network_text(Some(&relay)),
-            "QUIC RTT 12.5 ms · sampled RTT change 1.5 ms");
+        assert_eq!(
+            relay_network_text(Some(&relay)),
+            "QUIC RTT 12.5 ms · sampled RTT change 1.5 ms"
+        );
         relay.sample_age_ms = Some(5000);
         assert!(relay_network_text(Some(&relay)).contains("unavailable"));
         relay.sample_age_ms = Some(0);

@@ -719,9 +719,10 @@ fn resolve_remote_mode(configured: RemoteStreamMode, path_kind: PathKind) -> Rem
     }
 
     match path_kind {
-        PathKind::DockerQuic | PathKind::Tunnel | PathKind::PrivateUnverified | PathKind::RemoteDirect => {
-            RemoteStreamMode::ForceRemote
-        }
+        PathKind::DockerQuic
+        | PathKind::Tunnel
+        | PathKind::PrivateUnverified
+        | PathKind::RemoteDirect => RemoteStreamMode::ForceRemote,
         PathKind::LocalDirect => RemoteStreamMode::ForceLocal,
         PathKind::Unknown => RemoteStreamMode::Auto,
     }
@@ -729,7 +730,9 @@ fn resolve_remote_mode(configured: RemoteStreamMode, path_kind: PathKind) -> Rem
 
 fn initial_candidate(path_kind: PathKind, mtu_hint: Option<u32>) -> u16 {
     match path_kind {
-        PathKind::DockerQuic => noland_network_contracts::docker_stream::DOCKER_GAMESTREAM_PACKET_CEILING,
+        PathKind::DockerQuic => {
+            noland_network_contracts::docker_stream::DOCKER_GAMESTREAM_PACKET_CEILING
+        }
         PathKind::LocalDirect => match mtu_hint {
             Some(mtu) if mtu >= 1500 => 1392,
             Some(mtu) if mtu >= 1400 => 1280,

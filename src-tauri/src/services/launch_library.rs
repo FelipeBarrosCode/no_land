@@ -113,7 +113,8 @@ pub(crate) async fn load_launch_entries(
             warn!(%error, "Optional runtime library unavailable; keeping native/Steam routes")
         }
     }
-    let catalog = SharedStorageManager::list_agent_catalog_records(context, remote, target_user).await;
+    let catalog =
+        SharedStorageManager::list_agent_catalog_records(context, remote, target_user).await;
     Ok(merge_with_cloud_catalog(instance_id, local, catalog))
 }
 
@@ -407,7 +408,10 @@ async fn verify_entry_launch_target(
         "python3 - {route} {target} {executable} {steam_dir} <<'PY'\n{LAUNCH_TARGET_PROBE}\nPY",
         target = shell_quote(&target),
         executable = shell_quote(entry.canonical_executable.as_deref().unwrap_or_default()),
-        steam_dir = shell_quote(&steam_install_dir_hint(entry, entry.steam_app_id.unwrap_or(0))),
+        steam_dir = shell_quote(&steam_install_dir_hint(
+            entry,
+            entry.steam_app_id.unwrap_or(0)
+        )),
     );
     let output = run_remote_user_script(
         remote,
@@ -1252,8 +1256,11 @@ mod tests {
             icon_path: None,
         }];
         let (empty, local_only) = merge_with_cloud_catalog(1, local.clone(), Ok(vec![]));
-        let (failed, failed_local) =
-            merge_with_cloud_catalog(1, local, Err(AppError::Timeout("catalogue timed out".into())));
+        let (failed, failed_local) = merge_with_cloud_catalog(
+            1,
+            local,
+            Err(AppError::Timeout("catalogue timed out".into())),
+        );
         assert_eq!(empty, LaunchCloudCatalogState::Empty);
         assert_eq!(failed, LaunchCloudCatalogState::Failed);
         assert_eq!(local_only[0].item, failed_local[0].item);
@@ -1272,7 +1279,7 @@ mod tests {
             Some(LaunchTargetState::Missing)
         );
         for (code, output) in [
-            (1, ""), // sudo or script failure
+            (1, ""),   // sudo or script failure
             (127, ""), // missing interpreter
             (255, ""), // SSH failure
             (1, "noland-target:missing"),

@@ -29,6 +29,7 @@ noland-rclone-adapter = { path = "../state-agent/crates/noland-rclone-adapter" }
 noland-crypto = { path = "../state-agent/crates/noland-crypto" }
 noland-state-core = { path = "../state-agent/crates/noland-state-core" }
 zstd = "0.14.3"
+noland-storage = { path = "../state-agent/crates/noland-storage" }
 arboard = { version = "3.4", default-features = false }
 async-trait = "0.1.83"
 aes = "0.8.4"
@@ -37,14 +38,6 @@ chrono = { version = "0.4.38", features = ["serde"] }
 crossbeam-channel = "0.5.13"
 dirs = "5.0.1"
 futures-util = "0.3"
-keyring = {
-    version = "3.6.1",
-    features = [
-        "apple-native",
-        "windows-native",
-        "linux-native-sync-persistent",
-    ],
-}
 parking_lot = "0.12.3"
 portable-pty = "0.9.0"
 rand_core = "0.6.4"
@@ -85,6 +78,10 @@ x509-parser = "0.16.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18.2"
+
+[dependencies.keyring]
+version = "3.6.1"
+features = ["apple-native", "windows-native", "linux-native-sync-persistent"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

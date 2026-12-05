@@ -111,8 +111,10 @@ pub async fn get_instance_connection_status(
             updated_at: server.network.updated_at.clone(),
             ..InstanceNetworkState::default()
         };
-        network.direct.availability = noland_network_contracts::state::PathAvailability::Unavailable;
-        network.cloudflare_turn.availability = noland_network_contracts::state::PathAvailability::Unavailable;
+        network.direct.availability =
+            noland_network_contracts::state::PathAvailability::Unavailable;
+        network.cloudflare_turn.availability =
+            noland_network_contracts::state::PathAvailability::Unavailable;
         return Ok(InstanceConnectionStatusResponse {
             instance_id,
             network,
@@ -121,7 +123,11 @@ pub async fn get_instance_connection_status(
             docker_relay: super::docker_play_diagnostics(instance_id),
         });
     }
-    require_kvm_backend(server.execution_backend, instance_id, "VM connection status")?;
+    require_kvm_backend(
+        server.execution_backend,
+        instance_id,
+        "VM connection status",
+    )?;
     let turn_credentials_available = tokio::task::spawn_blocking(cloudflare_turn::load_secret)
         .await
         .map_err(|error| AppError::State(format!("Secure storage task failed: {error}")))??
@@ -142,10 +148,16 @@ pub async fn repair_instance_connection(
     context: State<'_, AppContext>,
 ) -> Result<InstanceConnectionStatusResponse, FrontendError> {
     let state = context.load_state().await;
-    let server = state.provisioned_servers.iter()
+    let server = state
+        .provisioned_servers
+        .iter()
         .find(|server| server.instance_id == instance_id)
         .ok_or_else(|| AppError::NotFound(format!("Instance {instance_id} is not provisioned")))?;
-    require_kvm_backend(server.execution_backend, instance_id, "VM connection repair")?;
+    require_kvm_backend(
+        server.execution_backend,
+        instance_id,
+        "VM connection repair",
+    )?;
     let remote = super::build_remote_exec_for_instance(context.inner(), instance_id).await?;
     NetworkAgentProvisioner::ensure(&remote, instance_id).await?;
     let network = ConnectionManager::repair(context.inner(), instance_id).await?;
@@ -170,12 +182,21 @@ pub async fn set_instance_connection_preference(
     context: State<'_, AppContext>,
 ) -> Result<InstanceConnectionStatusResponse, FrontendError> {
     let current = context.load_state().await;
-    let server = current.provisioned_servers.iter()
+    let server = current
+        .provisioned_servers
+        .iter()
         .find(|server| server.instance_id == payload.instance_id)
-        .ok_or_else(|| AppError::NotFound(format!(
-            "Instance {} is not provisioned", payload.instance_id,
-        )))?;
-    require_kvm_backend(server.execution_backend, payload.instance_id, "VM connection switching")?;
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Instance {} is not provisioned",
+                payload.instance_id,
+            ))
+        })?;
+    require_kvm_backend(
+        server.execution_backend,
+        payload.instance_id,
+        "VM connection switching",
+    )?;
     if payload.preference == ConnectionPreference::CloudflareTurn {
         if !current.cloudflare_turn.enabled {
             return Err(AppError::InvalidInput(
@@ -347,8 +368,8 @@ pub async fn save_cloudflare_turn_settings(
             for server in &mut state.provisioned_servers {
                 server.network.client_revision = server.network.client_revision.saturating_add(1);
                 server.network.updated_at = Some(validated_at.clone());
-                let instance_turn_enabled = enabled
-                    && server.execution_backend == Some(ExecutionBackend::Kvm);
+                let instance_turn_enabled =
+                    enabled && server.execution_backend == Some(ExecutionBackend::Kvm);
                 server.network.cloudflare_turn.enabled = instance_turn_enabled;
                 server.network.cloudflare_turn.credential_ref =
                     instance_turn_enabled.then(|| cloudflare_turn::credential_ref().to_string());
@@ -356,7 +377,9 @@ pub async fn save_cloudflare_turn_settings(
                     server.network.cloudflare_turn.availability =
                         noland_network_contracts::state::PathAvailability::Unavailable;
                 }
-                if !instance_turn_enabled && server.network.preference == ConnectionPreference::CloudflareTurn {
+                if !instance_turn_enabled
+                    && server.network.preference == ConnectionPreference::CloudflareTurn
+                {
                     server.network.preference = ConnectionPreference::Auto;
                 }
             }

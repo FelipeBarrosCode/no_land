@@ -246,12 +246,14 @@ pub fn import(store: &Store, request: ImportRequest) -> Result<LocalRuntimeBindi
         portable: request.portable,
     };
     validate(value.validate())?;
-    let app = App {
+    let mut app = App {
         id: id.clone(),
         name: value.portable.display_name.clone(),
         file,
         profile: value.portable.runtime.profile.clone(),
         appimage: value.portable.artifact_kind == ArtifactKind::Appimage,
+        writable_app: false,
+        writable_paths: Vec::new(),
     };
     let _lock = store.lock()?;
     let app_path = store.data.join("apps").join(format!("{id}.json"));
@@ -261,6 +263,8 @@ pub fn import(store: &Store, request: ImportRequest) -> Result<LocalRuntimeBindi
             existing.file == app.file && existing.appimage == app.appimage,
             "REGISTRATION_CONFLICT: existing application has a different executable"
         );
+        app.writable_app = existing.writable_app;
+        app.writable_paths = existing.writable_paths;
     }
     if let Some(existing) = binding(store, &id)? {
         anyhow::ensure!(

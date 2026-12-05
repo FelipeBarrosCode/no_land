@@ -57,7 +57,6 @@ impl ReqwestGameStreamHttpClient {
         Ok(())
     }
 
-
     async fn https_client_for_request(
         &self,
         request: &GameStreamRequest,
@@ -81,21 +80,28 @@ impl ReqwestGameStreamHttpClient {
                     "private key is missing for the persisted Moonlight identity".to_string(),
                 )
             })?;
-        let private_key = PrivateKeyDer::from_pem_slice(&private_key_bytes.0)
-            .map_err(|_| MoonlightError::IdentityInvalid("invalid client private key PEM".into()))?;
+        let private_key = PrivateKeyDer::from_pem_slice(&private_key_bytes.0).map_err(|_| {
+            MoonlightError::IdentityInvalid("invalid client private key PEM".into())
+        })?;
         let chain = CertificateDer::pem_slice_iter(identity.certificate_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| MoonlightError::IdentityInvalid("invalid client certificate PEM".into()))?;
+            .map_err(|_| {
+                MoonlightError::IdentityInvalid("invalid client certificate PEM".into())
+            })?;
         let verifier = PairedLeafVerifier::new(pinned)?;
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
-        .map_err(|error| MoonlightError::Persistence(format!("GameStream TLS configuration: {error}")))?
+        .map_err(|error| {
+            MoonlightError::Persistence(format!("GameStream TLS configuration: {error}"))
+        })?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(chain, private_key)
-        .map_err(|error| MoonlightError::IdentityInvalid(format!("GameStream client identity: {error}")))?;
+        .map_err(|error| {
+            MoonlightError::IdentityInvalid(format!("GameStream client identity: {error}"))
+        })?;
 
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -140,10 +146,7 @@ impl GameStreamHttpClient for ReqwestGameStreamHttpClient {
             .await
             .map_err(safe_http_error)?;
 
-        let body = response
-            .text()
-            .await
-            .map_err(safe_http_error)?;
+        let body = response.text().await.map_err(safe_http_error)?;
 
         Ok(GameStreamResponse { body })
     }
@@ -168,17 +171,23 @@ impl PairedLeafVerifier {
         // Pairing persists the hash of the PEM text, not the decoded DER.
         let hash = hex::encode(Sha256::digest(pinned.certificate_pem.as_bytes()));
         if !hash.eq_ignore_ascii_case(&pinned.sha256_hex) {
-            return Err(MoonlightError::Validation("paired certificate hash mismatch".into()));
+            return Err(MoonlightError::Validation(
+                "paired certificate hash mismatch".into(),
+            ));
         }
         let (remaining, pem) = parse_x509_pem(pinned.certificate_pem.as_bytes())
             .map_err(|_| MoonlightError::Validation("invalid paired certificate PEM".into()))?;
         if pem.label != "CERTIFICATE" || !remaining.iter().all(u8::is_ascii_whitespace) {
-            return Err(MoonlightError::Validation("expected one paired leaf certificate".into()));
+            return Err(MoonlightError::Validation(
+                "expected one paired leaf certificate".into(),
+            ));
         }
         let (remaining, _) = parse_x509_certificate(&pem.contents)
             .map_err(|_| MoonlightError::Validation("invalid paired certificate DER".into()))?;
         if !remaining.is_empty() {
-            return Err(MoonlightError::Validation("trailing paired certificate data".into()));
+            return Err(MoonlightError::Validation(
+                "trailing paired certificate data".into(),
+            ));
         }
         Ok(Self {
             leaf: CertificateDer::from(pem.contents),
@@ -199,15 +208,19 @@ impl ServerCertVerifier for PairedLeafVerifier {
         // Pairing explicitly trusts this leaf, not its issuer or CN/SAN. The
         // transport address may be a relay; handshake signatures prove key ownership.
         if end_entity != &self.leaf {
-            return Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure));
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
         }
         let (_, certificate) = parse_x509_certificate(end_entity.as_ref())
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        let seconds = i64::try_from(now.as_secs())
-            .map_err(|_| rustls::Error::FailedToGetCurrentTime)?;
+        let seconds =
+            i64::try_from(now.as_secs()).map_err(|_| rustls::Error::FailedToGetCurrentTime)?;
         let validity = certificate.validity();
         if seconds < validity.not_before.timestamp() {
-            return Err(rustls::Error::InvalidCertificate(CertificateError::NotValidYet));
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidYet,
+            ));
         }
         if seconds > validity.not_after.timestamp() {
             return Err(rustls::Error::InvalidCertificate(CertificateError::Expired));
@@ -257,9 +270,15 @@ fn safe_http_error(error: reqwest::Error) -> MoonlightError {
         if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
             // Debug/Display of arbitrary errors may contain peer-controlled text.
             let detail = match tls {
-                rustls::Error::InvalidCertificate(CertificateError::Expired) => "certificate expired",
-                rustls::Error::InvalidCertificate(CertificateError::NotValidYet) => "certificate not yet valid",
-                rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure) => "paired certificate mismatch",
+                rustls::Error::InvalidCertificate(CertificateError::Expired) => {
+                    "certificate expired"
+                }
+                rustls::Error::InvalidCertificate(CertificateError::NotValidYet) => {
+                    "certificate not yet valid"
+                }
+                rustls::Error::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure,
+                ) => "paired certificate mismatch",
                 rustls::Error::InvalidCertificate(_) => "invalid certificate or signature",
                 _ => "TLS handshake failure",
             };
@@ -283,16 +302,22 @@ mod tests {
     fn paired_leaf() -> (PinnedCertificate, CertificateDer<'static>, rcgen::KeyPair) {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
-        params.distinguished_name.push(rcgen::DnType::CommonName, "Sunshine Gamestream Host");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Sunshine Gamestream Host");
         params.not_before = rcgen::date_time_ymd(2025, 1, 1);
         params.not_after = rcgen::date_time_ymd(2030, 1, 1);
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap();
         let pem = cert.pem();
-        (PinnedCertificate {
-            sha256_hex: hex::encode(Sha256::digest(pem.as_bytes())),
-            certificate_pem: pem,
-        }, cert.der().clone(), key)
+        (
+            PinnedCertificate {
+                sha256_hex: hex::encode(Sha256::digest(pem.as_bytes())),
+                certificate_pem: pem,
+            },
+            cert.der().clone(),
+            key,
+        )
     }
 
     #[test]
@@ -302,16 +327,41 @@ mod tests {
         assert!(cert.extensions().is_empty());
         let verifier = PairedLeafVerifier::new(&pin).unwrap();
         let server_name = ServerName::try_from("127.0.0.1").unwrap();
-        verifier.verify_server_cert(&leaf, &[], &server_name, &[],
-            UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000))).unwrap();
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions().unwrap()
-            .dangerous().with_custom_certificate_verifier(Arc::new(verifier))
-            .with_client_auth_cert(vec![leaf], PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap()).unwrap();
+        verifier
+            .verify_server_cert(
+                &leaf,
+                &[],
+                &server_name,
+                &[],
+                UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000)),
+            )
+            .unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_auth_cert(
+            vec![leaf],
+            PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
         assert!(tls.client_auth_cert_resolver.has_certs());
-        let client = reqwest::Client::builder().no_proxy()
-            .redirect(reqwest::redirect::Policy::none()).use_preconfigured_tls(tls).build().unwrap();
-        let request = client.get(format!("https://{}:47984/serverinfo", request_url_host("127.0.0.1"))).build().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .use_preconfigured_tls(tls)
+            .build()
+            .unwrap();
+        let request = client
+            .get(format!(
+                "https://{}:47984/serverinfo",
+                request_url_host("127.0.0.1")
+            ))
+            .build()
+            .unwrap();
         assert_eq!(request.url().host_str(), Some("127.0.0.1"));
         assert_eq!(request_url_host("::1"), "[::1]");
     }
@@ -321,12 +371,32 @@ mod tests {
         let (pin, leaf, _) = paired_leaf();
         let verifier = PairedLeafVerifier::new(&pin).unwrap();
         let server_name = ServerName::try_from("127.0.0.1").unwrap();
-        let verify = |cert: &CertificateDer<'_>, seconds| verifier.verify_server_cert(
-            cert, &[], &server_name, &[], UnixTime::since_unix_epoch(Duration::from_secs(seconds)));
+        let verify = |cert: &CertificateDer<'_>, seconds| {
+            verifier.verify_server_cert(
+                cert,
+                &[],
+                &server_name,
+                &[],
+                UnixTime::since_unix_epoch(Duration::from_secs(seconds)),
+            )
+        };
         let (_, other, _) = paired_leaf();
-        assert!(matches!(verify(&other, 1_800_000_000), Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))));
-        assert!(matches!(verify(&leaf, 1_700_000_000), Err(rustls::Error::InvalidCertificate(CertificateError::NotValidYet))));
-        assert!(matches!(verify(&leaf, 2_000_000_000), Err(rustls::Error::InvalidCertificate(CertificateError::Expired))));
+        assert!(matches!(
+            verify(&other, 1_800_000_000),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure
+            ))
+        ));
+        assert!(matches!(
+            verify(&leaf, 1_700_000_000),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidYet
+            ))
+        ));
+        assert!(matches!(
+            verify(&leaf, 2_000_000_000),
+            Err(rustls::Error::InvalidCertificate(CertificateError::Expired))
+        ));
     }
 
     #[test]
@@ -335,12 +405,17 @@ mod tests {
         pin.sha256_hex = "00".repeat(32);
         assert!(PairedLeafVerifier::new(&pin).is_err());
         assert!(ReqwestGameStreamHttpClient::validate_https_prerequisites(&None, true).is_err());
-        assert!(ReqwestGameStreamHttpClient::validate_https_prerequisites(&Some(pin), false).is_err());
+        assert!(
+            ReqwestGameStreamHttpClient::validate_https_prerequisites(&Some(pin), false).is_err()
+        );
     }
 
     #[test]
     fn error_messages_do_not_include_urls_or_query_secrets() {
-        let error = reqwest::Client::new().get("https://Sunshine Gamestream Host:47984/launch?secret=do-not-log").build().unwrap_err();
+        let error = reqwest::Client::new()
+            .get("https://Sunshine Gamestream Host:47984/launch?secret=do-not-log")
+            .build()
+            .unwrap_err();
         let message = safe_http_error(error).to_string();
         assert!(message.contains("builder"));
         assert!(!message.contains("do-not-log"));

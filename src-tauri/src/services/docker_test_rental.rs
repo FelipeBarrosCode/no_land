@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{
     errors::{AppError, AppResult},
     models::app_state::{
-        DockerTestLaunch, ExecutionBackend, LocationState, OfferCandidate, OfferCountryAvailability, PersistedAppState,
-        ProviderLaunchIntent, ServerPreferences,
+        DockerTestLaunch, ExecutionBackend, LocationState, OfferCandidate,
+        OfferCountryAvailability, PersistedAppState, ProviderLaunchIntent, ServerPreferences,
     },
 };
 
@@ -254,14 +254,25 @@ pub(crate) async fn search(
     }
     let (market, key, location) = {
         let state = context.state.read().await;
-        if state.server_preferences.docker_template_hash.trim().is_empty() {
+        if state
+            .server_preferences
+            .docker_template_hash
+            .trim()
+            .is_empty()
+        {
             return Ok(None);
         }
         if state.credentials.vast_api_key.trim().is_empty() {
-            return Err(AppError::InvalidInput("Set a Vast API key to find Docker test offers.".into()));
+            return Err(AppError::InvalidInput(
+                "Set a Vast API key to find Docker test offers.".into(),
+            ));
         }
         let market = context.docker_test_cache.lock().market_for(&state, refresh);
-        (market, state.credentials.vast_api_key.clone(), state.location.clone())
+        (
+            market,
+            state.credentials.vast_api_key.clone(),
+            state.location.clone(),
+        )
     };
 
     // Concurrent pages join the same load. If settings or the active market
@@ -272,7 +283,9 @@ pub(crate) async fn search(
         .await;
     {
         let state = context.state.read().await;
-        if !market.binding.matches(&state) || !context.docker_test_cache.lock().is_current_market(&market) {
+        if !market.binding.matches(&state)
+            || !context.docker_test_cache.lock().is_current_market(&market)
+        {
             return Err(AppError::Cancelled);
         }
     }
@@ -296,8 +309,12 @@ async fn fetch_market(
     // Country availability must describe the whole matching market, not only this page/country.
     let mut global_preferences = preferences.clone();
     global_preferences.geolocation_country_code = "GLOBAL".into();
-    let result = vast.search_docker_market(&global_preferences, &template, storage_gb).await?;
-    let selector = OfferSelector { scoring: context.config.scoring.clone() };
+    let result = vast
+        .search_docker_market(&global_preferences, &template, storage_gb)
+        .await?;
+    let selector = OfferSelector {
+        scoring: context.config.scoring.clone(),
+    };
     let all_offers: Vec<_> = selector
         .rank_backend_offers(result.offers, location, &[], ExecutionBackend::Docker)
         .into_iter()
@@ -310,14 +327,19 @@ async fn fetch_market(
             *counts.entry(code).or_default() += 1;
         }
     }
-    let available_countries = counts.into_iter()
+    let available_countries = counts
+        .into_iter()
         .map(|(code, offer_count)| OfferCountryAvailability { code, offer_count })
         .collect();
     let country = preferences.geolocation_country_code.trim();
-    let offers = all_offers.into_iter().filter(|entry| {
-        country.is_empty() || country.eq_ignore_ascii_case("GLOBAL")
-            || entry.offer.country.eq_ignore_ascii_case(country)
-    }).collect();
+    let offers = all_offers
+        .into_iter()
+        .filter(|entry| {
+            country.is_empty()
+                || country.eq_ignore_ascii_case("GLOBAL")
+                || entry.offer.country.eq_ignore_ascii_case(country)
+        })
+        .collect();
     Ok(MarketSnapshot {
         observed_at: Instant::now(),
         template,
@@ -374,7 +396,8 @@ pub(crate) async fn quote_offer(
 
     let state = context.state.read().await;
     let mut cache = context.docker_test_cache.lock();
-    if !cache.is_current_market(&market) || !market.binding.matches(&state) || !snapshot.is_fresh() {
+    if !cache.is_current_market(&market) || !market.binding.matches(&state) || !snapshot.is_fresh()
+    {
         return Err(stale_market());
     }
     Ok(cache.insert_quote(CachedQuote {
@@ -397,7 +420,9 @@ fn priced_offer(
     template: &DockerTemplate,
     storage_gb: u32,
 ) -> Option<TestOffer> {
-    let estimate = offer.hourly_price.max(offer.compute_hourly_price + offer.storage_hourly_price);
+    let estimate = offer
+        .hourly_price
+        .max(offer.compute_hourly_price + offer.storage_hourly_price);
     let micros = (estimate * MICROUSD).ceil();
     if offer.execution_backend != ExecutionBackend::Docker
         || offer.offer_type != "on-demand"
@@ -431,7 +456,9 @@ async fn exact_offer(
         .await?
         .ok_or_else(stale_quote)?;
     let location = context.state.read().await.location.clone();
-    let selector = OfferSelector { scoring: context.config.scoring.clone() };
+    let selector = OfferSelector {
+        scoring: context.config.scoring.clone(),
+    };
     let current = selector
         .rank_backend_offers(vec![offer], &location, &[], ExecutionBackend::Docker)
         .pop()
@@ -451,14 +478,21 @@ fn same_offer(expected: &OfferCandidate, current: &OfferCandidate) -> bool {
 }
 
 fn verify_offer(approved: &TestOffer, current: &TestOffer) -> AppResult<()> {
-    if !same_offer(&approved.offer, &current.offer) || current.hourly_microusd > approved.hourly_microusd {
+    if !same_offer(&approved.offer, &current.offer)
+        || current.hourly_microusd > approved.hourly_microusd
+    {
         return Err(stale_quote());
     }
     Ok(())
 }
 
 fn machine_id(offer: &OfferCandidate) -> Option<u64> {
-    offer.machine_id.as_deref()?.parse::<u64>().ok().filter(|&id| id > 0)
+    offer
+        .machine_id
+        .as_deref()?
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
 }
 
 fn stale_market() -> AppError {
@@ -469,22 +503,37 @@ fn stale_quote() -> AppError {
     AppError::InvalidInput("The Docker quote expired or its offer, account, settings, template, or price changed. Review the latest offers and confirm again. No rental was requested.".into())
 }
 
-async fn require_current_approval(context: &AppContext, approved: &CachedQuote, key: &str) -> AppResult<()> {
+async fn require_current_approval(
+    context: &AppContext,
+    approved: &CachedQuote,
+    key: &str,
+) -> AppResult<()> {
     let state = context.state.read().await;
-    if !approved.is_fresh() || !approved.binding.matches(&state) || state.credentials.vast_api_key != key {
+    if !approved.is_fresh()
+        || !approved.binding.matches(&state)
+        || state.credentials.vast_api_key != key
+    {
         return Err(stale_quote());
     }
     Ok(())
 }
 
-pub(crate) async fn rent(context: &AppContext, quote_id: Uuid, candidate_key: &str) -> AppResult<String> {
+pub(crate) async fn rent(
+    context: &AppContext,
+    quote_id: Uuid,
+    candidate_key: &str,
+) -> AppResult<String> {
     require_docker_test_build()?;
     // Use the existing orchestration lock so an allocation cannot race a KVM rental,
     // an instance action, or another test confirmation. Do not queue paid requests.
-    let guard = context.orchestration_guard.try_lock()
+    let guard = context
+        .orchestration_guard
+        .try_lock()
         .map_err(|_| AppError::Command("Another rental operation is running.".into()))?;
     if *guard || context.quit_rental_cleanup.load(Ordering::SeqCst) {
-        return Err(AppError::Command("Wait for the current instance action before renting a test container.".into()));
+        return Err(AppError::Command(
+            "Wait for the current instance action before renting a test container.".into(),
+        ));
     }
     InstanceLifecycleService::ensure_actions_idle()?;
     let (approved, key, ssh_key_name) = {
@@ -495,29 +544,49 @@ pub(crate) async fn rent(context: &AppContext, quote_id: Uuid, candidate_key: &s
                 attempt.provider_label,
             )));
         }
-        let approved = context.docker_test_cache.lock().take_quote(&state, quote_id, candidate_key)?;
-        (approved, state.credentials.vast_api_key.clone(), state.ssh.key_name.clone())
+        let approved =
+            context
+                .docker_test_cache
+                .lock()
+                .take_quote(&state, quote_id, candidate_key)?;
+        (
+            approved,
+            state.credentials.vast_api_key.clone(),
+            state.ssh.key_name.clone(),
+        )
     };
-    context.feedback.require_rental_enrollment(context, ExecutionBackend::Docker).await?;
+    context
+        .feedback
+        .require_rental_enrollment(context, ExecutionBackend::Docker)
+        .await?;
     context.cancel_requested.store(false, Ordering::SeqCst);
     let vast = api(context, &key);
 
     // Reuse the onboarded public key; no desktop password, provider key, or setup
     // script goes into the container. SSH is available only if the template exposes it.
-    let app_data_dir = context.state_store.path().parent()
+    let app_data_dir = context
+        .state_store
+        .path()
+        .parent()
         .ok_or_else(|| AppError::State("Could not resolve the SSH key directory".into()))?;
     let ssh = SshKeyService::new(ssh_key_name);
     let paths = ssh.ensure_keypair(app_data_dir).await?;
     require_current_approval(context, &approved, &key).await?;
-    let uploaded = tokio::time::timeout(Duration::from_secs(15), ssh.upload_public_key_if_missing(&vast, &paths.public_key_path))
-        .await.map_err(|_| AppError::Api("Vast SSH key sync timed out. No rental was requested.".into()))??;
-    context.update_state(|state| {
-        if state.credentials.vast_api_key == key {
-            state.ssh.private_key_path = paths.private_key_path.display().to_string();
-            state.ssh.public_key_path = paths.public_key_path.display().to_string();
-            state.ssh.uploaded_to_vast |= uploaded;
-        }
-    }).await?;
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(15),
+        ssh.upload_public_key_if_missing(&vast, &paths.public_key_path),
+    )
+    .await
+    .map_err(|_| AppError::Api("Vast SSH key sync timed out. No rental was requested.".into()))??;
+    context
+        .update_state(|state| {
+            if state.credentials.vast_api_key == key {
+                state.ssh.private_key_path = paths.private_key_path.display().to_string();
+                state.ssh.public_key_path = paths.public_key_path.display().to_string();
+                state.ssh.uploaded_to_vast |= uploaded;
+            }
+        })
+        .await?;
 
     let preferences = &approved.binding.preferences;
     let template = vast.resolve_docker_template(preferences).await?;
@@ -536,11 +605,30 @@ pub(crate) async fn rent(context: &AppContext, quote_id: Uuid, candidate_key: &s
     verify_offer(&approved.approved, &fresh)?;
     require_current_approval(context, &approved, &key).await?;
     let intent = approved.launch_intent();
-    let attempt = ProviderCreationService::prepare_intent(context, &fresh.offer, &key, intent, Some(preferences)).await?;
-    let instance = match ProviderCreationService::submit_intent(context, &attempt, None, Some(preferences)).await {
+    let attempt = ProviderCreationService::prepare_intent(
+        context,
+        &fresh.offer,
+        &key,
+        intent,
+        Some(preferences),
+    )
+    .await?;
+    let instance = match ProviderCreationService::submit_intent(
+        context,
+        &attempt,
+        None,
+        Some(preferences),
+    )
+    .await
+    {
         Ok(instance) => instance,
         Err(error) => {
-            if context.load_state().await.pending_provider_creation.is_some_and(|pending| pending.request_id == attempt.request_id) {
+            if context
+                .load_state()
+                .await
+                .pending_provider_creation
+                .is_some_and(|pending| pending.request_id == attempt.request_id)
+            {
                 return Err(AppError::Api(format!(
                     "Vast did not confirm the outcome of {}. No second request was sent. Check Rented Servers or Vast before retrying. {error}", attempt.provider_label
                 )));
@@ -562,10 +650,19 @@ mod tests {
         let vast = VastOffer::from_value(&json!({
             "id": id, "machine_id": machine, "num_gpus": 1, "gpu_name": "RTX 4090",
             "dph_total": price, "disk_space": 200, "offer_type": "on-demand",
-        })).unwrap();
-        OfferSelector { scoring: AppConfig::default().scoring }
-            .rank_backend_offers(vec![vast], &LocationState::default(), &[], ExecutionBackend::Docker)
-            .pop().unwrap()
+        }))
+        .unwrap();
+        OfferSelector {
+            scoring: AppConfig::default().scoring,
+        }
+        .rank_backend_offers(
+            vec![vast],
+            &LocationState::default(),
+            &[],
+            ExecutionBackend::Docker,
+        )
+        .pop()
+        .unwrap()
     }
 
     fn template() -> DockerTemplate {
@@ -575,7 +672,13 @@ mod tests {
     }
 
     fn listed(id: u64, machine: u64, price: f64) -> TestOffer {
-        priced_offer(candidate(id, machine, price), &ServerPreferences::default(), &template(), 100).unwrap()
+        priced_offer(
+            candidate(id, machine, price),
+            &ServerPreferences::default(),
+            &template(),
+            100,
+        )
+        .unwrap()
     }
 
     fn snapshot(offers: Vec<TestOffer>) -> MarketSnapshot {
@@ -613,8 +716,14 @@ mod tests {
     fn country_availability_is_not_limited_to_the_current_page() {
         let mut market = snapshot(vec![listed(3, 13, 0.1), listed(1, 11, 0.1)]);
         market.available_countries = vec![
-            OfferCountryAvailability { code: "BR".into(), offer_count: 1 },
-            OfferCountryAvailability { code: "US".into(), offer_count: 1 },
+            OfferCountryAvailability {
+                code: "BR".into(),
+                offer_count: 1,
+            },
+            OfferCountryAvailability {
+                code: "US".into(),
+                offer_count: 1,
+            },
         ];
         let id = Uuid::new_v4();
         for page in [1, 2] {
@@ -629,7 +738,11 @@ mod tests {
     #[test]
     fn pages_reuse_the_market_order_and_clamp_both_ends() {
         let market_id = Uuid::new_v4();
-        let market = snapshot(vec![listed(3, 13, 0.1), listed(1, 11, 0.1), listed(2, 12, 0.1)]);
+        let market = snapshot(vec![
+            listed(3, 13, 0.1),
+            listed(1, 11, 0.1),
+            listed(2, 12, 0.1),
+        ]);
         let first = serde_json::to_value(market.page(market_id, 0, 2)).unwrap();
         assert_eq!(first["page"], 1);
         assert_eq!(first["marketId"], market_id.to_string());
@@ -648,7 +761,10 @@ mod tests {
         assert!(!last.has_next_page);
         assert_eq!(market.page(market_id, 2, 0).offers[0].offer.id, 1);
         let empty = snapshot(vec![]).page(market_id, usize::MAX, usize::MAX);
-        assert_eq!((empty.page, empty.total_offers, empty.has_next_page), (1, 0, false));
+        assert_eq!(
+            (empty.page, empty.total_offers, empty.has_next_page),
+            (1, 0, false)
+        );
     }
 
     #[test]
@@ -687,7 +803,9 @@ mod tests {
         assert_ne!(cache.market_for(&state, true).id, market.id);
         let key = "vast:docker:91:on-demand";
         assert!(cache.take_quote(&state, market.id, key).is_err());
-        assert!(cache.take_quote(&state, later.quote_id, "vast:docker:92:on-demand").is_err());
+        assert!(cache
+            .take_quote(&state, later.quote_id, "vast:docker:92:on-demand")
+            .is_err());
         let mut changed = state.clone();
         changed.credentials.vast_api_key = "other-fixture-account".into();
         assert!(cache.take_quote(&changed, later.quote_id, key).is_err());
@@ -696,13 +814,25 @@ mod tests {
         assert!(cache.take_quote(&changed, later.quote_id, key).is_err());
         let accepted = cache.take_quote(&state, later.quote_id, key).unwrap();
         assert_eq!(accepted.launch_intent().storage_gb, 175);
-        assert_eq!(accepted.binding.preferences.storage_gb, state.server_preferences.storage_gb);
+        assert_eq!(
+            accepted.binding.preferences.storage_gb,
+            state.server_preferences.storage_gb
+        );
         assert!(cache.take_quote(&state, later.quote_id, key).is_err());
-        assert_eq!(cache.take_quote(&state, earlier.quote_id, key).unwrap().storage_gb, 80);
-        assert_eq!(serde_json::to_value(later).unwrap(), json!({
-            "quoteId": accepted.id, "storageGb": 175, "hourlyMicrousd": 125_000,
-            "templateHash": "fixture", "launchMode": "jupyter",
-        }));
+        assert_eq!(
+            cache
+                .take_quote(&state, earlier.quote_id, key)
+                .unwrap()
+                .storage_gb,
+            80
+        );
+        assert_eq!(
+            serde_json::to_value(later).unwrap(),
+            json!({
+                "quoteId": accepted.id, "storageGb": 175, "hourlyMicrousd": 125_000,
+                "templateHash": "fixture", "launchMode": "jupyter",
+            })
+        );
     }
 
     #[test]
@@ -729,8 +859,15 @@ mod tests {
         let mut offer = candidate(1, 2, 0.149);
         offer.compute_hourly_price = 0.150;
         offer.storage_hourly_price = 0.010;
-        let price = |offer, preferences: &ServerPreferences, storage| priced_offer(offer, preferences, &template, storage);
-        assert_eq!(price(offer.clone(), &preferences, 175).unwrap().hourly_microusd, 160_000);
+        let price = |offer, preferences: &ServerPreferences, storage| {
+            priced_offer(offer, preferences, &template, storage)
+        };
+        assert_eq!(
+            price(offer.clone(), &preferences, 175)
+                .unwrap()
+                .hourly_microusd,
+            160_000
+        );
         assert!(price(offer.clone(), &preferences, 32).is_some());
         assert!(price(offer.clone(), &preferences, 31).is_none());
         assert!(price(offer.clone(), &preferences, 200).is_some());

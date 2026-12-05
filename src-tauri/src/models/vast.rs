@@ -336,10 +336,15 @@ impl VastInstance {
         };
         if instance.execution_backend() == Some(ExecutionBackend::Docker) {
             instance.docker_relay_udp_port = docker_relay_udp_port(value, &instance.public_ip);
-            (instance.ssh_host, instance.ssh_port) =
-                docker_ssh_endpoint(value, &instance.public_ip, &instance.image_runtype, proxy_host, proxy_port)
-                    .map(|(host, port)| (host.to_string(), port))
-                    .unwrap_or_default();
+            (instance.ssh_host, instance.ssh_port) = docker_ssh_endpoint(
+                value,
+                &instance.public_ip,
+                &instance.image_runtype,
+                proxy_host,
+                proxy_port,
+            )
+            .map(|(host, port)| (host.to_string(), port))
+            .unwrap_or_default();
         }
         Some(instance)
     }
@@ -435,7 +440,10 @@ fn docker_relay_udp_port(value: &Value, public_ip: &str) -> Option<u16> {
     };
     let port = host_port(entries.first()?)?;
     // Vast can report IPv4 and IPv6 bindings for the same public port.
-    entries.iter().all(|entry| host_port(entry) == Some(port)).then_some(port)
+    entries
+        .iter()
+        .all(|entry| host_port(entry) == Some(port))
+        .then_some(port)
 }
 
 fn docker_ssh_endpoint<'a>(
@@ -448,7 +456,11 @@ fn docker_ssh_endpoint<'a>(
     // Match Vast CLI ssh-url: an explicit container SSH mapping takes precedence.
     if public_ip.parse::<IpAddr>().is_ok() && is_routable_host_ip(public_ip) {
         let direct_port = value.pointer("/ports/22~1tcp").and_then(|mapping| {
-            let entry = if mapping.is_array() { mapping.get(0)? } else { mapping };
+            let entry = if mapping.is_array() {
+                mapping.get(0)?
+            } else {
+                mapping
+            };
             field_as_u64(entry, &["HostPort"])
                 .and_then(|port| u16::try_from(port).ok())
                 .filter(|port| *port != 0)
@@ -459,7 +471,10 @@ fn docker_ssh_endpoint<'a>(
     }
 
     let (host, port) = (proxy_host?, proxy_port?);
-    if matches!(runtype.trim().to_ascii_lowercase().as_str(), "jupyter" | "jupyter_proxy" | "jupyter_direct") {
+    if matches!(
+        runtype.trim().to_ascii_lowercase().as_str(),
+        "jupyter" | "jupyter_proxy" | "jupyter_direct"
+    ) {
         // For Jupyter runtimes Vast's CLI uses the next port for SSH, not a retry.
         let proxy_number = host.strip_prefix("ssh")?.strip_suffix(".vast.ai")?;
         if proxy_number.is_empty() || !proxy_number.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1099,7 +1114,8 @@ mod tests {
     fn docker_relay_needs_one_explicit_udp_mapping_and_public_address() {
         let mut row = json!({"id": 123, "image_runtype": "jupyter", "public_ipaddr": "177.74.253.144",
             "ports": {"6240/tcp": [{"HostPort": "50025"}], "51820/udp": [{"HostPort": "50026"}]}});
-        let port = |row: &serde_json::Value| VastInstance::from_value(row).unwrap().docker_relay_udp_port;
+        let port =
+            |row: &serde_json::Value| VastInstance::from_value(row).unwrap().docker_relay_udp_port;
         assert_eq!(port(&row), None);
         row["ports"]["6240/udp"] = json!([{"HostPort": "50024"}]);
         assert_eq!(port(&row), Some(50024));
@@ -1108,7 +1124,8 @@ mod tests {
         row["public_ipaddr"] = json!("177.74.253.144");
         row["ports"]["6240/udp"] = json!([{"HostPort": "65536"}]);
         assert_eq!(port(&row), None);
-        row["ports"]["6240/udp"] = json!([{"HostIp":"0.0.0.0", "HostPort": 41622}, {"HostIp":"::", "HostPort": "41622"}]);
+        row["ports"]["6240/udp"] =
+            json!([{"HostIp":"0.0.0.0", "HostPort": 41622}, {"HostIp":"::", "HostPort": "41622"}]);
         assert_eq!(port(&row), Some(41622));
         row["ports"]["6240/udp"] = json!([{"HostPort": 41622}, {}]);
         assert_eq!(port(&row), None);

@@ -130,8 +130,14 @@ pub extern "C" fn noland_desktop_input_log_delivery(
     let callbacks = desktop_input_debug_snapshot();
     let worker = crate::input::worker::input_worker_debug_snapshot();
     tracing::info!(
-        keys, motion, other_window, boundary_batches, mouse_focus_losses,
-        focused, captured, mouse_focused,
+        keys,
+        motion,
+        other_window,
+        boundary_batches,
+        mouse_focus_losses,
+        focused,
+        captured,
+        mouse_focused,
         manager_active = state.as_ref().is_some_and(|state| state.active),
         manager_focused = state.as_ref().is_some_and(|state| state.focused),
         key_callbacks_total = callbacks.rust_key_callbacks,
@@ -307,9 +313,7 @@ fn forward_linux_gtk_key(
         modifiers |= 4;
     }
     if state.intersects(
-        gdk::ModifierType::MOD4_MASK
-            | gdk::ModifierType::SUPER_MASK
-            | gdk::ModifierType::META_MASK,
+        gdk::ModifierType::MOD4_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK,
     ) {
         modifiers |= 8;
     }
@@ -345,12 +349,10 @@ fn install_linux_gtk_keys<R: Runtime>(
     let window = window.gtk_window().map_err(|error| {
         MoonlightError::Native(format!("failed to access GTK stream window: {error}"))
     })?;
-    let press = window.connect_key_press_event(move |_, event| {
-        forward_linux_gtk_key(event, true, generation)
-    });
-    let release = window.connect_key_release_event(move |_, event| {
-        forward_linux_gtk_key(event, false, generation)
-    });
+    let press = window
+        .connect_key_press_event(move |_, event| forward_linux_gtk_key(event, true, generation));
+    let release = window
+        .connect_key_release_event(move |_, event| forward_linux_gtk_key(event, false, generation));
     LINUX_GTK_KEY_HANDLERS.with(|slot| {
         *slot.borrow_mut() = Some(LinuxGtkKeyHandlers {
             window,
@@ -367,7 +369,9 @@ fn start_linux_input_pump<R: Runtime>(
     generation: u64,
 ) -> Result<(), MoonlightError> {
     if LINUX_INPUT_GENERATION.load(Ordering::Acquire) != generation {
-        return Err(MoonlightError::Native("Linux input install superseded".into()));
+        return Err(MoonlightError::Native(
+            "Linux input install superseded".into(),
+        ));
     }
     LINUX_INSTALLED_GENERATION.store(generation, Ordering::Release);
     let window = window.clone();
@@ -484,7 +488,9 @@ pub fn install_native_stream_input<R: Runtime>(
             #[cfg(target_os = "linux")]
             {
                 if LINUX_INPUT_GENERATION.load(Ordering::Acquire) != generation {
-                    return Err(MoonlightError::Native("Linux input install superseded".into()));
+                    return Err(MoonlightError::Native(
+                        "Linux input install superseded".into(),
+                    ));
                 }
                 LINUX_INSTALLED_GENERATION.store(0, Ordering::Release);
                 // A newer install can overtake a queued uninstall via the UI
@@ -501,7 +507,9 @@ pub fn install_native_stream_input<R: Runtime>(
             let result = unsafe { native::nl_desktop_input_install(&surface) };
             if result != 0 {
                 #[cfg(target_os = "linux")]
-                unsafe { native::nl_desktop_input_uninstall() };
+                unsafe {
+                    native::nl_desktop_input_uninstall()
+                };
                 return Err(MoonlightError::Native(format!(
                     "failed to install native desktop stream input bridge: {result}"
                 )));

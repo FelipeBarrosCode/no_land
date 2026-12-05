@@ -59,7 +59,11 @@ const DOCKER_FRESH_TRANSPORT_REQUIRED: &str =
     "Docker streaming requires a fresh authenticated relay for another connection. Native auto-reconnect is disabled because the existing relay pins UDP source ports. Start Play again.";
 
 impl StreamTransportProfile {
-    pub(crate) fn docker_quic(instance_id: u64, relay_generation: uuid::Uuid, loopback: std::net::Ipv4Addr) -> Self {
+    pub(crate) fn docker_quic(
+        instance_id: u64,
+        relay_generation: uuid::Uuid,
+        loopback: std::net::Ipv4Addr,
+    ) -> Self {
         Self::DockerQuic(DockerQuicTransportProfile {
             instance_id,
             relay_generation,
@@ -309,7 +313,8 @@ pub struct MoonlightRuntimeHandle {
 
 impl MoonlightRuntimeHandle {
     pub async fn start(&self, request: NativeStartRequest) -> Result<(), MoonlightError> {
-        self.start_with_transport(request, StreamTransportProfile::Default).await
+        self.start_with_transport(request, StreamTransportProfile::Default)
+            .await
     }
 
     /// Docker callers must pass the profile returned with their freshly prepared
@@ -338,7 +343,8 @@ impl MoonlightRuntimeHandle {
     }
 
     pub async fn stop(&self) -> Result<(), MoonlightError> {
-        self.stop_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.stop_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(RuntimeCommand::Stop { response: tx })
@@ -407,10 +413,19 @@ impl MoonlightRuntimeHandle {
         window_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), MoonlightError> {
         let (tx, rx) = oneshot::channel();
-        self.commands.send(RuntimeCommand::SetSurfaceVisible {
-            epoch, surface, visible, window_alive, response: tx,
-        }).await.map_err(|_| MoonlightError::Persistence("runtime actor is unavailable".into()))?;
-        rx.await.map_err(|_| MoonlightError::Persistence("runtime actor dropped visibility response".into()))?
+        self.commands
+            .send(RuntimeCommand::SetSurfaceVisible {
+                epoch,
+                surface,
+                visible,
+                window_alive,
+                response: tx,
+            })
+            .await
+            .map_err(|_| MoonlightError::Persistence("runtime actor is unavailable".into()))?;
+        rx.await.map_err(|_| {
+            MoonlightError::Persistence("runtime actor dropped visibility response".into())
+        })?
     }
 
     pub async fn detach_surface(&self) -> Result<(), MoonlightError> {
@@ -894,9 +909,14 @@ impl NativeRuntime {
     }
 
     #[cfg(target_os = "linux")]
-    fn set_surface_visible(&mut self, surface: &NativeSurfaceDescriptor, visible: bool) -> Result<(), MoonlightError> {
+    fn set_surface_visible(
+        &mut self,
+        surface: &NativeSurfaceDescriptor,
+        visible: bool,
+    ) -> Result<(), MoonlightError> {
         let native_surface = surface.to_native();
-        let result = unsafe { native::nl_runtime_set_surface_visible(self.raw, &native_surface, visible) };
+        let result =
+            unsafe { native::nl_runtime_set_surface_visible(self.raw, &native_surface, visible) };
         map_native_result(result, "nl_runtime_set_surface_visible")
     }
 
@@ -1436,7 +1456,8 @@ fn prepare_transport_packet_size_controller(
     // settings. Alignment rounds down, never up; unsupported tiny values fail.
     let configured = resolve_remote_stream_config(&request.preferences);
     let ceiling = noland_network_contracts::docker_stream::DOCKER_GAMESTREAM_PACKET_CEILING;
-    let packet_size = configured.packet_size
+    let packet_size = configured
+        .packet_size
         .min(request.preferences.network.packet_size)
         .min(request.preferences.latency.remote_packet_size)
         .min(ceiling);
@@ -1446,14 +1467,22 @@ fn prepare_transport_packet_size_controller(
             "Docker remote packet size must be at least 960 bytes; the transport will not increase a lower user setting".into(),
         ));
     }
-    if profile.start_claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Err(MoonlightError::Validation(DOCKER_FRESH_TRANSPORT_REQUIRED.into()));
+    if profile
+        .start_claimed
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(MoonlightError::Validation(
+            DOCKER_FRESH_TRANSPORT_REQUIRED.into(),
+        ));
     }
 
     apply_packet_size(request, RemoteStreamMode::ForceRemote, packet_size);
     request.preferences.network.packet_size = packet_size;
     request.preferences.latency.adaptive_packet_size_enabled = false;
-    request.preferences.latency.auto_reconnect_on_unexpected_termination = false;
+    request
+        .preferences
+        .latency
+        .auto_reconnect_on_unexpected_termination = false;
     request.preferences.reconnection.enabled = false;
     tracing::info!(
         relay_generation = %profile.relay_generation,

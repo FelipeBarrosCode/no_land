@@ -1,18 +1,35 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeZone, Utc};
 use noland_state_core::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use uuid::Uuid;
 
-use crate::schema::{MIGRATION_V1, MIGRATION_V2};
+#[path = "contention.rs"]
+mod contention;
+pub use contention::DbContentionSnapshot;
+use contention::DbLockTimings;
+
+use crate::schema::{
+    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
+    MIGRATION_V7,
+};
 use crate::SCHEMA_VERSION;
 
+// Persist a validation obligation, never authority over private data. Legacy
+// readers see at most the already selected source executable, not a broad root.
+const RUNTIME_BINDING_REQUIRED: &str = "runtime-binding-required";
+
+#[derive(Clone)]
 pub struct StateDb {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    // Only small display/health SELECTs use this WAL reader. Admission, capture,
+    // checkpointing and every mutation retain the original serialized writer.
+    browse_reader: Option<Arc<Mutex<Connection>>>,
+    lock_timings: Arc<DbLockTimings>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,10 +51,28 @@ impl StateDb {
             .map_err(db_err)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(db_err)?;
-        let db = Self {
-            conn: Mutex::new(conn),
+        let mut db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            browse_reader: None,
+            lock_timings: Arc::default(),
         };
         db.migrate()?;
+        let reader_path = db
+            .lock()?
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        if let Some(reader_path) = reader_path {
+            let reader = Connection::open_with_flags(reader_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_err)?;
+            reader
+                .pragma_update(None, "query_only", true)
+                .map_err(db_err)?;
+            reader
+                .busy_timeout(std::time::Duration::from_millis(250))
+                .map_err(db_err)?;
+            db.browse_reader = Some(Arc::new(Mutex::new(reader)));
+        }
         Ok(db)
     }
 
@@ -48,16 +83,48 @@ impl StateDb {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(db_err)?;
         let db = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            browse_reader: None,
+            lock_timings: Arc::default(),
         };
         db.migrate()?;
         Ok(db)
     }
 
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
-        self.conn
+        let started = std::time::Instant::now();
+        let guard = self
+            .conn
             .lock()
-            .map_err(|_| StateError::Database("sqlite mutex poisoned".into()))
+            .map_err(|_| StateError::Database("sqlite mutex poisoned".into()))?;
+        self.lock_timings.record_writer(started.elapsed());
+        Ok(guard)
+    }
+
+    pub(crate) fn browse_lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        // A separate read path must not advertise a healthy writer after a
+        // panic. Ordinary in-memory fixtures keep the existing single connection.
+        if self.conn.is_poisoned() {
+            return Err(StateError::Database("sqlite mutex poisoned".into()));
+        }
+        let started = std::time::Instant::now();
+        let reader = self
+            .browse_reader
+            .as_ref()
+            .unwrap_or(&self.conn)
+            .lock()
+            .map_err(|_| StateError::Database("sqlite browse mutex poisoned".into()))?;
+        if self.conn.is_poisoned() {
+            return Err(StateError::Database("sqlite mutex poisoned".into()));
+        }
+        self.lock_timings.record_monitoring(started.elapsed());
+        Ok(reader)
+    }
+
+    /// Agent-cumulative, independently sampled diagnostics. These are neither
+    /// operation wall times nor admission, capture or health authority.
+    pub fn contention_snapshot(&self) -> DbContentionSnapshot {
+        self.lock_timings.snapshot()
     }
 
     pub fn integrity_check(&self) -> Result<String> {
@@ -67,17 +134,36 @@ impl StateDb {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute_batch(MIGRATION_V1).map_err(db_err)?;
-        conn.execute_batch(MIGRATION_V2).map_err(db_err)?;
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V1).map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V2).map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V3).map_err(db_err)?;
+        let has_v4: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=4)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if !has_v4 {
+            // Seed the latest-reference projection only once. Its triggers and
+            // the persisted generation become visible in the same transaction.
+            tx.execute_batch(MIGRATION_V4).map_err(db_err)?;
+        }
+        tx.execute_batch(MIGRATION_V5).map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V6).map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V7).map_err(db_err)?;
         for version in 1..=SCHEMA_VERSION {
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
                 params![version, now_secs()],
             )
             .map_err(db_err)?;
         }
-        Ok(())
+        tx.commit().map_err(db_err)
     }
 
     pub fn upsert_app(&self, identity: &AppIdentity) -> Result<()> {
@@ -140,6 +226,17 @@ impl StateDb {
 
     pub fn list_apps(&self) -> Result<Vec<AppIdentity>> {
         let conn = self.lock()?;
+        Self::query_apps(&conn)
+    }
+
+    /// Last committed index data for display, never execution/root authority.
+    /// Observer/checkpoint work cannot hold this connection's Rust mutex.
+    pub fn indexed_apps_for_browse(&self) -> Result<Vec<AppIdentity>> {
+        let conn = self.browse_lock()?;
+        Self::query_apps(&conn)
+    }
+
+    fn query_apps(conn: &Connection) -> Result<Vec<AppIdentity>> {
         let mut stmt = conn
             .prepare(
                 r#"SELECT app_id, display_name, canonical_executable, desktop_entry_id,
@@ -332,6 +429,247 @@ impl StateDb {
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Bounded scan writes. The optional association is the pass's original
+    /// snapshot: a concurrent observer update must win over scan classification.
+    /// Filesystem access and classification happen before this short transaction.
+    pub fn upsert_scanned_paths(
+        &self,
+        entries: &[(PathRecord, PathAssociation, Option<PathAssociation>)],
+    ) -> Result<()> {
+        for batch in entries.chunks(512) {
+            let serialized = batch
+                .iter()
+                .map(|(_, association, previous)| {
+                    Ok((
+                        serde_json::to_string(&association.evidence)?,
+                        previous
+                            .as_ref()
+                            .map(|old| serde_json::to_string(&old.evidence))
+                            .transpose()?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut conn = self.lock()?;
+            let tx = conn.transaction().map_err(db_err)?;
+            {
+                let mut path_stmt = tx.prepare(
+                    r#"INSERT INTO paths (canonical_path, logical_root, relative_path, file_type,
+                           inode, mount_id, size, mtime_ns, mode, uid, gid, content_hash, last_scanned_at)
+                       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                       ON CONFLICT(canonical_path) DO UPDATE SET
+                           logical_root=excluded.logical_root, relative_path=excluded.relative_path,
+                           file_type=excluded.file_type, inode=excluded.inode, mount_id=excluded.mount_id,
+                           size=excluded.size, mtime_ns=excluded.mtime_ns, mode=excluded.mode,
+                           uid=excluded.uid, gid=excluded.gid, content_hash=excluded.content_hash,
+                           last_scanned_at=excluded.last_scanned_at
+                       RETURNING path_id"#,
+                ).map_err(db_err)?;
+                let mut assoc_stmt = tx.prepare(
+                    r#"INSERT INTO path_associations (path_id, app_id, confidence, persistence_class,
+                           semantic_role, evidence_json, first_seen_at, last_seen_at)
+                       VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                       ON CONFLICT(path_id, app_id) DO UPDATE SET
+                           confidence=excluded.confidence, persistence_class=excluded.persistence_class,
+                           semantic_role=excluded.semantic_role, evidence_json=excluded.evidence_json,
+                           last_seen_at=excluded.last_seen_at
+                       WHERE path_associations.confidence=?9 AND path_associations.evidence_json=?10
+                           AND path_associations.last_seen_at=?11
+                           AND path_associations.persistence_class=?12 AND path_associations.semantic_role=?13"#,
+                ).map_err(db_err)?;
+                for ((record, association, previous), (evidence, old_evidence)) in
+                    batch.iter().zip(&serialized)
+                {
+                    let path_id: i64 = path_stmt
+                        .query_row(
+                            params![
+                                record.canonical_path,
+                                record.logical_root,
+                                record.relative_path,
+                                record.file_type,
+                                record.inode,
+                                record.mount_id,
+                                record.size,
+                                record.mtime_ns,
+                                record.mode,
+                                record.uid,
+                                record.gid,
+                                record.content_hash,
+                                record.last_scanned_at,
+                            ],
+                            |row| row.get(0),
+                        )
+                        .map_err(db_err)?;
+                    assoc_stmt
+                        .execute(params![
+                            path_id,
+                            association.app_id.as_str(),
+                            association.confidence,
+                            association.persistence_class.as_str(),
+                            association.semantic_role.as_str(),
+                            evidence,
+                            association.first_seen_at.timestamp(),
+                            association.last_seen_at.timestamp(),
+                            previous.as_ref().map(|old| old.confidence),
+                            old_evidence,
+                            previous.as_ref().map(|old| old.last_seen_at.timestamp()),
+                            previous.as_ref().map(|old| old.persistence_class.as_str()),
+                            previous.as_ref().map(|old| old.semantic_role.as_str()),
+                        ])
+                        .map_err(db_err)?;
+                }
+            }
+            tx.commit().map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot the relevant baseline/package, ownership count and exact policy
+    /// in bounded queries, instead of several SQLite calls per classified path.
+    pub fn classification_inputs(
+        &self,
+        app_id: &AppId,
+        image_id: &str,
+        path_ids: &[i64],
+    ) -> Result<HashMap<i64, (Option<(Option<i64>, Option<String>)>, usize, Option<String>)>> {
+        let mut result = HashMap::new();
+        for ids in path_ids.chunks(800) {
+            let placeholders = std::iter::repeat_n("?", ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                r#"SELECT p.path_id, b.canonical_path, b.size, b.package_owner,
+                       (SELECT COUNT(*) FROM path_associations a
+                        WHERE a.path_id=p.path_id AND a.confidence>=?3),
+                       COALESCE((SELECT policy FROM path_policies WHERE canonical_path=p.canonical_path AND app_id=?1),
+                                (SELECT policy FROM path_policies WHERE canonical_path=p.canonical_path AND app_id IS NULL))
+                   FROM paths p LEFT JOIN image_baseline b ON b.canonical_path=p.canonical_path AND b.image_id=?2
+                   WHERE p.path_id IN ({placeholders})"#
+            );
+            let mut values = vec![
+                rusqlite::types::Value::Text(app_id.as_str().to_owned()),
+                rusqlite::types::Value::Text(image_id.to_owned()),
+                rusqlite::types::Value::Real(OWNERSHIP_CANDIDATE_MIN as f64),
+            ];
+            values.extend(ids.iter().copied().map(rusqlite::types::Value::Integer));
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    let baseline_path: Option<String> = row.get(1)?;
+                    let baseline = if baseline_path.is_some() {
+                        Some((
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        (baseline, row.get::<_, i64>(4)? as usize, row.get(5)?),
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (id, inputs) = row.map_err(db_err)?;
+                result.insert(id, inputs);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Only change the labels computed from this snapshot, never overwrite live
+    /// observer evidence or confidence with a cached association.
+    pub fn update_classifications(
+        &self,
+        updates: &[(PathAssociation, PersistenceClass, SemanticRole)],
+    ) -> Result<usize> {
+        let mut changed = 0;
+        for batch in updates.chunks(512) {
+            let evidence = batch
+                .iter()
+                .map(|(old, _, _)| serde_json::to_string(&old.evidence))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut conn = self.lock()?;
+            let tx = conn.transaction().map_err(db_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        r#"UPDATE path_associations SET persistence_class=?3, semantic_role=?4
+                       WHERE app_id=?1 AND path_id=?2 AND confidence=?5 AND evidence_json=?6
+                           AND last_seen_at=?7 AND persistence_class=?8 AND semantic_role=?9"#,
+                    )
+                    .map_err(db_err)?;
+                for ((old, class, role), evidence) in batch.iter().zip(&evidence) {
+                    changed += stmt
+                        .execute(params![
+                            old.app_id.as_str(),
+                            old.path_id,
+                            class.as_str(),
+                            role.as_str(),
+                            old.confidence,
+                            evidence,
+                            old.last_seen_at.timestamp(),
+                            old.persistence_class.as_str(),
+                            old.semantic_role.as_str()
+                        ])
+                        .map_err(db_err)?;
+                }
+            }
+            tx.commit().map_err(db_err)?;
+        }
+        Ok(changed)
+    }
+
+    /// Acknowledge a successful scan only if observation has not advanced. A
+    /// selective install scan clears just its roots; it cannot clear unrelated
+    /// dirty-root requirements. Dirty paths/mutations still require a backup.
+    pub fn finish_reconciliation(
+        &self,
+        app_id: &AppId,
+        captured_generation: i64,
+        scanned_roots: Option<&[String]>,
+    ) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let generation: i64 = tx
+            .query_row(
+                "SELECT generation FROM capture_generations WHERE app_id=?1",
+                [app_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .unwrap_or(0);
+        if generation != captured_generation {
+            tx.execute(
+                "UPDATE file_state_index SET trust_state='VERIFY_REQUIRED' WHERE app_id=?1",
+                [app_id.as_str()],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            return Ok(false);
+        }
+        if let Some(roots) = scanned_roots {
+            let mut stmt = tx
+                .prepare("DELETE FROM dirty_roots WHERE app_id=?1 AND canonical_root=?2")
+                .map_err(db_err)?;
+            for root in roots {
+                stmt.execute(params![app_id.as_str(), root])
+                    .map_err(db_err)?;
+            }
+        } else {
+            tx.execute("DELETE FROM dirty_roots WHERE app_id=?1", [app_id.as_str()])
+                .map_err(db_err)?;
+        }
+        tx.execute(
+            "UPDATE dirty_apps SET requires_reconciliation=0 WHERE app_id=?1 AND NOT EXISTS (SELECT 1 FROM dirty_roots WHERE app_id=?1 AND requires_reconciliation=1)",
+            [app_id.as_str()],
+        ).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(true)
     }
 
     pub fn get_path_by_id(&self, path_id: i64) -> Result<Option<PathRecord>> {
@@ -582,7 +920,9 @@ impl StateDb {
         requires_reconciliation: bool,
     ) -> Result<()> {
         let now = now_secs();
-        self.lock()?
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        tx
             .execute(
                 r#"
                 INSERT INTO dirty_apps (app_id, first_dirty_at, last_dirty_at, requires_reconciliation)
@@ -595,13 +935,22 @@ impl StateDb {
             )
             .map_err(db_err)?;
         if let Some(path_id) = path_id {
-            self.lock()?
-                .execute(
-                    "INSERT OR IGNORE INTO dirty_paths (app_id, path_id) VALUES (?1,?2)",
-                    params![app_id.as_str(), path_id],
-                )
-                .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO dirty_paths (app_id, path_id) VALUES (?1,?2)",
+                params![app_id.as_str(), path_id],
+            )
+            .map_err(db_err)?;
         }
+        crate::persistence::bump_capture_generation(&tx, app_id)?;
+        if requires_reconciliation {
+            tx.execute(
+                "UPDATE file_state_index SET trust_state='VERIFY_REQUIRED'
+                 WHERE app_id=?1 AND trust_state<>'VERIFY_REQUIRED'",
+                [app_id.as_str()],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -682,15 +1031,33 @@ impl StateDb {
         Ok(())
     }
 
+    /// Remember that this app had a runtime registration even before any private
+    /// file was indexed. Removing that record must not permit original-only
+    /// complete capture. The marker survives learned checkpoints but is hidden
+    /// from every ordinary known-root consumer.
+    pub fn require_runtime_binding(&self, app_id: &AppId, source_executable: &str) -> Result<()> {
+        self.add_known_root(app_id, RUNTIME_BINDING_REQUIRED, source_executable)
+    }
+
+    pub fn runtime_binding_required(&self, app_id: &AppId) -> Result<bool> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM known_roots WHERE app_id=?1 AND kind=?2)",
+                params![app_id.as_str(), RUNTIME_BINDING_REQUIRED],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
+    }
+
     pub fn known_roots(&self, app_id: Option<&AppId>) -> Result<Vec<(AppId, String, String)>> {
         let mut out = Vec::new();
         if let Some(app_id) = app_id {
             let conn = self.lock()?;
             let mut stmt = conn
-                .prepare("SELECT app_id, kind, canonical_path FROM known_roots WHERE app_id=?1")
+                .prepare("SELECT app_id, kind, canonical_path FROM known_roots WHERE app_id=?1 AND kind<>?2")
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![app_id.as_str()], |row| {
+                .query_map(params![app_id.as_str(), RUNTIME_BINDING_REQUIRED], |row| {
                     Ok((
                         AppId(row.get::<_, String>(0)?),
                         row.get::<_, String>(1)?,
@@ -704,10 +1071,10 @@ impl StateDb {
         } else {
             let conn = self.lock()?;
             let mut stmt = conn
-                .prepare("SELECT app_id, kind, canonical_path FROM known_roots")
+                .prepare("SELECT app_id, kind, canonical_path FROM known_roots WHERE kind<>?1")
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map([RUNTIME_BINDING_REQUIRED], |row| {
                     Ok((
                         AppId(row.get::<_, String>(0)?),
                         row.get::<_, String>(1)?,
@@ -786,15 +1153,22 @@ impl StateDb {
         } else {
             None
         };
-        self.lock()?
+        let changed = self.lock()?
             .execute(
                 r#"INSERT INTO bundle_commits (
                     commit_id, app_id, bundle_id, manifest_hash, cloud_path, state, created_at, committed_at
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
                 ON CONFLICT(commit_id) DO UPDATE SET
+                    manifest_hash=CASE WHEN bundle_commits.manifest_hash='pending'
+                        THEN excluded.manifest_hash ELSE bundle_commits.manifest_hash END,
                     state=excluded.state,
                     cloud_path=COALESCE(excluded.cloud_path, bundle_commits.cloud_path),
                     committed_at=COALESCE(excluded.committed_at, bundle_commits.committed_at)
+                WHERE bundle_commits.app_id=excluded.app_id
+                    AND bundle_commits.bundle_id=excluded.bundle_id
+                    AND (bundle_commits.manifest_hash='pending'
+                        OR excluded.manifest_hash='pending'
+                        OR bundle_commits.manifest_hash=excluded.manifest_hash)
                 "#,
                 params![
                     commit_id.to_string(),
@@ -808,6 +1182,11 @@ impl StateDb {
                 ],
             )
             .map_err(db_err)?;
+        if changed == 0 {
+            return Err(StateError::Conflict(
+                "commit identity or manifest digest differs from the recorded revision".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -831,7 +1210,13 @@ impl StateDb {
     }
 
     pub fn upsert_operation(&self, op: &OperationRecord) -> Result<()> {
-        self.lock()?
+        // Serialize outside the connection lock; large terminal results never
+        // need to be parsed or copied by progress/reattachment readers.
+        let detail = op.detail_json.to_string();
+        let projection = crate::projections::matching_details(&op.detail_json).to_string();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        tx
             .execute(
                 r#"INSERT INTO operations (
                     operation_id, kind, app_id, state, created_at, updated_at, last_error, detail_json
@@ -850,10 +1235,18 @@ impl StateDb {
                     op.created_at.timestamp(),
                     op.updated_at.timestamp(),
                     op.last_error,
-                    op.detail_json.to_string(),
+                    detail,
                 ],
             )
             .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO operation_projections(operation_id, detail_json) VALUES (?1,?2)
+             ON CONFLICT(operation_id) DO UPDATE SET detail_json=excluded.detail_json
+             WHERE operation_projections.detail_json IS NOT excluded.detail_json",
+            params![op.operation_id.to_string(), projection],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -867,6 +1260,30 @@ impl StateDb {
             )
             .optional()
             .map_err(db_err)
+    }
+
+    pub fn unfinished_operation_count(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        Self::query_unfinished_count(&conn)
+    }
+
+    /// The exact committed count, not a cached/default zero when the writer is
+    /// busy. Active managed work is additionally reported by OperationManager.
+    pub fn unfinished_operation_count_for_health(&self) -> Result<usize> {
+        let conn = self.browse_lock()?;
+        Self::query_unfinished_count(&conn)
+    }
+
+    fn query_unfinished_count(conn: &Connection) -> Result<usize> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE state NOT IN (
+            'COMPLETED','FAILED','CANCELLED','SEALED','ROLLED_BACK','INTERRUPTED')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
     pub fn unfinished_operations(&self) -> Result<Vec<OperationRecord>> {
@@ -1120,6 +1537,10 @@ impl StateDb {
     }
 }
 
+#[cfg(test)]
+#[path = "browse_reads_tests.rs"]
+mod browse_reads_tests;
+
 fn db_err(err: rusqlite::Error) -> StateError {
     StateError::Database(err.to_string())
 }
@@ -1241,6 +1662,261 @@ fn row_to_operation(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_binding_requirement_is_durable_but_never_a_scan_root() {
+        let db = StateDb::open_in_memory().unwrap();
+        let app = AppId::desktop("required-runtime");
+        let other = AppId::desktop("ordinary-native");
+        assert!(!db.runtime_binding_required(&app).unwrap());
+        db.upsert_app(&AppIdentity::new(app.clone(), "Runtime"))
+            .unwrap();
+        db.add_known_root(&app, "install", "/home/user/Games/Runtime")
+            .unwrap();
+        db.require_runtime_binding(&app, "/home/user/Games/Runtime/game")
+            .unwrap();
+        db.require_runtime_binding(&app, "/home/user/Games/Runtime/game")
+            .unwrap();
+        assert!(db.runtime_binding_required(&app).unwrap());
+        assert!(!db.runtime_binding_required(&other).unwrap());
+        assert_eq!(db.known_roots(Some(&app)).unwrap().len(), 1);
+        assert_eq!(db.known_roots(None).unwrap().len(), 1);
+        let checkpoint = db.learned_checkpoint(Uuid::nil(), "fixture").unwrap();
+        let marker = checkpoint
+            .known_roots
+            .iter()
+            .find(|root| root.kind == RUNTIME_BINDING_REQUIRED)
+            .unwrap();
+        let restored = StateDb::open_in_memory().unwrap();
+        restored
+            .add_known_root(&app, &marker.kind, &marker.path)
+            .unwrap();
+        assert!(restored.runtime_binding_required(&app).unwrap());
+        assert!(restored.known_roots(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn committed_digest_replaces_pending_and_survives_retry_preparation() {
+        let db = StateDb::open_in_memory().unwrap();
+        let app = AppId::desktop("commit-digest");
+        let commit = Uuid::new_v4();
+        let bundle = Uuid::new_v4();
+        db.record_commit(
+            commit,
+            &app,
+            bundle,
+            "pending",
+            None,
+            CommitVisibility::Uploading,
+        )
+        .unwrap();
+        assert!(db.latest_commit(&app).unwrap().is_none());
+        db.record_commit(
+            commit,
+            &app,
+            bundle,
+            "blake3:verified",
+            Some("bundle"),
+            CommitVisibility::Committed,
+        )
+        .unwrap();
+        assert_eq!(
+            db.latest_commit(&app).unwrap(),
+            Some((commit, bundle, "blake3:verified".into()))
+        );
+        db.record_commit(
+            commit,
+            &app,
+            bundle,
+            "pending",
+            None,
+            CommitVisibility::Uploading,
+        )
+        .unwrap();
+        let stored: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT manifest_hash FROM bundle_commits WHERE commit_id=?1",
+                [commit.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "blake3:verified");
+        db.record_commit(
+            commit,
+            &app,
+            bundle,
+            "blake3:verified",
+            None,
+            CommitVisibility::Committed,
+        )
+        .unwrap();
+        assert_eq!(
+            db.latest_commit(&app).unwrap().unwrap().2,
+            "blake3:verified"
+        );
+    }
+
+    #[test]
+    fn an_existing_commit_cannot_change_its_digest_application_or_bundle() {
+        let db = StateDb::open_in_memory().unwrap();
+        let app = AppId::desktop("commit-binding");
+        let commit = Uuid::new_v4();
+        let bundle = Uuid::new_v4();
+        db.record_commit(
+            commit,
+            &app,
+            bundle,
+            "blake3:original",
+            Some("original"),
+            CommitVisibility::Committed,
+        )
+        .unwrap();
+        for (candidate_app, candidate_bundle, candidate_hash) in [
+            (app.clone(), bundle, "blake3:changed"),
+            (AppId::desktop("another-app"), bundle, "pending"),
+            (app.clone(), Uuid::new_v4(), "pending"),
+        ] {
+            assert!(matches!(
+                db.record_commit(
+                    commit,
+                    &candidate_app,
+                    candidate_bundle,
+                    candidate_hash,
+                    Some("changed"),
+                    CommitVisibility::Committed,
+                ),
+                Err(StateError::Conflict(_))
+            ));
+            assert_eq!(
+                db.latest_commit(&app).unwrap(),
+                Some((commit, bundle, "blake3:original".into()))
+            );
+        }
+        let cloud_path: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT cloud_path FROM bundle_commits WHERE commit_id=?1",
+                [commit.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cloud_path, "original");
+    }
+
+    fn scan_entry(
+        db: &StateDb,
+        app_id: &AppId,
+        path: &str,
+    ) -> (PathRecord, PathAssociation, Option<PathAssociation>) {
+        let path_id = db.upsert_path(path).unwrap();
+        let mut record = db.get_path_by_id(path_id).unwrap().unwrap();
+        record.size = Some(5);
+        record.file_type = Some("file".into());
+        let association = PathAssociation {
+            path_id,
+            app_id: app_id.clone(),
+            confidence: CONF_DEPENDENCY,
+            persistence_class: PersistenceClass::ReconstructableApp,
+            semantic_role: SemanticRole::AppContent,
+            evidence: vec![Evidence::new(EvidenceKind::KnownAppRoot)],
+            first_seen_at: Utc::now(),
+            last_seen_at: Utc::now(),
+        };
+        (record, association, None)
+    }
+
+    #[test]
+    fn scan_batches_and_reclassification_cannot_overwrite_new_observer_evidence() {
+        let db = StateDb::open_in_memory().unwrap();
+        let app = AppIdentity::new(AppId::desktop("scan-race"), "Scan Race");
+        db.upsert_app(&app).unwrap();
+        let mut entry = scan_entry(&db, &app.app_id, "/scan/file");
+        db.upsert_association(&entry.1).unwrap();
+        entry.2 = Some(entry.1.clone());
+        let mut observed = entry.1.clone();
+        observed
+            .evidence
+            .push(Evidence::new(EvidenceKind::DirectCgroupWrite));
+        observed.confidence = CONF_EXPLICIT;
+        observed.persistence_class = PersistenceClass::PersistentState;
+        observed.semantic_role = SemanticRole::UserState;
+        db.upsert_association(&observed).unwrap();
+        db.upsert_scanned_paths(std::slice::from_ref(&entry))
+            .unwrap();
+        assert_eq!(
+            db.update_classifications(&[(
+                entry.1.clone(),
+                PersistenceClass::Ephemeral,
+                SemanticRole::Cache
+            )])
+            .unwrap(),
+            0
+        );
+        let current = db.associations_for_path(entry.0.path_id).unwrap().remove(0);
+        assert_eq!(current.confidence, observed.confidence);
+        assert_eq!(current.persistence_class, PersistenceClass::PersistentState);
+        assert!(current
+            .evidence
+            .iter()
+            .any(|e| e.kind == EvidenceKind::DirectCgroupWrite));
+        assert_eq!(
+            db.get_path_by_id(entry.0.path_id).unwrap().unwrap().size,
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn scan_batch_rolls_back_metadata_and_associations_on_error() {
+        let db = StateDb::open_in_memory().unwrap();
+        let app = AppIdentity::new(AppId::desktop("scan-atomic"), "Scan Atomic");
+        db.upsert_app(&app).unwrap();
+        let first = scan_entry(&db, &app.app_id, "/scan/first");
+        let second = scan_entry(&db, &app.app_id, "/scan/fail");
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_scan BEFORE INSERT ON path_associations
+             WHEN (SELECT canonical_path FROM paths WHERE path_id=NEW.path_id)='/scan/fail'
+             BEGIN SELECT RAISE(ABORT, 'scan batch failure'); END;",
+            )
+            .unwrap();
+        assert!(db.upsert_scanned_paths(&[first, second]).is_err());
+        let record = db.get_path_by_canonical("/scan/first").unwrap().unwrap();
+        assert_eq!(record.size, None);
+        assert!(db.associations_for_path(record.path_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn finishing_scan_preserves_dirty_generations_and_selective_root_scope() {
+        let db = StateDb::open_in_memory().unwrap();
+        let app = AppIdentity::new(AppId::desktop("scan-generation"), "Scan Generation");
+        db.upsert_app(&app).unwrap();
+        db.mark_dirty(&app.app_id, None, true).unwrap();
+        db.mark_dirty_root(&app.app_id, "/scan/install", None, true)
+            .unwrap();
+        let generation = db.capture_generation(&app.app_id).unwrap();
+        db.mark_dirty_root(&app.app_id, "/scan/new", None, true)
+            .unwrap();
+        assert!(!db
+            .finish_reconciliation(&app.app_id, generation, None)
+            .unwrap());
+        assert_eq!(db.list_dirty_roots(Some(&app.app_id)).unwrap().len(), 2);
+        assert!(db.list_dirty_apps().unwrap()[0].requires_reconciliation);
+        let generation = db.capture_generation(&app.app_id).unwrap();
+        assert!(db
+            .finish_reconciliation(&app.app_id, generation, Some(&["/scan/install".into()]))
+            .unwrap());
+        assert_eq!(db.list_dirty_roots(Some(&app.app_id)).unwrap().len(), 1);
+        assert!(db.list_dirty_apps().unwrap()[0].requires_reconciliation);
+        assert!(db
+            .finish_reconciliation(&app.app_id, generation, None)
+            .unwrap());
+        assert!(db.list_dirty_roots(Some(&app.app_id)).unwrap().is_empty());
+        assert!(!db.list_dirty_apps().unwrap()[0].requires_reconciliation);
+    }
 
     #[test]
     fn restored_association_batch_rolls_back_on_mid_batch_failure() {

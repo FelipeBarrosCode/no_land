@@ -625,13 +625,18 @@ async fn upload(
     phase(
         agent,
         op,
-        BackupState::Completed,
-        "completed",
-        "App synchronized and uploaded",
+        BackupState::Committing,
+        "releasing_repository",
+        "App uploaded; finalizing repository admission",
         manifest.files.len() as u64,
         &metrics,
     )?;
-    agent.db.set_operation_progress(op.operation_id, None)?;
+    crate::operation_diagnostics::prepare_completion(
+        agent,
+        op.operation_id,
+        BackupState::Committing.as_str(),
+        BackupState::Completed.as_str(),
+    )?;
     Ok(manifest)
 }
 
@@ -713,7 +718,10 @@ mod tests {
         let f = Fixture::new();
         std::fs::write(f.data.join("save.dat"), b"saved").unwrap();
         let master = MasterKey::generate();
-        let manifest = f.backup(&master, BackupMode::CompleteApplication).await.unwrap();
+        let manifest = f
+            .backup(&master, BackupMode::CompleteApplication)
+            .await
+            .unwrap();
         assert!(restore_roots(&f.agent, &manifest).is_ok());
         for (root, path) in [
             ("$XDG_DATA_HOME", "other-app/save.dat"),
@@ -727,7 +735,9 @@ mod tests {
             assert!(restore_roots(&f.agent, &bad).is_err(), "{root}/{path}");
             bad.files = manifest.files.clone();
             bad.tombstones.push(ManifestTombstone {
-                logical_root: root.into(), relative_path: path.into(), reason: "deleted".into(),
+                logical_root: root.into(),
+                relative_path: path.into(),
+                reason: "deleted".into(),
             });
             assert!(restore_roots(&f.agent, &bad).is_err());
         }

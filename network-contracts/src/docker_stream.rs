@@ -20,10 +20,9 @@ pub const DOCKER_SERVICE_TAG_BYTES: usize = 2;
 /// Quinn's application-datagram capacity already excludes QUIC framing. Both
 /// peers must support this budget; it is not a claim about audio/control sizes,
 /// which remain subject to the per-datagram negotiated-capacity check.
-pub const DOCKER_REQUIRED_DATAGRAM_CAPACITY: usize =
-    DOCKER_GAMESTREAM_PACKET_CEILING as usize
-        + DOCKER_MEDIA_FRAMING_RESERVE
-        + DOCKER_SERVICE_TAG_BYTES;
+pub const DOCKER_REQUIRED_DATAGRAM_CAPACITY: usize = DOCKER_GAMESTREAM_PACKET_CEILING as usize
+    + DOCKER_MEDIA_FRAMING_RESERVE
+    + DOCKER_SERVICE_TAG_BYTES;
 
 /// Local desktop helper/supervisor IPC only; not part of the QUIC /1 wire
 /// protocol. The supervisor supplies generation identity through its fresh,
@@ -208,8 +207,14 @@ mod tests {
             (Udp, 47999, Control),
             (Udp, 48000, Audio),
         ] {
-            assert_eq!(DockerStreamService::from_local_port(kind, port), Some(service));
-            assert_eq!(service.destination(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            assert_eq!(
+                DockerStreamService::from_local_port(kind, port),
+                Some(service)
+            );
+            assert_eq!(
+                service.destination(),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+            );
             let other = if kind == Tcp { Udp } else { Tcp };
             assert_eq!(DockerStreamService::from_local_port(other, port), None);
         }

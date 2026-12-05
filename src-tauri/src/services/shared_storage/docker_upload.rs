@@ -24,6 +24,13 @@ struct Agent {
 
 pub(crate) async fn selected(context: &AppContext, rental: u64) -> bool {
     let state = context.load_state().await;
+    selected_in_state(&state, rental)
+}
+
+pub(super) fn selected_in_state(
+    state: &crate::models::app_state::PersistedAppState,
+    rental: u64,
+) -> bool {
     state
         .provisioned_servers
         .iter()
@@ -35,6 +42,23 @@ pub(crate) async fn selected(context: &AppContext, rental: u64) -> bool {
                 .flatten()
         })
         == Some(crate::models::app_state::ExecutionBackend::Docker)
+}
+
+pub(super) async fn browse(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    cloud_params: Option<Value>,
+) -> AppResult<Vec<SharedStorageObjectEntry>> {
+    let agent = Agent::connect(context, remote, rental).await?;
+    if let Some(params) = cloud_params {
+        let catalog = agent.call("ListCloudCatalog", params).await?;
+        agent_handoff::parse_agent_catalog(&catalog)?;
+        Ok(agent_handoff::catalog_to_entries(&catalog))
+    } else {
+        let apps = agent.call("ListDockerUploadApps", json!({})).await?;
+        Ok(inventory_entries(&apps))
+    }
 }
 
 pub(crate) async fn remote(context: &AppContext, rental: u64) -> AppResult<RemoteExec> {
@@ -252,6 +276,7 @@ pub(crate) async fn upload(
     paths: &[String],
     _performance: BackupPerformanceMode,
 ) -> AppResult<String> {
+    let _invalidate = super::browse::BrowseMutationGuard::new(context);
     let ids = selection(paths)?;
     let agent = Agent::connect(context, remote, rental).await?;
     verify_destination(context).await?;
@@ -293,11 +318,13 @@ pub(crate) async fn upload(
             .as_str()
             .ok_or_else(|| AppError::State("Docker upload returned no operation ID".into()))?
             .to_owned();
-        *context.active_agent_operation.write().await = Some(ActiveAgentOperation {
-            instance_id: rental,
-            operation_id: id.clone(),
-            kind: "backup".into(),
-        });
+        context
+            .retain_agent_operation(ActiveAgentOperation {
+                instance_id: rental,
+                operation_id: id.clone(),
+                kind: "backup".into(),
+            })
+            .await;
         let outcome = tokio::time::timeout(Duration::from_secs(2 * 60 * 60), async {
             loop {
                 if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
@@ -331,14 +358,7 @@ pub(crate) async fn upload(
                 .call("CancelOperation", json!({"operation_id": id}))
                 .await;
         }
-        let mut current = context.active_agent_operation.write().await;
-        if current
-            .as_ref()
-            .is_some_and(|operation| operation.operation_id == id)
-        {
-            *current = None;
-        }
-        drop(current);
+        context.clear_agent_operation(rental, &id).await;
         outcome.map_err(|_| AppError::Timeout("Docker upload timed out".into()))??;
     }
     Ok("Selected applications synchronized and uploaded".into())
@@ -402,6 +422,7 @@ pub(crate) async fn restore(
     rental: u64,
     paths: &[String],
 ) -> AppResult<String> {
+    let _invalidate = super::browse::BrowseMutationGuard::new(context);
     if paths.is_empty() {
         return Err(AppError::InvalidInput(
             "Select a backup bundle to sync.".into(),
@@ -429,11 +450,13 @@ pub(crate) async fn restore(
             .as_str()
             .ok_or_else(|| AppError::State("Docker restore returned no operation ID".into()))?
             .to_owned();
-        *context.active_agent_operation.write().await = Some(ActiveAgentOperation {
-            instance_id: rental,
-            operation_id: id.clone(),
-            kind: "restore".into(),
-        });
+        context
+            .retain_agent_operation(ActiveAgentOperation {
+                instance_id: rental,
+                operation_id: id.clone(),
+                kind: "restore".into(),
+            })
+            .await;
         let outcome = tokio::time::timeout(Duration::from_secs(2 * 60 * 60), async {
             loop {
                 if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
@@ -464,11 +487,7 @@ pub(crate) async fn restore(
                 .call("CancelOperation", json!({"operation_id": id}))
                 .await;
         }
-        let mut current = context.active_agent_operation.write().await;
-        if current.as_ref().is_some_and(|op| op.operation_id == id) {
-            *current = None;
-        }
-        drop(current);
+        context.clear_agent_operation(rental, &id).await;
         outcome.map_err(|_| AppError::Timeout("Docker restore timed out".into()))??;
     }
     Ok("Selected backup bundles synced to the Docker desktop".into())

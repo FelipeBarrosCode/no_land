@@ -15,11 +15,13 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
 use noland_network_contracts::docker_stream::{
     DockerRelaySnapshot, DockerRelayState, DOCKER_GAMESTREAM_PACKET_CEILING,
     DOCKER_RELAY_DIAGNOSTICS_FILE, DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES,
     DOCKER_RELAY_DIAGNOSTICS_VERSION, DOCKER_REQUIRED_DATAGRAM_CAPACITY,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -31,8 +33,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::errors::{AppError, AppResult};
 use super::{app_context::AppContext, remote_exec::RemoteExec};
+use crate::errors::{AppError, AppResult};
 
 const HELPER: &str = include_str!("../../../streaming-images/vast-docker/start-relay.py");
 const START_TIMEOUT: Duration = Duration::from_secs(45);
@@ -43,7 +45,9 @@ const DIAGNOSTICS_STALE_AFTER: Duration = Duration::from_secs(5);
 const TCP: [u16; 3] = [47989, 47984, 48010];
 const UDP: [u16; 3] = [47998, 47999, 48000];
 
-fn failure(message: &str) -> AppError { AppError::Provisioning(message.into()) }
+fn failure(message: &str) -> AppError {
+    AppError::Provisioning(message.into())
+}
 
 #[derive(Clone)]
 struct Control {
@@ -105,19 +109,27 @@ pub fn diagnostics(instance_id: u64, generation: Uuid) -> Option<RelaySessionDia
     let owner = slots().lock().get(&instance_id).cloned()?;
     let shared = owner.diagnostics.lock().clone()?;
     let state = shared.lock();
-    if state.generation != generation { return None; }
+    if state.generation != generation {
+        return None;
+    }
     let running = owner.current.lock().as_ref().is_some_and(|control| {
-        control.generation == generation && !*control.done.borrow() && control.done.has_changed().is_ok()
+        control.generation == generation
+            && !*control.done.borrow()
+            && control.done.has_changed().is_ok()
     });
-    let sample_age_ms = state.sample.as_ref().map(|(_, received)| {
-        received.elapsed().as_millis().min(u64::MAX as u128) as u64
-    });
+    let sample_age_ms = state
+        .sample
+        .as_ref()
+        .map(|(_, received)| received.elapsed().as_millis().min(u64::MAX as u128) as u64);
     Some(RelaySessionDiagnostics {
         generation,
         running,
         sample_age_ms,
         issue: state.issue.or_else(|| {
-            state.sample.as_ref().filter(|(_, received)| received.elapsed() >= DIAGNOSTICS_STALE_AFTER)
+            state
+                .sample
+                .as_ref()
+                .filter(|(_, received)| received.elapsed() >= DIAGNOSTICS_STALE_AFTER)
                 .map(|_| RelayDiagnosticsIssue::Stale)
         }),
         snapshot: state.sample.as_ref().map(|(snapshot, _)| snapshot.clone()),
@@ -136,9 +148,13 @@ impl RelaySession {
     pub fn is_running(&self) -> bool {
         !*self.control.done.borrow() && self.control.done.has_changed().is_ok()
     }
-    pub async fn stop(&self) -> AppResult<()> { stop_control(&self.control).await }
+    pub async fn stop(&self) -> AppResult<()> {
+        stop_control(&self.control).await
+    }
 
-    pub fn generation(&self) -> Uuid { self.control.generation }
+    pub fn generation(&self) -> Uuid {
+        self.control.generation
+    }
 
     pub fn diagnostics(&self) -> Option<RelaySessionDiagnostics> {
         diagnostics(self.instance_id, self.control.generation)
@@ -160,22 +176,30 @@ async fn stop_control(control: &Control) -> AppResult<()> {
     let mut done = control.done.clone();
     timeout(Duration::from_secs(5), async {
         while !*done.borrow_and_update() {
-            if done.changed().await.is_err() { break; }
+            if done.changed().await.is_err() {
+                break;
+            }
         }
-    }).await.map_err(|_| failure("Relay cleanup timed out"))
+    })
+    .await
+    .map_err(|_| failure("Relay cleanup timed out"))
 }
 
 /// Stops startup or streaming for this instance; does not affect other instances.
 pub async fn stop(instance_id: u64) -> AppResult<()> {
     let control = slot(instance_id).current.lock().clone();
-    if let Some(control) = control { stop_control(&control).await?; }
+    if let Some(control) = control {
+        stop_control(&control).await?;
+    }
     Ok(())
 }
 
 struct CancelOnDrop(Option<watch::Sender<bool>>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some(sender) = &self.0 { sender.send_replace(true); }
+        if let Some(sender) = &self.0 {
+            sender.send_replace(true);
+        }
     }
 }
 
@@ -193,10 +217,14 @@ pub async fn start(
     mapped_udp_port: u16,
 ) -> AppResult<RelaySession> {
     if instance_id == 0 || endpoint_host.is_empty() || mapped_udp_port == 0 {
-        return Err(failure("An instance and explicit relay UDP endpoint are required"));
+        return Err(failure(
+            "An instance and explicit relay UDP endpoint are required",
+        ));
     }
     if !std::fs::metadata(known_hosts).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return Err(failure("A populated pinned SSH known_hosts file is required"));
+        return Err(failure(
+            "A populated pinned SSH known_hosts file is required",
+        ));
     }
     let slot = slot(instance_id);
     // Interrupt an in-flight start before waiting for its serialization gate.
@@ -207,10 +235,16 @@ pub async fn start(
         .await
         .map_err(|_| failure("Timed out waiting for the previous relay startup"))?;
     let previous = slot.current.lock().clone();
-    if let Some(previous) = previous { stop_control(&previous).await?; }
+    if let Some(previous) = previous {
+        stop_control(&previous).await?;
+    }
     let (cancel, cancel_rx) = watch::channel(false);
     let (done_tx, done) = watch::channel(false);
-    let control = Control { generation: Uuid::new_v4(), cancel, done };
+    let control = Control {
+        generation: Uuid::new_v4(),
+        cancel,
+        done,
+    };
     let mut cancel_on_drop = CancelOnDrop(Some(control.cancel.clone()));
     *slot.current.lock() = Some(control.clone());
     let diagnostics = Arc::new(parking_lot::Mutex::new(DiagnosticsState {
@@ -229,12 +263,18 @@ pub async fn start(
     let generation = control.generation;
     let owner = slot.clone();
     tokio::spawn(async move {
-        let mut resources = Resources { diagnostics: Some(diagnostics), ..Resources::default() };
+        let mut resources = Resources {
+            diagnostics: Some(diagnostics),
+            ..Resources::default()
+        };
         let interrupted = async {
             let mut cancel_rx = cancel_rx;
             loop {
-                if *cancel_rx.borrow_and_update() || quit.load(Ordering::SeqCst)
-                    || cancelled.load(Ordering::SeqCst) || context_alive.strong_count() == 0 {
+                if *cancel_rx.borrow_and_update()
+                    || quit.load(Ordering::SeqCst)
+                    || cancelled.load(Ordering::SeqCst)
+                    || context_alive.strong_count() == 0
+                {
                     break;
                 }
                 tokio::select! {
@@ -262,12 +302,20 @@ pub async fn start(
         resources.cleanup().await;
         // Never let an old generation erase a newer registry entry.
         let mut current = owner.current.lock();
-        if current.as_ref().is_some_and(|c| c.generation == generation) { *current = None; }
+        if current.as_ref().is_some_and(|c| c.generation == generation) {
+            *current = None;
+        }
         done_tx.send_replace(true);
     });
-    let loopback = ready_rx.await.map_err(|_| failure("Relay supervisor stopped"))??;
+    let loopback = ready_rx
+        .await
+        .map_err(|_| failure("Relay supervisor stopped"))??;
     cancel_on_drop.0 = None;
-    Ok(RelaySession { instance_id, loopback, control })
+    Ok(RelaySession {
+        instance_id,
+        loopback,
+        control,
+    })
 }
 
 #[derive(Default)]
@@ -279,36 +327,55 @@ struct Resources {
 }
 impl Resources {
     fn diagnostic_issue(&self, issue: RelayDiagnosticsIssue) {
-        if let Some(state) = &self.diagnostics { state.lock().issue = Some(issue); }
+        if let Some(state) = &self.diagnostics {
+            state.lock().issue = Some(issue);
+        }
     }
 
     async fn refresh_diagnostics(&self) -> AppResult<()> {
-        let (Some(directory), Some(state)) = (&self.directory, &self.diagnostics) else { return Ok(()); };
+        let (Some(directory), Some(state)) = (&self.directory, &self.diagnostics) else {
+            return Ok(());
+        };
         let path = directory.0.join(DOCKER_RELAY_DIAGNOSTICS_FILE);
         let read = timeout(DIAGNOSTICS_READ_TIMEOUT, async {
             let metadata = tokio::fs::symlink_metadata(&path).await?;
             if !metadata.is_file() || metadata.len() > DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES as u64 {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid diagnostic file"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid diagnostic file",
+                ));
             }
             let file = tokio::fs::File::open(&path).await?;
             let metadata = file.metadata().await?;
             if !metadata.is_file() || metadata.len() > DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES as u64 {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid diagnostic file"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid diagnostic file",
+                ));
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 if metadata.permissions().mode() & 0o077 != 0 {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Diagnostic file is not private"));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Diagnostic file is not private",
+                    ));
                 }
             }
             let mut bytes = Vec::new();
-            file.take(DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES as u64 + 1).read_to_end(&mut bytes).await?;
+            file.take(DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await?;
             if bytes.len() > DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Oversized diagnostic file"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Oversized diagnostic file",
+                ));
             }
             Ok::<_, std::io::Error>(bytes)
-        }).await;
+        })
+        .await;
         let bytes = match read {
             Ok(Ok(bytes)) => bytes,
             Err(_) => {
@@ -330,14 +397,21 @@ impl Resources {
         })?;
         if snapshot.version != DOCKER_RELAY_DIAGNOSTICS_VERSION {
             self.diagnostic_issue(RelayDiagnosticsIssue::UnsupportedVersion);
-            return Err(failure("Unsupported desktop relay diagnostics version; rebuild the pinned desktop helper"));
+            return Err(failure(
+                "Unsupported desktop relay diagnostics version; rebuild the pinned desktop helper",
+            ));
         }
         if snapshot.required_datagram_bytes != DOCKER_REQUIRED_DATAGRAM_CAPACITY
             || snapshot.gamestream_packet_ceiling != DOCKER_GAMESTREAM_PACKET_CEILING
             || (snapshot.state == DockerRelayState::Active
-                && !snapshot.max_datagram_bytes.is_some_and(|size| size >= DOCKER_REQUIRED_DATAGRAM_CAPACITY)) {
+                && !snapshot
+                    .max_datagram_bytes
+                    .is_some_and(|size| size >= DOCKER_REQUIRED_DATAGRAM_CAPACITY))
+        {
             self.diagnostic_issue(RelayDiagnosticsIssue::Invalid);
-            return Err(failure("Desktop relay reported an incompatible media capacity budget"));
+            return Err(failure(
+                "Desktop relay reported an incompatible media capacity budget",
+            ));
         }
         let mut state = state.lock();
         if let Some((previous, _)) = &state.sample {
@@ -345,7 +419,9 @@ impl Resources {
                 state.issue = Some(RelayDiagnosticsIssue::Invalid);
                 return Err(failure("Desktop relay diagnostics sequence regressed"));
             }
-            if snapshot.sequence == previous.sequence { return Ok(()); }
+            if snapshot.sequence == previous.sequence {
+                return Ok(());
+            }
         }
         state.sample = Some((snapshot, Instant::now()));
         state.issue = None;
@@ -355,7 +431,11 @@ impl Resources {
     fn children_alive(&mut self) -> AppResult<()> {
         let mut exited = false;
         for child in [&mut self.local, &mut self.ssh].into_iter().flatten() {
-            if child.try_wait().map_err(|_| failure("Unable to inspect relay process"))?.is_some() {
+            if child
+                .try_wait()
+                .map_err(|_| failure("Unable to inspect relay process"))?
+                .is_some()
+            {
                 exited = true;
                 break;
             }
@@ -367,9 +447,13 @@ impl Resources {
         Ok(())
     }
     async fn heartbeat(&mut self) -> AppResult<()> {
-        let stdin = self.ssh.as_mut().and_then(|c| c.stdin.as_mut())
+        let stdin = self
+            .ssh
+            .as_mut()
+            .and_then(|c| c.stdin.as_mut())
             .ok_or_else(|| failure("Relay SSH lease closed"))?;
-        timeout(Duration::from_secs(2), stdin.write_all(&[1])).await
+        timeout(Duration::from_secs(2), stdin.write_all(&[1]))
+            .await
             .map_err(|_| failure("Relay SSH lease timed out"))?
             .map_err(|_| failure("Relay SSH lease closed"))
     }
@@ -378,7 +462,9 @@ impl Resources {
             // Telemetry failures do not silently turn into healthy zero counters
             // and do not tear down an otherwise live media session.
             let _ = self.refresh_diagnostics().await;
-            if self.children_alive().is_err() { break; }
+            if self.children_alive().is_err() {
+                break;
+            }
             if self.heartbeat().await.is_err() {
                 self.diagnostic_issue(RelayDiagnosticsIssue::LeaseClosed);
                 break;
@@ -387,7 +473,10 @@ impl Resources {
         }
     }
     async fn cleanup(&mut self) {
-        let terminal_issue = self.diagnostics.as_ref().and_then(|state| state.lock().issue);
+        let terminal_issue = self
+            .diagnostics
+            .as_ref()
+            .and_then(|state| state.lock().issue);
         if let Some(mut local) = self.local.take() {
             let _ = local.start_kill();
             let _ = timeout(Duration::from_secs(1), local.wait()).await;
@@ -402,7 +491,9 @@ impl Resources {
         }
         let _ = self.refresh_diagnostics().await;
         // Reading a final valid sample must not erase why the supervisor stopped.
-        if let Some(issue) = terminal_issue { self.diagnostic_issue(issue); }
+        if let Some(issue) = terminal_issue {
+            self.diagnostic_issue(issue);
+        }
         self.directory.take();
     }
 }
@@ -412,12 +503,20 @@ impl PrivateDirectory {
     fn new(instance: u64) -> AppResult<Self> {
         // Until an ACL-private implementation is available, fail closed on Windows.
         #[cfg(not(unix))]
-        { let _ = instance; Err(failure("Private relay identity storage is not implemented on this platform")) }
+        {
+            let _ = instance;
+            Err(failure(
+                "Private relay identity storage is not implemented on this platform",
+            ))
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            let path = std::env::temp_dir().join(format!("noland-relay-{instance}-{}", Uuid::new_v4()));
-            std::fs::DirBuilder::new().mode(0o700).create(&path)
+            let path =
+                std::env::temp_dir().join(format!("noland-relay-{instance}-{}", Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
                 .map_err(|_| failure("Unable to create private relay directory"))?;
             Ok(Self(path))
         }
@@ -433,45 +532,77 @@ impl PrivateDirectory {
             options.mode(if executable { 0o700 } else { 0o600 });
         }
         let _ = executable;
-        options.open(&path).and_then(|mut f| f.write_all(bytes))
+        options
+            .open(&path)
+            .and_then(|mut f| f.write_all(bytes))
             .map_err(|_| failure("Unable to write private relay file"))?;
         Ok(path)
     }
 }
 impl Drop for PrivateDirectory {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
-struct Identity { leaf: Vec<u8>, key: Vec<u8> }
-struct Credentials { issuer: Vec<u8>, client: Identity, server: Identity }
+struct Identity {
+    leaf: Vec<u8>,
+    key: Vec<u8>,
+}
+struct Credentials {
+    issuer: Vec<u8>,
+    client: Identity,
+    server: Identity,
+}
 fn credentials() -> AppResult<Credentials> {
     let build = || -> Result<Credentials, rcgen::Error> {
         let mut ca = CertificateParams::default();
         ca.not_before = time::OffsetDateTime::now_utc() - time::Duration::minutes(5);
         ca.not_after = time::OffsetDateTime::now_utc() + time::Duration::hours(9);
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::DigitalSignature];
+        ca.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
         let ca_key = KeyPair::generate()?;
         let (not_before, not_after) = (ca.not_before, ca.not_after);
         let issuer = ca.self_signed(&ca_key)?;
         let make = |server: bool| -> Result<Identity, rcgen::Error> {
-            let names = if server { vec!["noland-docker-relay.invalid".into()] } else { vec![] };
+            let names = if server {
+                vec!["noland-docker-relay.invalid".into()]
+            } else {
+                vec![]
+            };
             let mut params = CertificateParams::new(names)?;
             params.not_before = not_before;
             params.not_after = not_after;
-            params.extended_key_usages = vec![if server { ExtendedKeyUsagePurpose::ServerAuth } else { ExtendedKeyUsagePurpose::ClientAuth }];
+            params.extended_key_usages = vec![if server {
+                ExtendedKeyUsagePurpose::ServerAuth
+            } else {
+                ExtendedKeyUsagePurpose::ClientAuth
+            }];
             let key = KeyPair::generate()?;
-            Ok(Identity { leaf: params.signed_by(&key, &issuer, &ca_key)?.der().to_vec(), key: key.serialize_der() })
+            Ok(Identity {
+                leaf: params.signed_by(&key, &issuer, &ca_key)?.der().to_vec(),
+                key: key.serialize_der(),
+            })
         };
-        Ok(Credentials { issuer: issuer.der().to_vec(), client: make(false)?, server: make(true)? })
+        Ok(Credentials {
+            issuer: issuer.der().to_vec(),
+            client: make(false)?,
+            server: make(true)?,
+        })
     };
     build().map_err(|_| failure("Unable to generate ephemeral relay identities"))
 }
 
 fn verify_artifact(bytes: &[u8], pin: &str) -> AppResult<()> {
-    if bytes.is_empty() || bytes.len() as u64 > MAX_ARTIFACT || pin.len() != 64
+    if bytes.is_empty()
+        || bytes.len() as u64 > MAX_ARTIFACT
+        || pin.len() != 64
         || !pin.bytes().all(|c| c.is_ascii_hexdigit())
-        || !hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(pin) {
+        || !hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(pin)
+    {
         return Err(failure("Local relay artifact SHA-256 verification failed"));
     }
     Ok(())
@@ -493,14 +624,34 @@ async fn loopback() -> AppResult<Ipv4Addr> {
     let ip = Ipv4Addr::LOCALHOST;
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
-    for port in TCP { tcp.push(TcpListener::bind((ip, port)).await.map_err(|_| failure("Relay loopback TCP port is occupied"))?); }
-    for port in UDP { udp.push(UdpSocket::bind((ip, port)).await.map_err(|_| failure("Relay loopback UDP port is occupied"))?); }
+    for port in TCP {
+        tcp.push(
+            TcpListener::bind((ip, port))
+                .await
+                .map_err(|_| failure("Relay loopback TCP port is occupied"))?,
+        );
+    }
+    for port in UDP {
+        udp.push(
+            UdpSocket::bind((ip, port))
+                .await
+                .map_err(|_| failure("Relay loopback UDP port is occupied"))?,
+        );
+    }
     Ok(ip)
 }
 
-async fn launch(remote: &RemoteExec, known_hosts: &Path, instance: u64, host: &str, port: u16, resources: &mut Resources) -> AppResult<Ipv4Addr> {
+async fn launch(
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance: u64,
+    host: &str,
+    port: u16,
+    resources: &mut Resources,
+) -> AppResult<Ipv4Addr> {
     // The remote supervisor binds IPv4; avoid choosing an unusable AAAA mapping.
-    let endpoint: SocketAddr = tokio::net::lookup_host((host, port)).await
+    let endpoint: SocketAddr = tokio::net::lookup_host((host, port))
+        .await
         .map_err(|_| failure("Unable to resolve relay endpoint"))?
         .find(|a| a.is_ipv4() && !a.ip().is_unspecified() && !a.ip().is_multicast())
         .ok_or_else(|| failure("Relay endpoint needs a usable IPv4 address"))?;
@@ -523,34 +674,79 @@ async fn launch(remote: &RemoteExec, known_hosts: &Path, instance: u64, host: &s
     let ip = loopback().await?;
     let command = format!("exec python3 -c '{}'", HELPER.replace('\'', "'\\''"));
     let mut ssh = remote.pinned_automation_command(&command, known_hosts)?;
-    ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    resources.ssh = Some(ssh.spawn().map_err(|_| failure("Unable to start pinned relay SSH session"))?);
+    ssh.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    resources.ssh = Some(
+        ssh.spawn()
+            .map_err(|_| failure("Unable to start pinned relay SSH session"))?,
+    );
     let child = resources.ssh.as_mut().unwrap();
-    child.stdin.as_mut().unwrap().write_all(&payload).await.map_err(|_| failure("Unable to upload relay identity over pinned SSH"))?;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&payload)
+        .await
+        .map_err(|_| failure("Unable to upload relay identity over pinned SSH"))?;
     let mut ack = [0u8; 7];
-    child.stdout.as_mut().unwrap().read_exact(&mut ack).await.map_err(|_| failure("Remote relay supervisor did not start"))?;
-    if &ack != b"READY1\n" { return Err(failure("Invalid remote relay supervisor response")); }
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ack)
+        .await
+        .map_err(|_| failure("Remote relay supervisor did not start"))?;
+    if &ack != b"READY1\n" {
+        return Err(failure("Invalid remote relay supervisor response"));
+    }
     // Stderr remains discarded: never surface arbitrary helper or credential
     // errors. Only bounded, typed diagnostics in this private generation are read.
     let mut local = Command::new(binary);
-    local.arg("--certificate").arg(cert).arg("--private-key").arg(key)
-        .arg("--peer-issuer").arg(issuer).arg("--peer-leaf").arg(leaf)
-        .arg("--diagnostics-directory").arg(&directory.0)
+    local
+        .arg("--certificate")
+        .arg(cert)
+        .arg("--private-key")
+        .arg(key)
+        .arg("--peer-issuer")
+        .arg(issuer)
+        .arg("--peer-leaf")
+        .arg(leaf)
+        .arg("--diagnostics-directory")
+        .arg(&directory.0)
         .args(["--lifetime-seconds", "28800", "desktop", "--remote"])
-        .arg(endpoint.to_string()).arg("--moonlight-loopback").arg(ip.to_string())
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-    resources.local = Some(local.spawn().map_err(|_| failure("Unable to execute native desktop relay artifact"))?);
+        .arg(endpoint.to_string())
+        .arg("--moonlight-loopback")
+        .arg(ip.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    resources.local = Some(
+        local
+            .spawn()
+            .map_err(|_| failure("Unable to execute native desktop relay artifact"))?,
+    );
     loop {
         resources.refresh_diagnostics().await?;
         resources.children_alive()?;
         resources.heartbeat().await?;
         let mut ready = resources.diagnostics.as_ref().is_some_and(|state| {
-            state.lock().sample.as_ref().is_some_and(|(snapshot, received)| {
-                snapshot.state == DockerRelayState::Active && received.elapsed() < DIAGNOSTICS_STALE_AFTER
-            })
+            state
+                .lock()
+                .sample
+                .as_ref()
+                .is_some_and(|(snapshot, received)| {
+                    snapshot.state == DockerRelayState::Active
+                        && received.elapsed() < DIAGNOSTICS_STALE_AFTER
+                })
         });
         for port in TCP {
-            ready &= matches!(timeout(Duration::from_millis(100), TcpStream::connect((ip, port))).await, Ok(Ok(_)));
+            ready &= matches!(
+                timeout(Duration::from_millis(100), TcpStream::connect((ip, port))).await,
+                Ok(Ok(_))
+            );
         }
         if ready {
             // Listeners are created only after TLS and exact pin verification. Allow
@@ -596,8 +792,14 @@ mod tests {
         let directory = PrivateDirectory::new(42).unwrap();
         let root = directory.0.clone();
         let key = directory.write("key", b"secret", false).unwrap();
-        assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(std::fs::metadata(key).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(directory.write("key", b"overwrite", false).is_err());
         drop(directory);
         assert!(!root.exists());
@@ -612,7 +814,11 @@ mod tests {
         let (old_cancel, old_rx) = watch::channel(false);
         let (new_cancel, new_rx) = watch::channel(false);
         let (_done, done) = watch::channel(true);
-        let old = Control { generation: Uuid::new_v4(), cancel: old_cancel, done };
+        let old = Control {
+            generation: Uuid::new_v4(),
+            cancel: old_cancel,
+            done,
+        };
         let current = Control {
             generation: Uuid::new_v4(),
             cancel: new_cancel,
@@ -637,8 +843,14 @@ mod tests {
     async fn stop_waits_for_cleanup_completion() {
         let (cancel, cancel_rx) = watch::channel(false);
         let (done_tx, done) = watch::channel(false);
-        let control = Control { generation: Uuid::new_v4(), cancel, done };
-        assert!(timeout(Duration::from_millis(20), stop_control(&control)).await.is_err());
+        let control = Control {
+            generation: Uuid::new_v4(),
+            cancel,
+            done,
+        };
+        assert!(timeout(Duration::from_millis(20), stop_control(&control))
+            .await
+            .is_err());
         assert!(*cancel_rx.borrow());
         done_tx.send_replace(true);
         stop_control(&control).await.unwrap();

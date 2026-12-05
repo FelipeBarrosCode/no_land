@@ -17,7 +17,6 @@ pub struct InstanceManager {
 }
 
 impl InstanceManager {
-
     pub async fn wait_until_ssh_ready<F>(
         &self,
         api: &VastApiClient,

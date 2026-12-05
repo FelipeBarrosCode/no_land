@@ -44,6 +44,25 @@ fn write_startup_diagnostic(stage: &str, message: &str) {
 }
 
 fn main() {
+    // Read-only package validation through the same resolver used before
+    // elevation. Do this before logging/Tauri setup creates any application state.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--verify-packaged-net-helper")
+    {
+        match services::wireguard::locate_noland_net_helper_binary() {
+            Some(path) => {
+                eprintln!("Verified packaged network helper: {}", path.display());
+                std::process::exit(0);
+            }
+            None => {
+                eprintln!(
+                    "Packaged network helper is missing or failed runtime integrity validation"
+                );
+                std::process::exit(1);
+            }
+        }
+    }
     init_logging();
 
     tauri::Builder::default()
@@ -354,6 +373,7 @@ fn main() {
                 reqwest::Client::new(),
                 app_data_dir.join("software-artwork-cache.json"),
             );
+            let mcp_config = initial_state.mcp.clone();
             let context = AppContext::new(config, state_store, initial_state);
             let automatic_network_context = context.clone();
             tauri::async_runtime::spawn(async move {
@@ -428,7 +448,7 @@ fn main() {
             });
             let performance_overlay = moonlight_manager.performance_overlay.clone();
             app.manage(moonlight_manager);
-            mcp::initialize(app.handle(), context.clone());
+            mcp::initialize(app.handle(), context.clone(), mcp_config);
             services::feedback::FeedbackProgramService::start(app.handle().clone(), context.clone());
             moonlight::platform::performance_overlay::start(app.handle().clone(), performance_overlay);
 
@@ -648,8 +668,13 @@ fn main() {
             trigger_instance_backup_for,
             sync_instance_from_shared_storage,
             list_instance_shared_storage_objects,
+            get_instance_storage_browse_snapshot,
+            prepare_instance_storage_helper,
             sync_instance_from_shared_storage_selected,
             list_instance_exportable_storage_objects,
+            prepare_storage_deletion,
+            confirm_storage_deletion,
+            get_storage_operation_status,
             save_instance_to_shared_storage_selected,
             cancel_shared_storage_operation,
             get_instance_backup_status,

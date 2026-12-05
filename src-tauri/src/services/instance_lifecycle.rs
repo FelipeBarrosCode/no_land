@@ -13,8 +13,8 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         app_state::{
-            BackupPerformanceMode, InstanceState, MoonlightState, OrchestrationState,
-            PostWireGuardSetupState, ProvisionedServerState, WireGuardState,
+            InstanceState, MoonlightState, OrchestrationState, PostWireGuardSetupState,
+            ProvisionedServerState, WireGuardState,
         },
         vast::VastInstance,
     },
@@ -289,7 +289,10 @@ impl InstanceLifecycleService {
                         });
 
                     let record = &mut state.provisioned_servers[index];
-                    record.execution_backend = super::runtime_backend::effective_backend(instance, record.execution_backend);
+                    record.execution_backend = super::runtime_backend::effective_backend(
+                        instance,
+                        record.execution_backend,
+                    );
                     if state.instance.instance_id == Some(instance.id) {
                         state.instance.execution_backend = record.execution_backend;
                         record.offer_id = state.instance.offer_id.or(record.offer_id);
@@ -492,7 +495,9 @@ impl InstanceLifecycleService {
     ) -> AppResult<InstanceActionGuard> {
         let provisioning = context.orchestration_guard.lock().await;
         if context.quit_rental_cleanup.load(Ordering::SeqCst) {
-            return Err(AppError::Command("No Land is destroying rentals before quitting.".into()));
+            return Err(AppError::Command(
+                "No Land is destroying rentals before quitting.".into(),
+            ));
         }
         if *provisioning {
             return Err(AppError::Command("Provisioning is running; wait for its current stage before another machine mutation".into()));
@@ -752,7 +757,7 @@ impl InstanceLifecycleService {
         result
     }
 
-    /// Run backup before pause/destroy if shared storage is configured.
+    /// Run backup before pause if shared storage is configured.
     async fn maybe_run_backup_first(context: &AppContext, instance_id: u64) -> AppResult<()> {
         let state = context.state.read().await;
         let provisioning_completed = state
@@ -965,7 +970,6 @@ impl InstanceLifecycleService {
             &target_user,
             &["*".to_string()],
             "manual",
-            BackupPerformanceMode::Balanced,
         )
         .await?;
         SharedStorageManager::get_backup_status(context).await
@@ -992,39 +996,16 @@ impl InstanceLifecycleService {
         );
         if super::shared_storage::docker_upload::selected(context, instance_id).await {
             let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
-            return super::shared_storage::docker_upload::catalog(context, &remote, instance_id).await;
+            return super::shared_storage::docker_upload::catalog(context, &remote, instance_id)
+                .await;
         }
-        // Catalog reads can install the VM state-agent, so admit the backend first.
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
-        let api_key = {
-            let state = context.state.read().await;
-            state.credentials.vast_api_key.clone()
-        };
-
-        if api_key.trim().is_empty() {
-            return Err(AppError::InvalidInput(
-                "Vast API key is missing.".to_string(),
-            ));
-        }
-
-        let vast = VastApiClient::new(
-            context.http_client.clone(),
-            context.config.vast_base_url.clone(),
-            api_key,
-        );
-
-        let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
-        let result =
-            SharedStorageManager::list_remote_objects(context, &remote, &target_user).await;
-        if let Ok(entries) = &result {
-            info!(
-                instance_id = instance_id,
-                count = entries.len(),
-                "instance lifecycle list_shared_storage_objects complete"
-            );
-        }
-        result
+        super::shared_storage::browse::list(
+            context,
+            instance_id,
+            super::shared_storage::browse::BrowseTarget::Cloud,
+        )
+        .await
     }
 
     pub async fn sync_instance_from_shared_storage_selected(
@@ -1036,8 +1017,12 @@ impl InstanceLifecycleService {
             let _action = Self::begin_action(context, instance_id, "storage restore").await?;
             let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
             return super::shared_storage::docker_upload::restore(
-                context, &remote, instance_id, &selected_paths,
-            ).await;
+                context,
+                &remote,
+                instance_id,
+                &selected_paths,
+            )
+            .await;
         }
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage restore").await?;
@@ -1091,39 +1076,30 @@ impl InstanceLifecycleService {
             return super::shared_storage::docker_upload::list(context, &remote, instance_id).await;
         }
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
-        let api_key = {
-            let state = context.state.read().await;
-            state.credentials.vast_api_key.clone()
-        };
-        if api_key.trim().is_empty() {
-            return Err(AppError::InvalidInput(
-                "Vast API key is missing.".to_string(),
-            ));
-        }
-
-        let vast = VastApiClient::new(
-            context.http_client.clone(),
-            context.config.vast_base_url.clone(),
-            api_key,
-        );
-
-        let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
-        SharedStorageManager::list_local_objects(context, &remote, &target_user).await
+        super::shared_storage::browse::list(
+            context,
+            instance_id,
+            super::shared_storage::browse::BrowseTarget::RemotePc,
+        )
+        .await
     }
 
     pub async fn save_instance_to_shared_storage_selected(
         context: &AppContext,
         instance_id: u64,
         selected_paths: Vec<String>,
-        performance_mode: BackupPerformanceMode,
     ) -> AppResult<String> {
         if super::shared_storage::docker_upload::selected(context, instance_id).await {
             let _action = Self::begin_action(context, instance_id, "storage backup").await?;
             let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
             return super::shared_storage::docker_upload::upload(
-                context, &remote, instance_id, &selected_paths, performance_mode,
-            ).await;
+                context,
+                &remote,
+                instance_id,
+                &selected_paths,
+                crate::models::app_state::BackupPerformanceMode::Fast,
+            )
+            .await;
         }
         super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         let _action = Self::begin_action(context, instance_id, "storage backup").await?;
@@ -1151,7 +1127,6 @@ impl InstanceLifecycleService {
             instance_id,
             &target_user,
             &selected_paths,
-            performance_mode,
         )
         .await
     }
@@ -1159,19 +1134,17 @@ impl InstanceLifecycleService {
     pub async fn cancel_shared_storage_operation(
         context: &AppContext,
         instance_id: u64,
+        operation_id: Option<&str>,
     ) -> AppResult<String> {
         let docker = super::shared_storage::docker_upload::selected(context, instance_id).await;
         if !docker {
             super::runtime_backend::require_streaming_backend(context, instance_id).await?;
         }
-        let operation = context
-            .active_agent_operation
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| {
-                AppError::InvalidInput("No shared storage operation is running.".into())
-            })?;
+        let operation = match operation_id {
+            Some(id) => context.agent_operation_by_id(instance_id, id).await,
+            None => context.active_agent_operation(instance_id, None).await,
+        }
+        .ok_or_else(|| AppError::InvalidInput("No shared storage operation is running.".into()))?;
         if operation.instance_id != instance_id {
             return Err(AppError::InvalidInput(
                 "The running shared storage operation belongs to a different instance.".into(),
@@ -1180,8 +1153,17 @@ impl InstanceLifecycleService {
         if docker {
             let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
             return super::shared_storage::docker_upload::cancel(
-                context, &remote, instance_id, &operation.operation_id,
-            ).await;
+                context,
+                &remote,
+                instance_id,
+                &operation.operation_id,
+            )
+            .await;
+        }
+        // A user's cancellation intent must also veto the local lifecycle
+        // continuation if the cancel RPC is lost or races terminal completion.
+        if operation.kind == "seal" {
+            SharedStorageManager::request_seal_cancellation(instance_id, &operation.operation_id);
         }
         let api_key = {
             let state = context.state.read().await;
@@ -1196,9 +1178,6 @@ impl InstanceLifecycleService {
             api_key,
         );
         let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
-        crate::services::shared_storage::agent_runtime::ensure_state_agent(&remote, &target_user)
-            .await?;
         info!(
             instance_id,
             operation_id = %operation.operation_id,
@@ -1212,6 +1191,37 @@ impl InstanceLifecycleService {
         )
         .await?;
         Ok(result.to_string())
+    }
+
+    pub async fn storage_deletion(
+        context: &AppContext,
+        instance_id: u64,
+        target: &str,
+        selected_paths: Option<&[String]>,
+        plan_id: Option<&str>,
+    ) -> AppResult<serde_json::Value> {
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        let _action = Self::begin_action(context, instance_id, "storage deletion").await?;
+        let api_key = context.state.read().await.credentials.vast_api_key.clone();
+        if api_key.trim().is_empty() {
+            return Err(AppError::InvalidInput("Vast API key is missing.".into()));
+        }
+        let vast = VastApiClient::new(
+            context.http_client.clone(),
+            context.config.vast_base_url.clone(),
+            api_key,
+        );
+        let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
+        SharedStorageManager::deletion_request(
+            context,
+            &remote,
+            instance_id,
+            &context.config.audio_target_user,
+            target,
+            selected_paths,
+            plan_id,
+        )
+        .await
     }
 }
 

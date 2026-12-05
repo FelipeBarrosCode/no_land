@@ -21,8 +21,8 @@ use crate::{
         app_context::AppContext,
         instance_lifecycle::{InstanceActionGuard, InstanceLifecycleService},
         launch_library::{
-            check_launch_target, docker_launch_library, launch_remote_software, load_launch_entries,
-            load_launch_library, LaunchLibraryEntry,
+            check_launch_target, docker_launch_library, launch_remote_software,
+            load_launch_entries, load_launch_library, LaunchLibraryEntry,
         },
         remote_exec::RemoteExec,
         shared_storage::{
@@ -47,7 +47,12 @@ pub async fn get_instance_launch_library(
     context: State<'_, AppContext>,
 ) -> Result<LaunchLibraryResponse, FrontendError> {
     // Keep this entry point source-compatible with MCP and older callers.
-    read_instance_launch_library(instance_id, context.inner(), CatalogReadRequest::untracked()).await
+    read_instance_launch_library(
+        instance_id,
+        context.inner(),
+        CatalogReadRequest::untracked(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -82,7 +87,8 @@ async fn read_instance_launch_library(
     let check = || -> Result<(), FrontendError> {
         request.check()?;
         if context.quit_rental_cleanup.load(Ordering::SeqCst)
-            || context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+            || context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch
+        {
             return Err(AppError::Cancelled.into());
         }
         Ok(())
@@ -106,7 +112,14 @@ async fn read_instance_launch_library(
         let target_user = context.config.audio_target_user.clone();
         let launch_pc_available = launch_pc_available(context, instance_id).await;
         check()?;
-        load_launch_library(context, &remote, &target_user, instance_id, launch_pc_available).await?
+        load_launch_library(
+            context,
+            &remote,
+            &target_user,
+            instance_id,
+            launch_pc_available,
+        )
+        .await?
     };
     check()?;
     Ok(response)
@@ -130,7 +143,8 @@ pub async fn launch_instance_software(
             "Automatic game launch and Shared Storage restore are not yet supported for Docker. Use Launch PC and launch the game from the desktop.".into(),
         ).into());
     }
-    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id).await?;
+    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
+        .await?;
     let action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "library launch")
             .await?;
@@ -245,7 +259,10 @@ async fn execute_launch_job(
         .await
         .unwrap_or_else(|_| {
             tracing::error!(job_id = %job.job_id, "Launch worker stopped unexpectedly");
-            Err("The launch worker stopped unexpectedly. Check the instance before retrying.".into())
+            Err(
+                "The launch worker stopped unexpectedly. Check the instance before retrying."
+                    .into(),
+            )
         });
     job.finished_at = Some(chrono::Utc::now().to_rfc3339());
     match result {
@@ -273,7 +290,12 @@ async fn run_launch(
 ) -> Result<(), String> {
     let instance_id = job.instance_id;
     let app_id = job.app_id.clone();
-    set_launch_phase(job, "checking_target", "Checking the application on this instance").await;
+    set_launch_phase(
+        job,
+        "checking_target",
+        "Checking the application on this instance",
+    )
+    .await;
     let remote = super::build_remote_exec_for_instance(context, instance_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -357,11 +379,21 @@ async fn run_launch(
     }
 
     set_launch_phase(job, "starting_stream", "Starting the PC stream").await;
-    Box::pin(super::start_launch_pc_for_instance(app, instance_id, context, moonlight))
-        .await
-        .map_err(frontend_error_message)?;
+    Box::pin(super::start_launch_pc_for_instance(
+        app,
+        instance_id,
+        context,
+        moonlight,
+    ))
+    .await
+    .map_err(frontend_error_message)?;
     job.stream_started = true;
-    set_launch_phase(job, "launching_application", "Requesting application launch").await;
+    set_launch_phase(
+        job,
+        "launching_application",
+        "Requesting application launch",
+    )
+    .await;
 
     launch_remote_software(&remote, target_user, &entry)
         .await
@@ -399,7 +431,10 @@ struct RecentOperation {
     running: bool,
 }
 
-async fn interrupted_app_restore(remote: &RemoteExec, app_id: &str) -> Result<Option<Uuid>, String> {
+async fn interrupted_app_restore(
+    remote: &RemoteExec,
+    app_id: &str,
+) -> Result<Option<Uuid>, String> {
     let status = call_agent_raw(
         remote,
         "ListRecentOperations",
@@ -530,15 +565,19 @@ mod tests {
             assert!(error.contains(state));
         }
         assert!(require_completed_restore(&json!({})).is_err());
-        assert!(require_completed_restore(&json!({"operation_id": id, "state": "COMPLETED"})).is_ok());
+        assert!(
+            require_completed_restore(&json!({"operation_id": id, "state": "COMPLETED"})).is_ok()
+        );
     }
 
     #[test]
     fn restart_preserves_the_operation_identity_and_blocks_unfinished_restores() {
         let id = Uuid::new_v4();
-        let operation = |state, running| json!({
-            "operation_id": id, "kind": "restore", "state": state, "running": running,
-        });
+        let operation = |state, running| {
+            json!({
+                "operation_id": id, "kind": "restore", "state": state, "running": running,
+            })
+        };
         let status = |operations| json!({"operations": operations});
         let pending = check_recent_restores(status(vec![operation("APPLYING", true)])).unwrap_err();
         assert!(pending.contains(&id.to_string()));
@@ -547,7 +586,11 @@ mod tests {
             Some(id)
         );
         assert_eq!(
-            check_recent_restores(status(vec![operation("COMPLETED", false), operation("INTERRUPTED", false)])).unwrap(),
+            check_recent_restores(status(vec![
+                operation("COMPLETED", false),
+                operation("INTERRUPTED", false)
+            ]))
+            .unwrap(),
             None
         );
         assert!(check_recent_restores(json!({})).is_err());

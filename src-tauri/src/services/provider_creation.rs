@@ -10,8 +10,9 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         app_state::{
-            normalize_docker_template_hash, ExecutionBackend, OfferCandidate, ProviderCreationAttempt,
-            ProviderLaunchIntent, ProvisionedServerState, ServerPreferences,
+            normalize_docker_template_hash, ExecutionBackend, OfferCandidate,
+            ProviderCreationAttempt, ProviderLaunchIntent, ProvisionedServerState,
+            ServerPreferences,
         },
         vast::VastInstance,
     },
@@ -61,9 +62,14 @@ impl ProviderCreationService {
         if launch_intent.execution_backend != offer.execution_backend
             || launch_intent.candidate_key != offer.candidate_key()
         {
-            return Err(AppError::InvalidInput("The rental offer does not match the approved launch intent.".into()));
+            return Err(AppError::InvalidInput(
+                "The rental offer does not match the approved launch intent.".into(),
+            ));
         }
-        context.feedback.require_rental_enrollment(context, launch_intent.execution_backend).await?;
+        context
+            .feedback
+            .require_rental_enrollment(context, launch_intent.execution_backend)
+            .await?;
         let execution_backend = launch_intent.execution_backend;
         let feedback_context = context.clone();
         let feedback_offer = offer.clone();
@@ -96,7 +102,11 @@ impl ProviderCreationService {
             .update_state(|state| {
                 if state.pending_provider_creation.is_none()
                     && state.credentials.vast_api_key == provider_key
-                    && settings_match(&state.server_preferences, attempt.launch_intent.as_ref().expect("prepared intent"), quoted_preferences)
+                    && settings_match(
+                        &state.server_preferences,
+                        attempt.launch_intent.as_ref().expect("prepared intent"),
+                        quoted_preferences,
+                    )
                 {
                     state.pending_provider_creation = Some(attempt.clone());
                 }
@@ -240,7 +250,8 @@ impl ProviderCreationService {
         instance: &VastInstance,
         recovered: bool,
     ) -> AppResult<()> {
-        if instance.has_runtime_metadata() && instance.execution_backend() != Some(ExecutionBackend::Docker)
+        if instance.has_runtime_metadata()
+            && instance.execution_backend() != Some(ExecutionBackend::Docker)
             || matches!((&attempt.machine_id, &instance.machine_id), (Some(expected), Some(actual)) if expected != actual)
         {
             return Err(AppError::Provisioning(format!(
@@ -253,35 +264,52 @@ impl ProviderCreationService {
             return Ok(());
         }
         let mut recorded = false;
-        context.update_state(|state| {
-            if provider_key_fingerprint(&state.credentials.vast_api_key) != attempt.credential_fingerprint
-                || !state.pending_provider_creation.as_ref().is_some_and(|current| {
-                    current.request_id == attempt.request_id && is_docker_test(current)
-                        && current.confirmed_instance_id.is_none_or(|id| id == instance.id)
-                })
-            {
-                return;
-            }
-            let index = state.provisioned_servers.iter().position(|record| record.instance_id == instance.id)
-                .unwrap_or_else(|| {
-                    state.provisioned_servers.push(ProvisionedServerState::new(instance.id));
-                    state.provisioned_servers.len() - 1
-                });
-            let record = &mut state.provisioned_servers[index];
-            record.execution_backend = Some(ExecutionBackend::Docker);
-            record.offer_id = Some(attempt.offer_id);
-            record.machine_id = instance.machine_id.clone().or_else(|| attempt.machine_id.clone());
-            record.status = instance.status.clone();
-            record.ssh_host = instance.ssh_host.clone();
-            record.ssh_port = instance.ssh_port;
-            record.ssh_command = instance.ssh_command.clone();
-            record.hourly_price = instance.hourly_price;
-            record.compute_hourly_price = instance.compute_hourly_price;
-            record.storage_hourly_price = instance.storage_hourly_price;
-            record.steps.instance_created = true;
-            state.pending_provider_creation = None;
-            recorded = true;
-        }).await?;
+        context
+            .update_state(|state| {
+                if provider_key_fingerprint(&state.credentials.vast_api_key)
+                    != attempt.credential_fingerprint
+                    || !state
+                        .pending_provider_creation
+                        .as_ref()
+                        .is_some_and(|current| {
+                            current.request_id == attempt.request_id
+                                && is_docker_test(current)
+                                && current
+                                    .confirmed_instance_id
+                                    .is_none_or(|id| id == instance.id)
+                        })
+                {
+                    return;
+                }
+                let index = state
+                    .provisioned_servers
+                    .iter()
+                    .position(|record| record.instance_id == instance.id)
+                    .unwrap_or_else(|| {
+                        state
+                            .provisioned_servers
+                            .push(ProvisionedServerState::new(instance.id));
+                        state.provisioned_servers.len() - 1
+                    });
+                let record = &mut state.provisioned_servers[index];
+                record.execution_backend = Some(ExecutionBackend::Docker);
+                record.offer_id = Some(attempt.offer_id);
+                record.machine_id = instance
+                    .machine_id
+                    .clone()
+                    .or_else(|| attempt.machine_id.clone());
+                record.status = instance.status.clone();
+                record.ssh_host = instance.ssh_host.clone();
+                record.ssh_port = instance.ssh_port;
+                record.ssh_command = instance.ssh_command.clone();
+                record.hourly_price = instance.hourly_price;
+                record.compute_hourly_price = instance.compute_hourly_price;
+                record.storage_hourly_price = instance.storage_hourly_price;
+                record.steps.instance_created = true;
+                state.pending_provider_creation = None;
+                recorded = true;
+            })
+            .await?;
         if !recorded {
             return Err(ambiguous());
         }
@@ -290,10 +318,14 @@ impl ProviderCreationService {
         let id = instance.id;
         let _ = native_task(async move {
             if recovered {
-                context.feedback.confirm_rental_with_recovery(&context, session.as_deref(), id, true).await;
+                context
+                    .feedback
+                    .confirm_rental_with_recovery(&context, session.as_deref(), id, true)
+                    .await;
             }
             context.feedback.attach_references(&context, id).await;
-        }).await;
+        })
+        .await;
         Ok(())
     }
 
@@ -302,11 +334,18 @@ impl ProviderCreationService {
         owned: &[VastInstance],
         provider_key: &str,
     ) -> AppResult<()> {
-        let Ok(guard) = context.orchestration_guard.try_lock() else { return Ok(()); };
+        let Ok(guard) = context.orchestration_guard.try_lock() else {
+            return Ok(());
+        };
         if *guard || context.quit_rental_cleanup.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let Some(attempt) = context.load_state().await.pending_provider_creation.filter(is_docker_test) else {
+        let Some(attempt) = context
+            .load_state()
+            .await
+            .pending_provider_creation
+            .filter(is_docker_test)
+        else {
             return Ok(());
         };
         if attempt.credential_fingerprint != provider_key_fingerprint(provider_key) {
@@ -490,16 +529,22 @@ pub(super) fn resolve_confirmed_destruction(
     }
 }
 
-fn require_creation_intent(intent: &ProviderLaunchIntent, quoted_preferences: Option<&ServerPreferences>) -> AppResult<()> {
+fn require_creation_intent(
+    intent: &ProviderLaunchIntent,
+    quoted_preferences: Option<&ServerPreferences>,
+) -> AppResult<()> {
     match (&intent.docker_test, quoted_preferences) {
         (None, None) => runtime_backend::require_new_rental(intent.execution_backend),
-        (Some(profile), Some(_)) if intent.execution_backend == ExecutionBackend::Docker
-            && profile.approved_hourly_microusd > 0
-            && super::vast_api::is_container_launch_mode(&profile.launch_mode) =>
+        (Some(profile), Some(_))
+            if intent.execution_backend == ExecutionBackend::Docker
+                && profile.approved_hourly_microusd > 0
+                && super::vast_api::is_container_launch_mode(&profile.launch_mode) =>
         {
             runtime_backend::require_docker_test_build()
         }
-        _ => Err(AppError::InvalidInput("The approved rental profile is invalid.".into())),
+        _ => Err(AppError::InvalidInput(
+            "The approved rental profile is invalid.".into(),
+        )),
     }
 }
 
@@ -525,7 +570,10 @@ fn settings_match(
 }
 
 pub(crate) fn is_docker_test(attempt: &ProviderCreationAttempt) -> bool {
-    attempt.launch_intent.as_ref().is_some_and(|intent| intent.execution_backend == ExecutionBackend::Docker)
+    attempt
+        .launch_intent
+        .as_ref()
+        .is_some_and(|intent| intent.execution_backend == ExecutionBackend::Docker)
 }
 
 pub(crate) fn require_kvm_recovery(attempt: &ProviderCreationAttempt) -> AppResult<()> {
@@ -581,9 +629,18 @@ mod tests {
         assert!(settings_match(&saved, &intent, Some(&saved)));
         assert!(!settings_match(&saved, &intent, None));
         for changed in [
-            ServerPreferences { storage_gb: 175, ..saved.clone() },
-            ServerPreferences { template_hash: "changed KVM template".into(), ..saved.clone() },
-            ServerPreferences { require_static_ip: true, ..saved.clone() },
+            ServerPreferences {
+                storage_gb: 175,
+                ..saved.clone()
+            },
+            ServerPreferences {
+                template_hash: "changed KVM template".into(),
+                ..saved.clone()
+            },
+            ServerPreferences {
+                require_static_ip: true,
+                ..saved.clone()
+            },
         ] {
             assert!(!settings_match(&changed, &intent, Some(&saved)));
         }
@@ -602,11 +659,17 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_docker_test_persists_allocation_without_replacing_active_kvm() {
-        use crate::{models::app_state::{DockerTestLaunch, PersistedAppState}, services::{app_config::AppConfig, state_store::JsonStateStore}};
+        use crate::{
+            models::app_state::{DockerTestLaunch, PersistedAppState},
+            services::{app_config::AppConfig, state_store::JsonStateStore},
+        };
         use std::sync::Arc;
         let config = AppConfig::default();
         let path = std::env::temp_dir().join(format!("docker-recovery-{}.json", Uuid::new_v4()));
-        let store = Arc::new(JsonStateStore::new(path.clone(), config.state_schema_version));
+        let store = Arc::new(JsonStateStore::new(
+            path.clone(),
+            config.state_schema_version,
+        ));
         let mut state = PersistedAppState::default();
         state.credentials.vast_api_key = "fixture".into();
         state.instance.instance_id = Some(7);
@@ -617,7 +680,9 @@ mod tests {
             storage_gb: state.server_preferences.storage_gb,
             candidate_key: "vast:docker:23:on-demand".into(),
             docker_test: Some(DockerTestLaunch {
-                launch_mode: "jupyter".into(), template_config_hash: "fixture".into(), approved_hourly_microusd: 3,
+                launch_mode: "jupyter".into(),
+                template_config_hash: "fixture".into(),
+                approved_hourly_microusd: 3,
             }),
         };
         let attempt = ProviderCreationAttempt {
@@ -633,16 +698,30 @@ mod tests {
         };
         state.pending_provider_creation = Some(attempt.clone());
         let context = AppContext::new(config, store, state);
-        let wrong = VastInstance::from_value(&json!({"id": 8, "machine_id": 71, "label": "unrelated", "runtype": "jupyter"})).unwrap();
+        let wrong = VastInstance::from_value(
+            &json!({"id": 8, "machine_id": 71, "label": "unrelated", "runtype": "jupyter"}),
+        )
+        .unwrap();
         let matched = VastInstance::from_value(&json!({"id": 9, "machine_id": 71, "label": attempt.provider_label, "runtype": "jupyter"})).unwrap();
         assert!(require_kvm_recovery(&attempt).is_err());
-        ProviderCreationService::reconcile_docker_test(&context, &[wrong.clone()], "fixture").await.unwrap();
-        assert!(context.load_state().await.pending_provider_creation.is_some());
-        ProviderCreationService::reconcile_docker_test(&context, &[wrong, matched], "fixture").await.unwrap();
+        ProviderCreationService::reconcile_docker_test(&context, &[wrong.clone()], "fixture")
+            .await
+            .unwrap();
+        assert!(context
+            .load_state()
+            .await
+            .pending_provider_creation
+            .is_some());
+        ProviderCreationService::reconcile_docker_test(&context, &[wrong, matched], "fixture")
+            .await
+            .unwrap();
         let saved = context.state_store.load_state().await.unwrap();
         assert!(saved.pending_provider_creation.is_none());
         assert_eq!(saved.instance.instance_id, Some(7));
-        assert_eq!(saved.instance.execution_backend, Some(ExecutionBackend::Kvm));
+        assert_eq!(
+            saved.instance.execution_backend,
+            Some(ExecutionBackend::Kvm)
+        );
         assert_eq!(saved.provisioned_servers.len(), 1);
         let record = &saved.provisioned_servers[0];
         assert_eq!(record.instance_id, 9);

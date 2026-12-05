@@ -1,4 +1,7 @@
-use std::{collections::{BTreeMap, HashSet}, time::{Duration, Instant}};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use noland_network_contracts::runtime_qualification::ExecutionBackend;
@@ -279,13 +282,19 @@ impl VastApiClient {
                 if let Some(bound) = bound {
                     bound.apply(&mut payload)?;
                 }
-                let body = self.request_offer_partition(&query, "ondemand", &payload).await?;
+                let body = self
+                    .request_offer_partition(&query, "ondemand", &payload)
+                    .await?;
                 let rows = parse_offer_rows(&body, "ondemand", Some(storage_gb))?;
                 let provider_limited = provider_indicates_offer_limit(&body, rows.len());
                 Ok((rows, provider_limited))
             })
             .await
-            .unwrap_or_else(|_| Err(AppError::Timeout("Vast Docker market search timed out".into())));
+            .unwrap_or_else(|_| {
+                Err(AppError::Timeout(
+                    "Vast Docker market search timed out".into(),
+                ))
+            });
             let (rows, provider_limited) = match page {
                 Ok(page) => page,
                 Err(error) if request_index == 0 => return Err(error),
@@ -347,7 +356,12 @@ impl VastApiClient {
         // Vast's `id` filter can miss still-visible offers; restrict the provider query
         // to the physical machine and pin the exact native offer ID in its response.
         let body = self
-            .fetch_offer_partition(&query, "ondemand", Some(&template.filters), Some(machine_id))
+            .fetch_offer_partition(
+                &query,
+                "ondemand",
+                Some(&template.filters),
+                Some(machine_id),
+            )
             .await?;
         let rows = parse_offer_rows(&body, "ondemand", Some(storage_gb))?;
         let machine_id = machine_id.to_string();
@@ -377,7 +391,8 @@ impl VastApiClient {
         if let Some(filters) = template_filters {
             intersect_template_filters(payload.as_object_mut().unwrap(), filters)?;
         }
-        self.request_offer_partition(query, category, &payload).await
+        self.request_offer_partition(query, category, &payload)
+            .await
     }
 
     async fn request_offer_partition(
@@ -394,11 +409,18 @@ impl VastApiClient {
         );
         let started = Instant::now();
 
-        let mut request = self.http.post(&url).bearer_auth(&self.api_key).json(payload);
+        let mut request = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(payload);
         if query.execution_backend == ExecutionBackend::Docker {
             request = request.timeout(Duration::from_secs(12));
         }
-        let response = request.send().await.map_err(|error| map_send_error("POST", &url, error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| map_send_error("POST", &url, error))?;
 
         parse_response(response, "POST", &url, started).await
     }
@@ -432,11 +454,18 @@ impl VastApiClient {
         );
         let started = Instant::now();
 
-        let mut request = self.http.put(&url).bearer_auth(&self.api_key).json(&payload);
+        let mut request = self
+            .http
+            .put(&url)
+            .bearer_auth(&self.api_key)
+            .json(&payload);
         if docker_test {
             request = request.timeout(Duration::from_secs(30));
         }
-        let response = request.send().await.map_err(|error| map_send_error("PUT", &url, error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| map_send_error("PUT", &url, error))?;
 
         let status = response.status();
         let definite_rejection =
@@ -452,7 +481,9 @@ impl VastApiClient {
         // A successful create response can contain an instance API key. Only
         // the numeric contract ID is needed; never log or forward the payload.
         if body.get("success").and_then(Value::as_bool) == Some(false) {
-            return Err(AppError::ProviderCreationRejected(provider_failure_hint(status, &body).into()));
+            return Err(AppError::ProviderCreationRejected(
+                provider_failure_hint(status, &body).into(),
+            ));
         }
         let contract_id = body
             .get("new_contract")
@@ -475,14 +506,14 @@ impl VastApiClient {
             self.get_instance(contract_id).await
         };
         let instance = hydrated.unwrap_or_else(|error| {
-                warn!(
-                    "Vast create_instance contract_id={} accepted but get_instance failed: {}",
-                    contract_id, error
-                );
-                // The paid reservation already exists. Preserve its confirmed ID and let
-                // the normal readiness poll hydrate it, rather than encouraging a second rental.
-                pending_confirmed_instance(contract_id)
-            });
+            warn!(
+                "Vast create_instance contract_id={} accepted but get_instance failed: {}",
+                contract_id, error
+            );
+            // The paid reservation already exists. Preserve its confirmed ID and let
+            // the normal readiness poll hydrate it, rather than encouraging a second rental.
+            pending_confirmed_instance(contract_id)
+        });
 
         info!(
             "Vast create_instance hydrated contract_id={} status={} ssh={}:{}",
@@ -760,7 +791,16 @@ fn parse_wallet_number(value: &Value) -> Option<f64> {
 }
 
 pub(super) fn is_container_launch_mode(mode: &str) -> bool {
-    matches!(mode, "jupyter" | "jupyter_direct" | "jupyter_proxy" | "ssh" | "ssh_direct" | "ssh_proxy" | "args")
+    matches!(
+        mode,
+        "jupyter"
+            | "jupyter_direct"
+            | "jupyter_proxy"
+            | "ssh"
+            | "ssh_direct"
+            | "ssh_proxy"
+            | "args"
+    )
 }
 
 fn create_instance_payload(
@@ -775,7 +815,11 @@ fn create_instance_payload(
         {
             (false, profile.launch_mode.as_str())
         }
-        _ => return Err(AppError::InvalidInput("Invalid provider launch intent.".into())),
+        _ => {
+            return Err(AppError::InvalidInput(
+                "Invalid provider launch intent.".into(),
+            ))
+        }
     };
     let mut payload = json!({
         "template_hash_id": intent.template_hash,
@@ -792,7 +836,9 @@ fn create_instance_payload(
         use noland_network_contracts::docker_stream::DOCKER_RELAY_UDP_PORT;
         // Vast merges these Docker flags into the template settings at creation.
         // Request only the relay port; never expose Sunshine's management API.
-        payload["env"] = json!(format!("-p {DOCKER_RELAY_UDP_PORT}:{DOCKER_RELAY_UDP_PORT}/udp"));
+        payload["env"] = json!(format!(
+            "-p {DOCKER_RELAY_UDP_PORT}:{DOCKER_RELAY_UDP_PORT}/udp"
+        ));
     }
     Ok(payload)
 }
@@ -813,16 +859,27 @@ pub(super) fn parse_docker_template(body: &Value, hash: &str) -> AppResult<Docke
                 "Vast did not return a unique match for the saved Docker template hash.".into(),
             )
         })?;
-    let unsupported = || AppError::InvalidInput(
-        "The Vast template did not identify a supported container image and launch mode.".into(),
-    );
-    if !matches!(template.get("vm"), None | Some(Value::Null | Value::Bool(false)))
-        || template.get("image").and_then(Value::as_str).is_none_or(|image| image.trim().is_empty())
+    let unsupported = || {
+        AppError::InvalidInput(
+            "The Vast template did not identify a supported container image and launch mode."
+                .into(),
+        )
+    };
+    if !matches!(
+        template.get("vm"),
+        None | Some(Value::Null | Value::Bool(false))
+    ) || template
+        .get("image")
+        .and_then(Value::as_str)
+        .is_none_or(|image| image.trim().is_empty())
     {
         return Err(unsupported());
     }
-    let launch_mode = template.get("runtype").and_then(Value::as_str)
-        .filter(|mode| is_container_launch_mode(mode)).ok_or_else(unsupported)?;
+    let launch_mode = template
+        .get("runtype")
+        .and_then(Value::as_str)
+        .filter(|mode| is_container_launch_mode(mode))
+        .ok_or_else(unsupported)?;
     let minimum_storage_gb = match template.get("recommended_disk_space") {
         None | Some(Value::Null) => DOCKER_STORAGE_MIN_GB,
         Some(raw) => {
@@ -844,14 +901,34 @@ pub(super) fn parse_docker_template(body: &Value, hash: &str) -> AppResult<Docke
         Some(Value::String(encoded)) => serde_json::from_str(encoded).map_err(|_| {
             AppError::Api("Vast returned invalid JSON for the Docker template filters.".into())
         })?,
-        _ => return Err(AppError::Api("Vast returned unrecognized Docker template filters.".into())),
+        _ => {
+            return Err(AppError::Api(
+                "Vast returned unrecognized Docker template filters.".into(),
+            ))
+        }
     };
     // The provider's content-based template ID chooses the configuration. Also bind the
     // observed launch fields, without saving environment values or tracking popularity counters.
     let config: BTreeMap<_, _> = [
-        "image", "tag", "default_tag", "vm", "runtype", "env", "onstart", "args", "args_str",
-        "use_ssh", "ssh_direct", "jup_direct", "jupyter_dir", "use_jupyter_lab", "recommended_disk_space",
-    ].into_iter().filter_map(|field| template.get(field).map(|value| (field, value))).collect();
+        "image",
+        "tag",
+        "default_tag",
+        "vm",
+        "runtype",
+        "env",
+        "onstart",
+        "args",
+        "args_str",
+        "use_ssh",
+        "ssh_direct",
+        "jup_direct",
+        "jupyter_dir",
+        "use_jupyter_lab",
+        "recommended_disk_space",
+    ]
+    .into_iter()
+    .filter_map(|field| template.get(field).map(|value| (field, value)))
+    .collect();
     let mut snapshot = json!({ "template": hash, "config": config, "filters": &filters });
     snapshot.sort_all_objects();
     Ok(DockerTemplate {
@@ -945,7 +1022,8 @@ fn docker_offer_query(
 ) -> AppResult<OfferSearchQuery> {
     if !preferences.include_on_demand {
         return Err(AppError::InvalidInput(
-            "Enable on-demand offers in Server Configuration to rent a Docker test container.".into(),
+            "Enable on-demand offers in Server Configuration to rent a Docker test container."
+                .into(),
         ));
     }
     if !(template.minimum_storage_gb..=DOCKER_STORAGE_MAX_GB).contains(&storage_gb) {
@@ -985,7 +1063,12 @@ impl MarketMachineBound {
             Self::AtLeast(id) => ("gte", id),
             Self::After(id) => ("gt", id),
         };
-        let invalid = || AppError::InvalidInput("Cannot combine the Docker template's machine filter with the market cursor.".into());
+        let invalid = || {
+            AppError::InvalidInput(
+                "Cannot combine the Docker template's machine filter with the market cursor."
+                    .into(),
+            )
+        };
         let condition = payload
             .as_object_mut()
             .unwrap()
@@ -1009,11 +1092,21 @@ impl MarketMachineBound {
     }
 }
 
-fn market_last_machine(rows: &[VastOffer], bound: Option<MarketMachineBound>) -> Result<Option<u64>, ()> {
+fn market_last_machine(
+    rows: &[VastOffer],
+    bound: Option<MarketMachineBound>,
+) -> Result<Option<u64>, ()> {
     let mut previous = None;
     for row in rows {
-        let machine = row.machine_id.as_deref().and_then(|id| id.parse::<u64>().ok()).ok_or(())?;
-        if machine == 0 || previous.is_some_and(|id| machine < id) || bound.is_some_and(|bound| !bound.accepts(machine)) {
+        let machine = row
+            .machine_id
+            .as_deref()
+            .and_then(|id| id.parse::<u64>().ok())
+            .ok_or(())?;
+        if machine == 0
+            || previous.is_some_and(|id| machine < id)
+            || bound.is_some_and(|bound| !bound.accepts(machine))
+        {
             return Err(());
         }
         previous = Some(machine);
@@ -1083,7 +1176,9 @@ fn provider_indicates_offer_limit(body: &Value, returned: usize) -> bool {
             ["truncated", "has_more"]
                 .into_iter()
                 .any(|key| meta.get(key).and_then(Value::as_bool) == Some(true))
-                || number("total_count").or_else(|| number("total")).is_some_and(|total| total > count)
+                || number("total_count")
+                    .or_else(|| number("total"))
+                    .is_some_and(|total| total > count)
                 || number("limit").is_some_and(|limit| limit > 0 && count >= limit)
                 || ["next", "next_page"].into_iter().any(|key| {
                     meta.get(key).is_some_and(|next| match next {
@@ -1455,7 +1550,10 @@ async fn parse_response(
 
     if !status.is_success() {
         let detail = provider_failure_hint(status, &parsed);
-        warn!("Vast API {} {} -> {} in {}ms", method, url, status, elapsed_ms);
+        warn!(
+            "Vast API {} {} -> {} in {}ms",
+            method, url, status, elapsed_ms
+        );
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(AppError::Authentication);
@@ -1482,11 +1580,20 @@ fn provider_failure_hint(status: reqwest::StatusCode, body: &Value) -> &'static 
     // Provider error messages can echo request credentials. Use fixed local
     // explanations for recognized conditions and do not expose arbitrary text.
     match (status, body.get("error").and_then(Value::as_str)) {
-        (StatusCode::GONE, _) | (_, Some("no_such_ask")) => "The Vast offer is no longer available.",
-        (StatusCode::PAYMENT_REQUIRED, _) | (_, Some("insufficient_credit" | "insufficient_funds")) => "Check the available credit in your Vast account.",
-        (StatusCode::TOO_MANY_REQUESTS, _) => "Vast rate-limited the request. Wait before trying again.",
+        (StatusCode::GONE, _) | (_, Some("no_such_ask")) => {
+            "The Vast offer is no longer available."
+        }
+        (StatusCode::PAYMENT_REQUIRED, _)
+        | (_, Some("insufficient_credit" | "insufficient_funds")) => {
+            "Check the available credit in your Vast account."
+        }
+        (StatusCode::TOO_MANY_REQUESTS, _) => {
+            "Vast rate-limited the request. Wait before trying again."
+        }
         (StatusCode::NOT_FOUND, _) => "Vast could not find the requested resource.",
-        (StatusCode::BAD_REQUEST, _) | (_, Some("invalid_args")) => "Vast did not accept the request parameters.",
+        (StatusCode::BAD_REQUEST, _) | (_, Some("invalid_args")) => {
+            "Vast did not accept the request parameters."
+        }
         _ if status.is_server_error() => "Vast reported a server error.",
         _ => "Vast declined the request.",
     }
@@ -1499,8 +1606,14 @@ mod offer_search_tests {
         let reply = json!({
             "error": "no_such_ask", "msg": "fixture secret", "instance_api_key": "fixture key",
         });
-        assert_eq!(provider_failure_hint(reqwest::StatusCode::GONE, &reply), "The Vast offer is no longer available.");
-        assert_eq!(provider_failure_hint(reqwest::StatusCode::OK, &json!({"error":"fixture secret"})), "Vast declined the request.");
+        assert_eq!(
+            provider_failure_hint(reqwest::StatusCode::GONE, &reply),
+            "The Vast offer is no longer available."
+        );
+        assert_eq!(
+            provider_failure_hint(reqwest::StatusCode::OK, &json!({"error":"fixture secret"})),
+            "Vast declined the request."
+        );
     }
 
     #[test]
@@ -1511,7 +1624,8 @@ mod offer_search_tests {
         assert_eq!(template.launch_mode, "jupyter");
         assert_eq!(template.minimum_storage_gb, 32);
         let mut encoded = body.clone();
-        encoded["templates"][0]["extra_filters"] = json!(serde_json::to_string(&template.filters).unwrap());
+        encoded["templates"][0]["extra_filters"] =
+            json!(serde_json::to_string(&template.filters).unwrap());
         assert!(parse_docker_template(&encoded, "fixture").unwrap() == template);
         encoded["templates"][0]["onstart"] = json!("echo modified");
         assert!(parse_docker_template(&encoded, "fixture").unwrap() != template);
@@ -1536,11 +1650,26 @@ mod offer_search_tests {
     }
     #[test]
     fn docker_template_minimum_is_floored_by_product_and_invalid_recommendations_fail() {
-        let mut body = json!({"templates":[{"hash_id":"fixture","image":"fixture","runtype":"jupyter"}]});
-        assert_eq!(parse_docker_template(&body, "fixture").unwrap().minimum_storage_gb, 30);
-        for (input, expected) in [(json!(12.5), 30), (json!("100.01"), 101), (json!(10_000), 10_000)] {
+        let mut body =
+            json!({"templates":[{"hash_id":"fixture","image":"fixture","runtype":"jupyter"}]});
+        assert_eq!(
+            parse_docker_template(&body, "fixture")
+                .unwrap()
+                .minimum_storage_gb,
+            30
+        );
+        for (input, expected) in [
+            (json!(12.5), 30),
+            (json!("100.01"), 101),
+            (json!(10_000), 10_000),
+        ] {
             body["templates"][0]["recommended_disk_space"] = input;
-            assert_eq!(parse_docker_template(&body, "fixture").unwrap().minimum_storage_gb, expected);
+            assert_eq!(
+                parse_docker_template(&body, "fixture")
+                    .unwrap()
+                    .minimum_storage_gb,
+                expected
+            );
         }
         for invalid in [json!(-1), json!("NaN"), json!("bad"), json!(10_000.01)] {
             body["templates"][0]["recommended_disk_space"] = invalid;
@@ -1569,10 +1698,12 @@ mod offer_search_tests {
             template_hash: "08f28529944b227aeb7e1370be6609f5".into(),
             storage_gb: 32,
             candidate_key: "fixture".into(),
-            docker_test: (backend == ExecutionBackend::Docker).then(|| crate::models::app_state::DockerTestLaunch {
-                launch_mode: "jupyter".into(),
-                template_config_hash: "fixture".into(),
-                approved_hourly_microusd: 100_000,
+            docker_test: (backend == ExecutionBackend::Docker).then(|| {
+                crate::models::app_state::DockerTestLaunch {
+                    launch_mode: "jupyter".into(),
+                    template_config_hash: "fixture".into(),
+                    approved_hourly_microusd: 100_000,
+                }
             }),
         }
     }
@@ -1581,17 +1712,23 @@ mod offer_search_tests {
     fn create_payload_preserves_kvm_and_never_passes_vm_env_to_a_docker_template() {
         let env = json!({"-e USER": "fixture", "-e PASS": "test only"});
         let kvm = intent(ExecutionBackend::Kvm);
-        assert_eq!(create_instance_payload(&kvm, "label", Some(env.clone())).unwrap(), json!({
-            "template_hash_id": kvm.template_hash, "disk": 32, "vm": true, "runtype": "vm",
-            "target_state": "running", "label": "label", "cancel_unavail": true, "env": env,
-        }));
+        assert_eq!(
+            create_instance_payload(&kvm, "label", Some(env.clone())).unwrap(),
+            json!({
+                "template_hash_id": kvm.template_hash, "disk": 32, "vm": true, "runtype": "vm",
+                "target_state": "running", "label": "label", "cancel_unavail": true, "env": env,
+            })
+        );
         let mut docker = intent(ExecutionBackend::Docker);
         docker.storage_gb = 175;
-        assert_eq!(create_instance_payload(&docker, "label", None).unwrap(), json!({
-            "template_hash_id": docker.template_hash, "disk": 175, "vm": false, "runtype": "jupyter",
-            "target_state": "running", "label": "label", "cancel_unavail": true,
-            "env": "-p 6240:6240/udp",
-        }));
+        assert_eq!(
+            create_instance_payload(&docker, "label", None).unwrap(),
+            json!({
+                "template_hash_id": docker.template_hash, "disk": 175, "vm": false, "runtype": "jupyter",
+                "target_state": "running", "label": "label", "cancel_unavail": true,
+                "env": "-p 6240:6240/udp",
+            })
+        );
         assert!(create_instance_payload(&docker, "label", Some(env)).is_err());
         docker.docker_test.as_mut().unwrap().launch_mode = "vm".into();
         assert!(create_instance_payload(&docker, "label", None).is_err());
@@ -1600,27 +1737,44 @@ mod offer_search_tests {
     #[test]
     fn docker_coverage_detects_reported_limits_below_the_requested_limit() {
         assert!(provider_indicates_offer_limit(&json!({"limit": 64}), 64));
-        assert!(provider_indicates_offer_limit(&json!({"total_count": 65}), 64));
-        assert!(provider_indicates_offer_limit(&json!({"pagination": {"next_page": 2}}), 64));
-        assert!(!provider_indicates_offer_limit(&json!({"limit": 10_000, "has_more": false}), 64));
+        assert!(provider_indicates_offer_limit(
+            &json!({"total_count": 65}),
+            64
+        ));
+        assert!(provider_indicates_offer_limit(
+            &json!({"pagination": {"next_page": 2}}),
+            64
+        ));
+        assert!(!provider_indicates_offer_limit(
+            &json!({"limit": 10_000, "has_more": false}),
+            64
+        ));
     }
 
     #[cfg(debug_assertions)]
     #[tokio::test]
-    async fn docker_market_pages_share_one_filtered_provider_snapshot_and_quote_at_custom_storage() {
+    async fn docker_market_pages_share_one_filtered_provider_snapshot_and_quote_at_custom_storage()
+    {
         use std::sync::Arc;
 
         use crate::{
             models::app_state::PersistedAppState,
-            services::{app_config::AppConfig, app_context::AppContext, docker_test_rental, state_store::JsonStateStore},
+            services::{
+                app_config::AppConfig, app_context::AppContext, docker_test_rental,
+                state_store::JsonStateStore,
+            },
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = AppConfig {
             vast_base_url: format!("http://{}", listener.local_addr().unwrap()),
             ..AppConfig::default()
         };
-        let path = std::env::temp_dir().join(format!("docker-market-{}.json", uuid::Uuid::new_v4()));
-        let store = Arc::new(JsonStateStore::new(path.clone(), config.state_schema_version));
+        let path =
+            std::env::temp_dir().join(format!("docker-market-{}.json", uuid::Uuid::new_v4()));
+        let store = Arc::new(JsonStateStore::new(
+            path.clone(),
+            config.state_schema_version,
+        ));
         let mut state = PersistedAppState::default();
         state.credentials.vast_api_key = "not-a-real-key".into();
         state.server_preferences.storage_gb = 30;
@@ -1638,11 +1792,16 @@ mod offer_search_tests {
             }]});
             let (request, _) = mock_response(&listener, "200 OK", &template.to_string()).await;
             assert!(request.starts_with("GET /api/v0/template/?select_filters="));
-            let (request, body) = mock_response(&listener, "200 OK", r#"{"truncated":false,"offers":[
+            let (request, body) = mock_response(
+                &listener,
+                "200 OK",
+                r#"{"truncated":false,"offers":[
                 {"id":10,"machine_id":9,"disk_space":200,"dph_total":0.125},
                 {"id":11,"machine_id":20,"disk_space":200,"dph_total":0.25},
                 {"id":12,"machine_id":77,"disk_space":200,"dph_total":0.3125}
-            ]}"#).await;
+            ]}"#,
+            )
+            .await;
             let market = body.unwrap();
             assert_eq!(request, "POST /api/v0/bundles/ HTTP/1.1");
             assert_eq!(market["limit"], 10_000);
@@ -1655,15 +1814,25 @@ mod offer_search_tests {
             assert_eq!(market["machine_id"], json!({"gte": 1, "lte": tail}));
             assert!(market.get("vms_enabled").is_none());
 
-            let tail_offer = json!({"id":14,"machine_id":tail.to_string(),"disk_space":200,"dph_total":0.5});
+            let tail_offer =
+                json!({"id":14,"machine_id":tail.to_string(),"disk_space":200,"dph_total":0.5});
             for (machine_filter, reply) in [
-                (json!({"gte": 77, "lte": tail}), json!({"limit":3,"truncated":false,"offers":[
-                    {"id":12,"machine_id":77,"disk_space":200,"dph_total":0.3125},
-                    {"id":13,"machine_id":77,"disk_space":200,"dph_total":0.375},
-                    tail_offer.clone(),
-                ]})),
-                (json!({"gte": tail, "lte": tail}), json!({"offers":[tail_offer]})),
-                (json!({"gte": 1, "gt": tail, "lte": tail}), json!({"offers":[]})),
+                (
+                    json!({"gte": 77, "lte": tail}),
+                    json!({"limit":3,"truncated":false,"offers":[
+                        {"id":12,"machine_id":77,"disk_space":200,"dph_total":0.3125},
+                        {"id":13,"machine_id":77,"disk_space":200,"dph_total":0.375},
+                        tail_offer.clone(),
+                    ]}),
+                ),
+                (
+                    json!({"gte": tail, "lte": tail}),
+                    json!({"offers":[tail_offer]}),
+                ),
+                (
+                    json!({"gte": 1, "gt": tail, "lte": tail}),
+                    json!({"offers":[]}),
+                ),
             ] {
                 let (request, body) = mock_response(&listener, "200 OK", &reply.to_string()).await;
                 let mut expected = market.clone();
@@ -1672,10 +1841,15 @@ mod offer_search_tests {
                 assert_eq!(body.unwrap(), expected);
             }
 
-            let (request, body) = mock_response(&listener, "200 OK", r#"{"offers":[
+            let (request, body) = mock_response(
+                &listener,
+                "200 OK",
+                r#"{"offers":[
                 {"id":99,"machine_id":9,"disk_space":200,"dph_total":0.0625},
                 {"id":10,"machine_id":9,"disk_space":200,"dph_total":0.1875}
-            ]}"#).await;
+            ]}"#,
+            )
+            .await;
             let quote = body.unwrap();
             assert_eq!(request, "POST /api/v0/bundles/ HTTP/1.1");
             assert_eq!(quote["machine_id"], json!({"eq": 9, "gte": 1, "lte": tail}));
@@ -1707,37 +1881,70 @@ mod offer_search_tests {
             let market_id = serde_json::from_value(first["marketId"].clone()).unwrap();
             let candidate = "vast:docker:10:on-demand";
             for storage in [31, 201] {
-                assert!(docker_test_rental::quote_offer(&context, market_id, candidate, storage).await.is_err());
+                assert!(
+                    docker_test_rental::quote_offer(&context, market_id, candidate, storage)
+                        .await
+                        .is_err()
+                );
             }
-            assert!(docker_test_rental::quote_offer(&context, market_id, "vast:docker:99:on-demand", 175).await.is_err());
-            let quote = docker_test_rental::quote_offer(&context, market_id, candidate, 175).await.unwrap();
+            assert!(docker_test_rental::quote_offer(
+                &context,
+                market_id,
+                "vast:docker:99:on-demand",
+                175
+            )
+            .await
+            .is_err());
+            let quote = docker_test_rental::quote_offer(&context, market_id, candidate, 175)
+                .await
+                .unwrap();
             let quote = serde_json::to_value(quote).unwrap();
             assert_eq!(quote["storageGb"], 175);
             assert_eq!(quote["hourlyMicrousd"], 187_500);
             assert_eq!(context.load_state().await.server_preferences.storage_gb, 30);
             assert!(!path.exists());
         };
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, browse) }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, browse)
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
     fn docker_market_requires_numeric_order_and_valid_machine_bounds() {
         let rows = |machines: &[Value]| {
-            let offers: Vec<_> = machines.iter().enumerate().map(|(i, machine)| {
-                json!({"id": i + 1, "machine_id": machine})
-            }).collect();
+            let offers: Vec<_> = machines
+                .iter()
+                .enumerate()
+                .map(|(i, machine)| json!({"id": i + 1, "machine_id": machine}))
+                .collect();
             parse_offer_rows(&json!({"offers": offers}), "ondemand", Some(100)).unwrap()
         };
         let ordered = rows(&[json!(9), json!("10"), json!(10)]);
         assert_eq!(market_last_machine(&ordered, None), Ok(Some(10)));
-        assert_eq!(market_last_machine(&ordered, Some(MarketMachineBound::AtLeast(9))), Ok(Some(10)));
-        assert_eq!(market_last_machine(&ordered, Some(MarketMachineBound::After(9))), Err(()));
-        assert_eq!(market_last_machine(&rows(&[json!(10), json!(9)]), None), Err(()));
-        assert_eq!(market_last_machine(&rows(&[json!("unusable")]), None), Err(()));
+        assert_eq!(
+            market_last_machine(&ordered, Some(MarketMachineBound::AtLeast(9))),
+            Ok(Some(10))
+        );
+        assert_eq!(
+            market_last_machine(&ordered, Some(MarketMachineBound::After(9))),
+            Err(())
+        );
+        assert_eq!(
+            market_last_machine(&rows(&[json!(10), json!(9)]), None),
+            Err(())
+        );
+        assert_eq!(
+            market_last_machine(&rows(&[json!("unusable")]), None),
+            Err(())
+        );
     }
 
     #[cfg(debug_assertions)]
-    async fn docker_market_fixture(pages: Vec<(Option<Value>, &str, Value)>) -> AppResult<OfferSearchResult> {
+    async fn docker_market_fixture(
+        pages: Vec<(Option<Value>, &str, Value)>,
+    ) -> AppResult<OfferSearchResult> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider = VastApiClient::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -1745,9 +1952,13 @@ mod offer_search_tests {
             "not-a-real-key".into(),
         );
         let preferences = ServerPreferences::default();
-        let template = parse_docker_template(&json!({"templates":[{
-            "hash_id":"fixture", "image":"fixture", "runtype":"jupyter",
-        }]}), "fixture").unwrap();
+        let template = parse_docker_template(
+            &json!({"templates":[{
+                "hash_id":"fixture", "image":"fixture", "runtype":"jupyter",
+            }]}),
+            "fixture",
+        )
+        .unwrap();
         let serve = async {
             for (bound, status, body) in pages {
                 let (request, payload) = mock_response(&listener, status, &body.to_string()).await;
@@ -1758,8 +1969,13 @@ mod offer_search_tests {
             }
         };
         let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(serve, provider.search_docker_market(&preferences, &template, 100))
-        }).await.unwrap();
+            tokio::join!(
+                serve,
+                provider.search_docker_market(&preferences, &template, 100)
+            )
+        })
+        .await
+        .unwrap();
         result
     }
 
@@ -1767,17 +1983,42 @@ mod offer_search_tests {
     #[tokio::test]
     async fn docker_market_keeps_saturated_boundary_rows_and_continues_beyond_them() {
         let result = docker_market_fixture(vec![
-            (None, "200 OK", json!({"truncated": false, "offers": [
-                {"id":1, "machine_id":9}, {"id":2, "machine_id":10},
-            ]})),
-            (Some(json!({"gte":10})), "200 OK", json!({"truncated": false, "offers": [
-                {"id":2, "machine_id":10}, {"id":3, "machine_id":10},
-            ]})),
-            (Some(json!({"gt":10})), "200 OK", json!({"offers":[{"id":4, "machine_id":11}]})),
-            (Some(json!({"gte":11})), "200 OK", json!({"offers":[{"id":4, "machine_id":11}]})),
+            (
+                None,
+                "200 OK",
+                json!({"truncated": false, "offers": [
+                    {"id":1, "machine_id":9}, {"id":2, "machine_id":10},
+                ]}),
+            ),
+            (
+                Some(json!({"gte":10})),
+                "200 OK",
+                json!({"truncated": false, "offers": [
+                    {"id":2, "machine_id":10}, {"id":3, "machine_id":10},
+                ]}),
+            ),
+            (
+                Some(json!({"gt":10})),
+                "200 OK",
+                json!({"offers":[{"id":4, "machine_id":11}]}),
+            ),
+            (
+                Some(json!({"gte":11})),
+                "200 OK",
+                json!({"offers":[{"id":4, "machine_id":11}]}),
+            ),
             (Some(json!({"gt":11})), "200 OK", json!({"offers":[]})),
-        ]).await.unwrap();
-        assert_eq!(result.offers.iter().map(|offer| offer.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        ])
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .offers
+                .iter()
+                .map(|offer| offer.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
         assert_eq!(result.coverage.returned_rows, 6);
         assert!(result.coverage.partitions[0].truncated);
         assert!(!result.coverage.partitions[0].failed);
@@ -1787,7 +2028,9 @@ mod offer_search_tests {
     #[tokio::test]
     async fn docker_market_preserves_initial_errors_and_keeps_valid_rows_on_later_failures() {
         let unavailable = "503 Service Unavailable";
-        assert!(docker_market_fixture(vec![(None, unavailable, json!({}))]).await.is_err());
+        assert!(docker_market_fixture(vec![(None, unavailable, json!({}))])
+            .await
+            .is_err());
         for (status, body) in [
             (unavailable, json!({})),
             ("200 OK", json!({"offers":[{"id":2, "machine_id":8}]})),
@@ -1795,8 +2038,17 @@ mod offer_search_tests {
             let result = docker_market_fixture(vec![
                 (None, "200 OK", json!({"offers":[{"id":1, "machine_id":9}]})),
                 (Some(json!({"gte":9})), status, body),
-            ]).await.unwrap();
-            assert_eq!(result.offers.iter().map(|offer| offer.id).collect::<Vec<_>>(), [1]);
+            ])
+            .await
+            .unwrap();
+            assert_eq!(
+                result
+                    .offers
+                    .iter()
+                    .map(|offer| offer.id)
+                    .collect::<Vec<_>>(),
+                [1]
+            );
             assert_eq!(result.coverage.returned_rows, 1);
             assert!(result.coverage.partitions[0].truncated);
             assert!(!result.coverage.partitions[0].failed);
@@ -1810,7 +2062,8 @@ mod offer_search_tests {
             .map(|id| json!({"id": id, "machine_id": id}))
             .collect();
         let result = docker_market_fixture(vec![(None, "200 OK", json!({"offers":offers}))])
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(result.offers.len(), DOCKER_MARKET_LIMIT);
         assert!(result.coverage.partitions[0].truncated);
     }
@@ -1825,9 +2078,13 @@ mod offer_search_tests {
             "not-a-real-key".into(),
         );
         let preferences = ServerPreferences::default();
-        let template = parse_docker_template(&json!({"templates":[{
-            "hash_id": "fixture", "image": "fixture", "runtype": "jupyter",
-        }]}), "fixture").unwrap();
+        let template = parse_docker_template(
+            &json!({"templates":[{
+                "hash_id": "fixture", "image": "fixture", "runtype": "jupyter",
+            }]}),
+            "fixture",
+        )
+        .unwrap();
         let serve = async {
             for body in [
                 r#"{"offers":[{"id":11,"machine_id":77}]}"#,
@@ -1838,11 +2095,26 @@ mod offer_search_tests {
             }
         };
         let queries = async {
-            assert!(provider.find_docker_candidate(&preferences, &template, 175, 77, 10).await.unwrap().is_none());
-            assert!(provider.find_docker_candidate(&preferences, &template, 175, 77, 10).await.is_err());
-            assert!(provider.find_docker_candidate(&preferences, &template, 175, 77, 10).await.unwrap().is_none());
+            assert!(provider
+                .find_docker_candidate(&preferences, &template, 175, 77, 10)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(provider
+                .find_docker_candidate(&preferences, &template, 175, 77, 10)
+                .await
+                .is_err());
+            assert!(provider
+                .find_docker_candidate(&preferences, &template, 175, 77, 10)
+                .await
+                .unwrap()
+                .is_none());
         };
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, queries) }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, queries)
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(debug_assertions)]
@@ -1857,7 +2129,8 @@ mod offer_search_tests {
         let expected = create_instance_payload(&approved, "test rental label", None).unwrap();
         let confirmed = AtomicU64::new(0);
         let serve = async {
-            let (method, body) = mock_response(&listener, "200 OK", r#"{"success":true,"new_contract":81}"#).await;
+            let (method, body) =
+                mock_response(&listener, "200 OK", r#"{"success":true,"new_contract":81}"#).await;
             assert_eq!(method, "PUT /api/v0/asks/9007199254740993/ HTTP/1.1");
             let body = body.unwrap();
             assert_eq!(body["disk"], 175);
@@ -1866,13 +2139,27 @@ mod offer_search_tests {
             assert_eq!(method, "GET /api/v0/instances/81/ HTTP/1.1");
         };
         let provider = VastApiClient::new(
-            reqwest::Client::builder().no_proxy().build().unwrap(), url, "not-a-real-key".into(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            url,
+            "not-a-real-key".into(),
         );
-        let request = provider.create_instance(9_007_199_254_740_993, &approved, "test rental label", None, |id| {
-            let confirmed = &confirmed;
-            async move { confirmed.store(id, Ordering::SeqCst); }
-        });
-        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, request) }).await.unwrap();
+        let request = provider.create_instance(
+            9_007_199_254_740_993,
+            &approved,
+            "test rental label",
+            None,
+            |id| {
+                let confirmed = &confirmed;
+                async move {
+                    confirmed.store(id, Ordering::SeqCst);
+                }
+            },
+        );
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, request)
+        })
+        .await
+        .unwrap();
         let instance = result.unwrap();
         assert_eq!(confirmed.load(Ordering::SeqCst), 81);
         assert_eq!(instance.id, 81);
@@ -1880,7 +2167,11 @@ mod offer_search_tests {
     }
 
     #[cfg(debug_assertions)]
-    async fn mock_response(listener: &tokio::net::TcpListener, status: &str, response: &str) -> (String, Option<Value>) {
+    async fn mock_response(
+        listener: &tokio::net::TcpListener,
+        status: &str,
+        response: &str,
+    ) -> (String, Option<Value>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -1889,14 +2180,23 @@ mod offer_search_tests {
             let n = stream.read(&mut bytes).await.unwrap();
             assert!(n > 0 && request.len() < 32 * 1024);
             request.extend_from_slice(&bytes[..n]);
-            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue; };
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
             let header = std::str::from_utf8(&request[..end]).unwrap();
-            let length = header.lines().find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
-            }).unwrap_or(0);
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
             if request.len() >= end + 4 + length {
-                break (header.lines().next().unwrap().to_owned(), serde_json::from_slice(&request[end + 4..end + 4 + length]).ok());
+                break (
+                    header.lines().next().unwrap().to_owned(),
+                    serde_json::from_slice(&request[end + 4..end + 4 + length]).ok(),
+                );
             }
         };
         let message = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len());
