@@ -51,7 +51,7 @@ struct Report {
 }
 
 fn invalid_report() -> AppError {
-    AppError::Provisioning("Docker control failed or returned an invalid report. Check the pinned SSH connection and managed runtime; no automatic repair was attempted.".into())
+    AppError::Provisioning("Docker control failed or returned an invalid report. Check the pinned SSH connection and managed runtime.".into())
 }
 
 async fn check_scope(context: &AppContext, key: &str, id: u64) -> AppResult<()> {
@@ -112,9 +112,10 @@ async fn control(
     id: u64,
     action: &str,
     mode: Option<DisplayModeSpec>,
+    play_key: Option<&str>,
 ) -> AppResult<(Observation, String)> {
     require_docker_test_build()?;
-    let _orchestration = if action != "status" {
+    let _orchestration = if action != "status" && action != "recover" {
         let guard = context.orchestration_guard.try_lock().map_err(|_| AppError::Provisioning(
             "Stop Docker Play/provisioning and wait for current operations before changing the display or restarting services.".into()))?;
         if *guard || context.is_stream_network_active() || docker_play::ensure_play_idle().is_err()
@@ -130,6 +131,9 @@ async fn control(
     };
     let snapshot = context.load_state().await;
     let key = snapshot.credentials.vast_api_key;
+    if play_key.is_some_and(|expected| expected != key) {
+        return Err(AppError::Cancelled);
+    }
     if id == 0 || key.trim().is_empty() {
         return Err(AppError::Authentication);
     }
@@ -251,7 +255,11 @@ pub(crate) async fn status(
     profile: DisplayProfile,
     edid: &str,
 ) -> AppResult<InstanceDisplayStatus> {
-    display_status(control(context, id, "status", None).await?.0, profile, edid)
+    display_status(
+        control(context, id, "status", None, None).await?.0,
+        profile,
+        edid,
+    )
 }
 
 pub(crate) async fn apply(
@@ -268,7 +276,7 @@ pub(crate) async fn apply(
             "The requested mode is not in the desired display profile".into(),
         ));
     }
-    let (observation, key) = control(context, id, "apply", Some(mode)).await?;
+    let (observation, key) = control(context, id, "apply", Some(mode), None).await?;
     let status = display_status(observation, profile, edid)?;
     context
         .update_state(|state| {
@@ -300,6 +308,18 @@ pub(crate) async fn apply(
 }
 
 pub(crate) async fn restart(context: &AppContext, id: u64) -> AppResult<String> {
-    control(context, id, "restart", None).await?;
-    Ok("Managed Docker KDE desktop, audio, and Sunshine restarted and verified. Xorg, the relay, container, and host were not restarted.".into())
+    control(context, id, "restart", None, None).await?;
+    Ok("Managed Docker desktop, audio, and Sunshine restarted and verified. Missing private supervisor and Xorg services were recovered.".into())
+}
+
+/// Play holds lifecycle and orchestration admission throughout recovery and relay
+/// setup. Reacquiring those locks here would deadlock or reject our own Play.
+pub(crate) async fn recover_for_play(
+    context: &AppContext,
+    id: u64,
+    api_key: &str,
+    _admission: &tokio::sync::MutexGuard<'_, bool>,
+) -> AppResult<()> {
+    control(context, id, "recover", None, Some(api_key)).await?;
+    Ok(())
 }

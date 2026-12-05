@@ -110,6 +110,7 @@ interface Props {
   onResumeProvisioningExisting: (instanceId: number) => Promise<string | null>;
   onStartPlayExisting: (instanceId: number) => Promise<string | null>;
   launchLibrary: LaunchLibraryResponse | null;
+  sharedStorageProfiles: NonNullable<PersistedAppState["sharedStorageProfiles"]>;
   launchLibraryLoading: boolean;
   launchSoftwareJob: LaunchSoftwareJob | null;
   launchingSoftwareAppId: string | null;
@@ -193,6 +194,7 @@ export function DashboardScreen({
   onResumeProvisioningExisting,
   onStartPlayExisting,
   launchLibrary,
+  sharedStorageProfiles,
   launchLibraryLoading,
   launchSoftwareJob,
   launchingSoftwareAppId,
@@ -288,6 +290,7 @@ export function DashboardScreen({
   const launchLibraryInstance = rentedInstances.find(
     (instance) => instance.instanceId === launchLibraryInstanceId,
   );
+  const activeStorageProfiles = sharedStorageProfiles.filter((profile) => profile.active);
 
   const hasProvisioningToResume = useMemo(() => {
     const hasActiveProvisioningInstance =
@@ -1100,6 +1103,10 @@ export function DashboardScreen({
         <LaunchLibraryModal
           instanceId={launchLibraryInstance.instanceId}
           instanceLabel={launchLibraryInstance.label}
+          docker={launchLibraryInstance.executionBackend === "docker"}
+          profileLabel={activeStorageProfiles.length === 1 ? activeStorageProfiles[0].displayName : undefined}
+          profileScope={JSON.stringify(activeStorageProfiles
+            .map(({ id, provider, bucket, prefix }) => [id, provider, bucket, prefix]))}
           launchPcAvailable={launchLibraryInstance.executionBackend === "kvm" ? undefined :
             launchLibraryInstance.executionBackend === "docker" &&
             launchLibraryInstance.status.trim().toLowerCase() === "running" &&

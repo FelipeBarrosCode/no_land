@@ -470,7 +470,7 @@ test('Docker export shows unmapped apps and submits only available apps through 
 test('Docker provisioning shows allocation and job progress in a dismissible spinner modal', () => {
   const source = read('src/features/provisioning/DockerProvisioningStatus.tsx');
   const names = ['verifyRental', 'waitForSsh', 'prepareContainer', 'installCompatibilityRuntime', 'prepareNvidia', 'uploadSunshine', 'installSunshine', 'uploadRelay', 'installRelay',
-    'configureDesktop', 'startSunshine', 'installDefaultApps', 'startRelay', 'pairMoonlight', 'complete'];
+    'configureDesktop', 'installSharedStorage', 'startSunshine', 'installAppRuntime', 'installDefaultApps', 'startRelay', 'pairMoonlight', 'complete'];
   function render({ allocation = null, job, error, dismissed = false } = {}) {
     let stateIndex = 0;
     const { DockerProvisioningStatus } = compile(source, {

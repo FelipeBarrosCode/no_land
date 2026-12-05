@@ -61,9 +61,10 @@ async fn token(account: &str) -> Result<String, String> {
 }
 
 pub fn initialize(app: &AppHandle, context: AppContext, config: Config) {
-    // Use the validated startup snapshot. Background maintenance may already
-    // hold the state lock; contention must never replace a saved grant with
-    // defaults or broaden its scopes during an ordinary restart.
+    // MCP is a single opt-in for trusted local agents. Apply the same operational
+    // capabilities on startup as when enabling it, preserving the saved enabled
+    // flag and port without consulting a potentially busy application-state lock.
+    let config = config.for_local_agents();
     let ui = Arc::new(ui::UiBridge::default());
     let directory = context
         .state_store

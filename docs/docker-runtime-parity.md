@@ -83,13 +83,15 @@ This does not detect every case of a window fully covered by another application
 
 The shared dashboard Display action now routes Docker to a container-specific adapter. Opening the modal performs a read-only inspection of the verified private runtime over the existing pinned SSH connection. It reports the actual output/mode, Xorg/Sunshine health, and separate desired/installed EDID hashes. Apply switches an already available X11 mode as `noland-stream`, verifies it, and saves the selection. It does not install EDID or restart Xorg; a mode absent from the installed X11 profile requires explicit re-provisioning. Saved modes are replayed on managed starts/restarts, not guaranteed after an independent Xorg crash. A valid saved selection bound to an older runtime is retained but ignored after re-provisioning.
 
-Docker's reboot-equivalent is labelled **Restart desktop**, with an unsaved-work confirmation. It restarts only the private supervisor's desktop program (KDE/audio/Sunshine), verifies health, and preserves pairing/configuration. Xorg, the relay, supervisor, container and provider host are not rebooted. This is not a full container restart or a system login/display-manager installation.
+Docker's reboot-equivalent is labelled **Restart desktop**, with an unsaved-work confirmation. It restarts the private supervisor's desktop program (KDE/audio/Sunshine), verifies health, and preserves pairing/configuration. If a container restart left the private supervisor absent or its workers stopped, it recovers those services first. The relay, container and provider host are not rebooted.
+
+Play uses the same recovery path before creating its fresh relay. Healthy services remain running. Recovery validates the installed runtime, checks for surviving owned processes and active listeners, and only removes a confirmed stale private supervisor socket/PID file under the startup lock. Play retains lifecycle/orchestration admission through recovery.
 
 Mutations require idle local Play/provisioning and an idle verified Sunshine session. They use lifecycle/admission guards, current-account ownership checks, bounded execution/output and existing runtime integrity checks. Once mutating SSH starts, account cancellation drains its bounded operation before releasing admission, discards its result, and never silently claims rollback. Ambiguous/unhealthy foreign state is not forcibly repaired. KVM keeps its existing behavior.
 
 Files: `src-tauri/src/services/docker_display.rs`, display/reboot commands, `streaming-images/vast-docker/startup-sunshine-x11.py`, `src/features/shared-storage-manager/InstanceCardActions.tsx`, `src/features/dashboard/InstanceDisplayModal.tsx`, `src/store/appStore.ts`.
 
-Live read-only validation on the existing rental reported **DP-0, 1920×1080 at 60 Hz, Xorg active, Sunshine active**. No display mutation or service restart was performed during validation; those paths are not yet live-qualified.
+On 2026-12-05, Restart recovered the missing private supervisor and its workers on rental `64146781`. Display inspection then reported **DP-0, 2940×1848 at 60 Hz, Xorg active, Sunshine active**, with matching desired/installed profile hashes. The deployment also corrected permissions on three root-owned diagnostic logs and explicitly migrated the recognized old PipeWire min-quantum setting. Eleven isolated recovery tests passed locally and on Linux. Live mode switching and end-to-end Play remain separate checks.
 
 ### Linux input focus recovery
 
@@ -129,8 +131,35 @@ The missing **No Land Runtime** shortcut is separate: Docker provisioning does n
 
 Validation in this increment: in-memory Python syntax compilation (including the extracted repair literal), bounded live application diagnostics, successful user-scoped launcher/cache repair, and whitespace checks. No test suite or local Docker execution. The running desktop was repaired directly; the modified embedded provisioning script takes effect in the next native rebuild.
 
-### VM-only operation guards
+### Automatic Docker application-runtime provisioning (2026-12-05)
 
+The Docker pipeline now includes `InstallAppRuntime` after the managed desktop
+starts and before default applications. It uploads a checksum-verified embedded
+source bundle, builds the locked companion with Rust 1.94.1, prepares the separate
+Ubuntu 24.04 userspace image, publishes the managed session descriptor, and creates
+the **No Land Runtime** shortcut in the managed user's XDG data directory.
+The stage succeeds only when the companion's live doctor reports
+`validated-session` with every check passing.
+
+The existing container PRoot adapter supplies this runtime; the older
+Bubblewrap-only limitation described above is historical. The installer retains
+matching companion/image builds for Resume, reruns qualification, and writes
+private diagnostics to `/opt/noland/runtime/control/runtime-install.log`.
+Provisioning prepares compiler, download and GTK launcher dependencies. A failed
+installation blocks completion rather than reporting a ready application runtime.
+The exact embedded-source installer succeeded on rental `64267494` after the
+Hookshot restore measurement. All eight doctor checks passed: CPU access, glibc,
+newer-glibc symbol, X11, OpenGL, Vulkan, audio, and rendered surface. NVIDIA
+RTX 4000 Ada rendering produced ~59.8 FPS. GTK launcher dependencies were installed
+and the managed-XDG shortcut was created. This validates the installer on an
+existing rental; a fresh full provisioning run remains untested.
+The frontend build, 20 instance-control tests, nine prerequisite tests, nine
+artifact-transport tests (including failed runtime qualification), and embedded
+runtime bundle/provisioning Rust tests passed. A broader service run passed
+359/361 tests; existing country-filter and SSH-identity fixture expectations
+failed in `vast_api` and Shared Storage `browse`, outside this change.
+
+### VM-only operation guards
 Connection repair, manual TURN switching, portable-runtime installation and storage actions cannot install KVM agents into Docker. Docker status does not present stale WireGuard endpoints or claim TURN/automatic selection support. Global TURN setting changes do not enable or stop VM agents for Docker. These are capability boundaries, not a substitute for implementing the container adapters.
 
 ## Feature matrix
@@ -139,7 +168,7 @@ Connection repair, manual TURN switching, portable-runtime installation and stor
 | --- | --- | --- |
 | Launch PC prompt | Implemented using shared modal | Live UI/launch validation after this pass |
 | Display controls | Read-only status live-verified; available-mode apply and saved selection wired | Live mode-change/restart validation; EDID replacement remains explicit provisioning |
-| Restart desktop | Owned KDE/audio/Sunshine restart with confirmation and health verification | Live restart validation; not a host/container reboot |
+| Restart desktop | Missing private supervisor/workers recovered and health verified live | Active-stream refusal and repeated healthy restart need live qualification |
 | Sunshine/Moonlight pairing | Shared protocol, pinned server identity, authenticated app-list check | Reconnect and repair qualification |
 | Video/audio preferences | Explicit Settings opt-in, shared/host/session precedence and backward-compatible defaults | Live validation on each supported platform; translate new help copy |
 | Video/audio optimizations | Shared native media pipeline | Measure and correct remaining decoder/render backlog; no performance-parity claim |

@@ -23,7 +23,7 @@ export function dockerStartupState(instance: RentedInstanceSummary | undefined) 
 
 const stages: DockerProvisionStage[] = [
   "verifyRental", "waitForSsh", "prepareContainer", "installCompatibilityRuntime", "prepareNvidia", "uploadSunshine", "installSunshine", "uploadRelay", "installRelay",
-  "configureDesktop", "startSunshine", "installDefaultApps", "startRelay", "pairMoonlight", "complete",
+  "configureDesktop", "installSharedStorage", "startSunshine", "installAppRuntime", "installDefaultApps", "startRelay", "pairMoonlight", "complete",
 ];
 const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "uploadSunshine" | "uploadRelay">, string> = {
   verifyRental: "provisioning.docker.probing",
@@ -33,6 +33,8 @@ const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "uploadSu
   installSunshine: "provisioning.docker.installSunshine",
   installRelay: "provisioning.docker.installRelay",
   configureDesktop: "provisioning.docker.configureDesktop",
+  installSharedStorage: "provisioning.docker.installSharedStorage",
+  installAppRuntime: "provisioning.docker.installAppRuntime",
   startSunshine: "provisioning.docker.startSunshine",
   installDefaultApps: "provisioning.docker.installDefaultApps",
   startRelay: "provisioning.docker.startRelay",

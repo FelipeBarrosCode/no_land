@@ -98,9 +98,9 @@ test('Docker verifies precompiled artifacts before remote setup and never calls 
   const source = read('src-tauri/src/services/docker_provisioning.rs');
   const readSunshine = source.indexOf('read_artifact(artifacts::Kind::Sunshine)');
   assert.ok(readSunshine > 0);
-  assert.ok(readSunshine < source.indexOf('job.stage(ProvisionStage::WaitForSsh'));
+  assert.ok(readSunshine < source.search(/job\.stage\(\s*ProvisionStage::WaitForSsh/));
   assert.ok(readSunshine < source.indexOf('job.stage(ProvisionStage::PrepareContainer'));
-  assert.match(source, /upload_artifact\(&remote, &known_hosts, instance_id, "sunshine", sunshine, job\)/);
+  assert.match(source, /upload_artifact\(\s*&remote,\s*&known_hosts,\s*instance_id,\s*"sunshine",\s*sunshine,\s*job,?\s*\)/);
   assert.match(source, /install_artifact\(&remote, &known_hosts, instance_id, sunshine\)/);
   assert.doesNotMatch(source, /build-sunshine-x11|cmake --build|package-sunshine-x11/);
 });

@@ -19,6 +19,7 @@ pub(in crate::services) struct Artifact {
 pub(super) enum Kind {
     Sunshine,
     Relay,
+    StateAgent,
 }
 
 struct Descriptor {
@@ -51,12 +52,117 @@ impl Kind {
                 pin_var: "NOLAND_DOCKER_RELAY_SHA256",
                 directory: "linux-x86_64",
             },
+            Self::StateAgent => Descriptor {
+                label: "Shared Storage agent (Linux x86-64 development build)",
+                filename: "noland-state-agent",
+                sha256: "718e08787c0874b13bb232271de8cb5873e0d8aaa39ca47454ba2b851cb8325c",
+                path_var: "NOLAND_DOCKER_STATE_AGENT_BINARY",
+                pin_var: "NOLAND_DOCKER_STATE_AGENT_SHA256",
+                directory: "linux-x86_64",
+            },
         }
     }
 }
 
 pub(super) async fn read(kind: Kind) -> AppResult<Artifact> {
     read_descriptor(kind.descriptor(), true).await
+}
+
+/// Use the same release-built agent bundle shipped for VM installations.
+/// Development builds may explicitly select a tested Linux binary and its pin.
+pub(super) async fn read_state_agent() -> AppResult<Artifact> {
+    let path_var = "NOLAND_DOCKER_STATE_AGENT_BINARY";
+    let pin_var = "NOLAND_DOCKER_STATE_AGENT_SHA256";
+    let artifact = match (env::var_os(path_var), env::var_os(pin_var)) {
+        (Some(path), Some(pin)) => {
+            let pin = pin.to_str().ok_or_else(|| invalid_pin(pin_var))?;
+            if path.is_empty() || pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid_pin(pin_var));
+            }
+            read_verified(&PathBuf::from(path), pin, "Shared Storage agent").await?
+        }
+        (None, None) => {
+            let root =
+                super::super::shared_storage::agent_runtime::locate_state_agent_source_dir()?;
+            let path = root.join("prebuilt/x86_64/agents.tar.gz");
+            if cfg!(debug_assertions) && !path.exists() {
+                // Same pinned development-artifact resolver as Sunshine/relay.
+                // Release installations always use their full agent bundle.
+                read_descriptor(Kind::StateAgent.descriptor(), true).await?
+            } else {
+                tokio::task::spawn_blocking(move || read_agent_bundle(&path))
+                    .await
+                    .map_err(|e| failure(format!("Shared Storage artifact reader failed: {e}")))??
+            }
+        }
+        _ => {
+            return Err(failure(format!(
+                "Set both {path_var} and {pin_var} for a Shared Storage agent override."
+            )))
+        }
+    };
+    if !native_executable_matches(&artifact.bytes, "linux", "x86_64") {
+        return Err(failure(
+            "Shared Storage requires a Linux x86-64 agent binary.".into(),
+        ));
+    }
+    Ok(artifact)
+}
+
+fn read_agent_bundle(path: &Path) -> AppResult<Artifact> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| failure(
+        "Bundled Shared Storage agent is missing. Build the remote-agent resources or set NOLAND_DOCKER_STATE_AGENT_BINARY and NOLAND_DOCKER_STATE_AGENT_SHA256 to a tested build.".into(),
+    ))?;
+    if file.metadata()?.len() > MAX_ARTIFACT_BYTES {
+        return Err(failure("Shared Storage agent archive is oversized.".into()));
+    }
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut binary = None;
+    let mut checksums = None;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.into_owned();
+        let slot = if name == Path::new("noland-state-agent") {
+            &mut binary
+        } else if name == Path::new("SHA256SUMS") {
+            &mut checksums
+        } else {
+            continue;
+        };
+        let limit = if name == Path::new("SHA256SUMS") {
+            16384
+        } else {
+            MAX_ARTIFACT_BYTES
+        };
+        if slot.is_some() || !entry.header().entry_type().is_file() || entry.size() > limit {
+            return Err(failure(
+                "Invalid Shared Storage agent archive entry.".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        *slot = Some(bytes);
+    }
+    let bytes =
+        binary.ok_or_else(|| failure("Shared Storage agent missing from bundle.".into()))?;
+    let checksums = checksums.ok_or_else(|| failure("Shared Storage checksums missing.".into()))?;
+    let checksums = std::str::from_utf8(&checksums)
+        .map_err(|_| failure("Invalid Shared Storage checksums.".into()))?;
+    let expected: Vec<_> = checksums
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == "noland-state-agent" && parts.next().is_none()).then_some(hash)
+        })
+        .collect();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    if expected.len() != 1 || expected[0] != digest {
+        return Err(failure("Shared Storage agent checksum mismatch.".into()));
+    }
+    Ok(Artifact { bytes, digest })
 }
 
 pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
@@ -308,5 +414,39 @@ mod tests {
         assert!(validate_native_executable(b"not an executable").is_err());
         #[cfg(target_os = "macos")]
         assert!(validate_native_executable(b"\x7fELF\x02\x01\x00\x00").is_err());
+    }
+
+    #[test]
+    fn storage_bundle_requires_one_matching_checksum_and_regular_binary() {
+        fn bundle(entries: &[(&str, &[u8])]) -> AppResult<Artifact> {
+            let path = std::env::temp_dir().join(format!("agent-{}.tar.gz", uuid::Uuid::new_v4()));
+            let encoder = flate2::write::GzEncoder::new(
+                std::fs::File::create(&path).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut archive = tar::Builder::new(encoder);
+            for (name, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                archive.append_data(&mut header, name, *bytes).unwrap();
+            }
+            archive.into_inner().unwrap().finish().unwrap();
+            let result = read_agent_bundle(&path);
+            std::fs::remove_file(path).unwrap();
+            result
+        }
+        let bytes = b"tested agent";
+        let sum = format!("{:x}  noland-state-agent\n", Sha256::digest(bytes));
+        let entries = [
+            ("noland-state-agent", bytes.as_slice()),
+            ("SHA256SUMS", sum.as_bytes()),
+        ];
+        assert_eq!(bundle(&entries).unwrap().bytes, bytes);
+        assert!(bundle(&[entries[0]]).is_err());
+        assert!(bundle(&[("noland-state-agent", b"changed"), entries[1]]).is_err());
+        assert!(bundle(&[entries[0], entries[0], entries[1]]).is_err());
+        assert!(bundle(&[entries[0], ("SHA256SUMS", sum.repeat(2).as_bytes())]).is_err());
     }
 }

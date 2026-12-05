@@ -10,11 +10,14 @@ fail() { report "$1"; exit 0; }
 [ -f /.dockerenv ] || [ -f /run/.containerenv ] || fail not_container
 [ -z "${CONTAINER_ID:-}" ] || [ "$CONTAINER_ID" = "$2" ] || fail wrong_rental
 [ "$(id -u)" = 0 ] || fail needs_root
-case $3 in sunshine) filename=sunshine.deb ;; relay) filename=noland-docker-relay ;; *) exit 2 ;; esac
+case $3 in sunshine) filename=sunshine.deb ;; relay) filename=noland-docker-relay ;; state-agent) filename=noland-state-agent ;; runtime-sources) filename=runtime.tgz ;; *) exit 2 ;; esac
 case $nonce in ''|*[!a-f0-9]*) exit 2 ;; esac
 [ "${#nonce}" -eq 32 ] || exit 2
 # Read-only checks use current files, not a saved completed-stage flag.
 if [ "${6:-}" = check ]; then
+    # The container installer checks the live RPC identity, capabilities, service
+    # config and binary together. A matching binary alone cannot skip that step.
+    case $3 in state-agent|runtime-sources) report needs_install; exit 0 ;; esac
     current=yes
     case $3 in
         sunshine)
@@ -81,6 +84,17 @@ if [ "$6" = upload ]; then
 fi
 
 case $3 in
+    runtime-sources)
+        mkdir "$work/runtime" || fail temp_failed
+        tar --no-same-owner --no-same-permissions -xzf "$artifact" -C "$work/runtime" || fail runtime_install
+        # The installer validates its managed paths and keeps detailed private
+        # logs. Only a completed live doctor check can acknowledge installation.
+        timeout --kill-after=10s 2700s bash "$work/runtime/scripts/runtime/install-container-runtime.sh" \
+            "$2" "$5" >/dev/null 2>&1 || fail runtime_install
+        ;;
+    state-agent)
+        install_state_agent "$2" "$artifact" "$5" || fail storage_install
+        ;;
     sunshine)
         [ "$(dpkg-deb -f "$artifact" Package)" = noland-sunshine-x11 ] || fail wrong_package
         case $(dpkg-deb -f "$artifact" Version) in 2026.516.143833+noland.*) ;; *) fail wrong_package ;; esac

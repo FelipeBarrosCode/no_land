@@ -17,6 +17,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 xvfb xauth bubblewrap
       - run: cargo test --locked --manifest-path runtime-agent/Cargo.toml
       - run: python3 -B scripts/runtime/test_artifacts.py
+      - run: python3 -B streaming-images/vast-docker/test_service_recovery.py
+      - run: python3 -B scripts/runtime/test_container_storage.py
       - run: python3 -B scripts/runtime/test_gui.py
       - name: Smoke-test the cloud-side drag-and-drop window
         run: |

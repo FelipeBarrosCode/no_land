@@ -218,6 +218,30 @@ pub(crate) async fn list(
     Ok(inventory_entries(&apps))
 }
 
+pub(crate) async fn launch_app_records(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+) -> AppResult<Vec<agent_handoff::AgentAppRecord>> {
+    let agent = Agent::connect(context, remote, rental).await?;
+    agent_handoff::parse_agent_apps(&agent.call("ListApps", json!({})).await?)
+}
+
+pub(crate) async fn launch_app_recent_operations(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    app_id: &str,
+) -> AppResult<Value> {
+    Agent::connect(context, remote, rental)
+        .await?
+        .call(
+            "ListRecentOperations",
+            json!({"app_id": app_id, "limit": 100}),
+        )
+        .await
+}
+
 fn inventory_entries(apps: &Value) -> Vec<SharedStorageObjectEntry> {
     apps.as_array()
         .into_iter()

@@ -35,13 +35,22 @@ Docker Provision uses Vast’s injected NVIDIA runtime instead of VM driver repa
 
 The dedicated `noland-stream` session runs its own PipeWire, WirePlumber and
 `pipewire-pulse` processes, not the provider desktop's services. Private,
-root-owned configs use 48 kHz, quantum 256, a Docker-specific minimum of 256,
-maximum 1024, quantum limit 8192. KVM retains its 128-sample minimum. The higher
-Docker floor prevents capture clients from negotiating 2.67 ms graph cycles on
-containers without realtime scheduling; 256 samples is 5.33 ms, not end-to-end
-audio latency. A recognized older 128-minimum config is backed up and upgraded
-without restarting services; an already-running graph needs the same private
-`clock.min-quantum=256` metadata update or a later normal audio-service restart.
+root-owned configs use 48 kHz, quantum/minimum 512, maximum 1024 and quantum
+limit 8192. KVM retains its 256 default/128 minimum. Docker has no guaranteed
+realtime scheduling: even aligned 256-frame graph/capture settings produced
+12 new Sunshine capture errors in a 60-second live sample on rental `64267494`.
+The 512-frame profile buffers 10.67 ms, adding 5.33 ms over the previous profile;
+this is not end-to-end audio latency.
+
+Pulse request, capture-fragment and quantum minima/defaults also use 512/48000.
+Exact previous 128/256 configurations are backed up before migration. The
+managed audio services must restart for these settings to take effect.
+On rental `64267494`, a 120-second sample at quantum 512 recorded two additional
+Sunshine capture errors (counter 4→6), versus 12 in 60 seconds at quantum 256.
+The observed error rate improved roughly twelvefold but was not zero; this does
+not establish glitch-free end-to-end playback. Raw samples are retained in the
+managed control directory as `audio-minimum256-sample.txt` and
+`audio-minimum512-sample.txt`.
 All sockets stay in the managed user's private
 runtime directory. The policy profile disables physical, Bluetooth and camera
 device discovery, and applications follow the selected default output.

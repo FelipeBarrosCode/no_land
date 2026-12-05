@@ -4,6 +4,8 @@
 //! completed files concurrently with assembly of a bounded next window.
 mod decode;
 #[cfg(test)]
+mod durability_tests;
+#[cfg(test)]
 mod locality_tests;
 #[cfg(test)]
 mod publication_tests;
@@ -76,6 +78,16 @@ const DECODER_RECORD_BYTES: u64 = 3 * FASTCDC_MAX + 2 * decode::INPUT_BYTES as u
 const WORKER_STACK_BYTES: u64 = 2 * 1024 * 1024;
 const DECODER_WORKING_BYTES: u64 = DECODER_RECORD_BYTES + WORKER_STACK_BYTES;
 const VERIFIER_WORKING_BYTES: u64 = verification::BUFFER_BYTES as u64 + WORKER_STACK_BYTES;
+const DURABILITY_WORKING_BYTES: u64 = WORKER_STACK_BYTES;
+// Prepared files retain descriptors and identities, not plaintext buffers.
+const DURABILITY_QUEUE_BYTES: u64 = MAX_UNPUBLISHED_FILES as u64 * 4096;
+
+fn durability_workers(verification_workers: usize) -> usize {
+    verification_workers
+        .saturating_add(verification_workers / 2)
+        .min(PUBLICATION_BATCH)
+        .max(1)
+}
 const ASSEMBLY_WORKING_BYTES: u64 = FASTCDC_MAX
     + WORKER_STACK_BYTES
     + MAX_ACTIVE_HASHERS as u64 * std::mem::size_of::<blake3::Hasher>() as u64;
@@ -164,6 +176,25 @@ impl PipelineOptions {
                 VERIFIER_WORKING_BYTES.saturating_mul(self.reconstruction_workers as u64),
             )
             .saturating_add(FASTCDC_MAX.saturating_mul(self.buffered_chunks as u64))
+            .saturating_add(self.durability_memory_bytes())
+    }
+
+    fn durability_workers(&self) -> usize {
+        if self.overlap_file_syncs {
+            durability_workers(self.reconstruction_workers)
+        } else {
+            0
+        }
+    }
+
+    fn durability_memory_bytes(&self) -> u64 {
+        if self.overlap_file_syncs {
+            DURABILITY_QUEUE_BYTES.saturating_add(
+                DURABILITY_WORKING_BYTES.saturating_mul(self.durability_workers() as u64),
+            )
+        } else {
+            0
+        }
     }
 
     fn admit(self, resources: WorkerResources, streaming: bool) -> Self {
@@ -272,6 +303,8 @@ impl PipelineOptions {
             queued_chunk_memory_bytes: FASTCDC_MAX.saturating_mul(options.buffered_chunks as u64),
             verification_memory_bytes: VERIFIER_WORKING_BYTES
                 .saturating_mul(options.reconstruction_workers as u64),
+            effective_durability_workers: options.durability_workers() as u64,
+            durability_memory_bytes: options.durability_memory_bytes(),
             requested_inflight_pack_bytes: self.max_inflight_pack_bytes,
             max_inflight_pack_bytes: options.max_inflight_pack_bytes,
             scheduling_memory_budget_bytes: scheduler::GRAPH_BYTES
@@ -305,11 +338,17 @@ pub struct PipelineIoMetrics {
     /// Pool width selected after preflight; zero before that width is known.
     /// The current pool retains one idle worker when there are no eligible files.
     pub verification_pool_workers: u64,
+    /// Separate blocking-sync admission, not charged as hashing/decoding CPU slots.
+    pub effective_durability_workers: u64,
+    pub durability_pool_workers: u64,
+    pub durability_memory_bytes: u64,
+    pub durability_queue_wait_us: u64,
+    pub peak_durability_workers: u64,
     pub requested_buffered_chunks: u64,
     pub effective_buffered_chunks: u64,
-    /// Decoder records/stacks, verifier buffers/stacks, queued authenticated
-    /// chunks, assembler working memory and bounded scheduler metadata, admitted
-    /// as one aggregate.
+    /// Decoder records/stacks, verifier buffers/stacks, blocking durability
+    /// stacks/queue, authenticated chunks, assembler and scheduler metadata,
+    /// admitted as one aggregate.
     pub estimated_working_set_bytes: u64,
     pub active_decoder_memory_bytes: u64,
     pub queued_chunk_memory_bytes: u64,
@@ -319,7 +358,17 @@ pub struct PipelineIoMetrics {
     pub write_us: u64,
     pub inline_hash_us: u64,
     pub verify_us: u64,
+    /// Legacy combined sync + post-sync identity-check duration.
     pub file_sync_us: u64,
+    /// Actual sync_all syscall duration, excluding identity checks and gate wait.
+    pub file_sync_syscall_us: u64,
+    pub file_sync_identity_us: u64,
+    pub verification_prepare_us: u64,
+    pub verification_hash_us: u64,
+    pub verification_queue_wait_us: u64,
+    /// Exclusive successful-sync buckets: <=1, <=4, <=16, <=64, <=256, >256 ms.
+    pub file_sync_latency_buckets: [u64; 6],
+    pub file_sync_max_us: u64,
     /// Worker time waiting to start a file sync while ready paths publish.
     pub file_sync_publication_wait_us: u64,
     pub rename_us: u64,
@@ -328,6 +377,10 @@ pub struct PipelineIoMetrics {
     pub intent_journal_us: u64,
     pub destination_prepare_us: u64,
     pub publication_wait_us: u64,
+    pub publication_capacity_wait_us: u64,
+    pub publication_drain_wait_us: u64,
+    pub publication_pause_us: u64,
+    pub publication_accounting_us: u64,
     pub file_syncs: u64,
     pub directory_syncs: u64,
     pub publication_batches: u64,
@@ -344,6 +397,13 @@ pub struct PipelineIoMetrics {
     pub out_of_order_files: u64,
     pub sequential_placements: u64,
     pub assembly_queue_wait_us: u64,
+    /// Assembler elapsed time awaiting its next input message; includes provider,
+    /// decoder and scheduling gaps, not publication work or a pure network timer.
+    pub assembly_input_wait_us: u64,
+    pub assembly_input_timeouts: u64,
+    /// Summed decoder wait for upstream input, excluding decoding and output backpressure.
+    pub decoder_input_wait_us: u64,
+    pub commit_ack_wait_us: u64,
     pub pack_decode_us: u64,
     pub decode_dispatch_wait_us: u64,
     pub peak_decode_workers: u64,
@@ -594,7 +654,13 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             transaction,
             workers,
             io,
-            VerificationPool::new,
+            |workers, durability| {
+                if durability == 0 {
+                    VerificationPool::new(workers)
+                } else {
+                    VerificationPool::new_staged(workers, durability)
+                }
+            },
             on_progress,
         )
     }
@@ -603,7 +669,7 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
         transaction: &'tx mut RestoreTransaction<'plan>,
         workers: usize,
         io: PipelineIoMetrics,
-        verification_factory: impl FnOnce(usize) -> Result<VerificationPool>,
+        verification_factory: impl FnOnce(usize, usize) -> Result<VerificationPool>,
         mut on_progress: F,
     ) -> Result<Self> {
         transaction.begin_index_observation()?;
@@ -633,6 +699,11 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
         // reused files, directories, or a tiny restore. Keep the required idle
         // pool floor separate from its resource ceiling in diagnostics.
         let pool_workers = workers.min(PUBLICATION_BATCH).min(eligible_files).max(1);
+        let sync_workers = if overlap_file_syncs && eligible_files != 0 {
+            durability_workers(workers).min(eligible_files)
+        } else {
+            0
+        };
         initial.io.verification_pool_workers = pool_workers as u64;
         initial.preflight_duration_ms = started.elapsed().as_millis() as u64;
         initial.phase = "preparing_rollback".into();
@@ -657,6 +728,8 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             .filter(|entry| entry.priority <= RestorePriority::Critical)
             .map(|entry| entry.manifest_index)
             .collect();
+        let verification = verification_factory(pool_workers, sync_workers)?;
+        initial.io.durability_pool_workers = verification.durability_workers() as u64;
         let progress = PipelineProgress {
             phase: "preparing_destinations".into(),
             checked_entries: planned.len() as u64,
@@ -686,7 +759,7 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             verifying_files: 0,
             unpublished_files: 0,
             unpublished_bytes: 0,
-            verification: verification_factory(pool_workers)?,
+            verification,
             overlap_file_syncs,
             publication_delay: PUBLICATION_DELAY,
             tombstones,
@@ -1140,7 +1213,13 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             }
             self.emit_progress(false)?;
         }
-        self.progress.io.publication_wait_us += elapsed_us(started);
+        let waited = elapsed_us(started);
+        self.progress.io.publication_wait_us += waited;
+        if capacity_pressure {
+            self.progress.io.publication_capacity_wait_us += waited;
+        } else {
+            self.progress.io.publication_drain_wait_us += waited;
+        }
         self.apply_time += started.elapsed();
         self.publish_ready()
     }
@@ -1205,6 +1284,12 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             self.progress.io.directory_syncs += 1;
         }
         self.progress.io.directory_sync_us += elapsed_us(directory_started);
+        // File and directory barriers are complete. Result accounting only
+        // touches this durable subset; let unrelated partials start syncing.
+        // Keep every identity check below, including checks after this boundary.
+        drop(publication);
+        self.progress.io.publication_pause_us += elapsed_us(started);
+        let accounting_started = Instant::now();
         self.progress.io.publication_batches += 1;
         if ready.len() < self.verifying_files {
             self.progress.io.partial_publication_batches += 1;
@@ -1234,7 +1319,7 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             )?;
         }
         self.apply_time += started.elapsed();
-        drop(publication);
+        self.progress.io.publication_accounting_us += elapsed_us(accounting_started);
         self.emit_progress(false)
     }
 
@@ -1735,11 +1820,15 @@ async fn restore_pipelined_with_scheduler(
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err(StateError::Storage("restore cancelled".into()));
                 }
-                let message = match receiver_runtime.block_on(async {
+                let input_started = Instant::now();
+                let received = receiver_runtime.block_on(async {
                     tokio::time::timeout(PUBLICATION_DELAY, receiver.recv()).await
-                }) {
+                });
+                pipeline.progress.io.assembly_input_wait_us += elapsed_us(input_started);
+                let message = match received {
                     Ok(message) => message,
                     Err(_) => {
+                        pipeline.progress.io.assembly_input_timeouts += 1;
                         pipeline.tick()?;
                         continue;
                     }
@@ -1770,7 +1859,10 @@ async fn restore_pipelined_with_scheduler(
             ready_tx
                 .send(())
                 .map_err(|_| StateError::Storage("restore cancelled".into()))?;
-            if !matches!(receiver.blocking_recv(), Some(AssemblyMessage::Commit)) {
+            let ack_started = Instant::now();
+            let acknowledged = receiver.blocking_recv();
+            report.io.commit_ack_wait_us = elapsed_us(ack_started);
+            if !matches!(acknowledged, Some(AssemblyMessage::Commit)) {
                 return Err(StateError::Storage(
                     "restore cancelled before commit".into(),
                 ));

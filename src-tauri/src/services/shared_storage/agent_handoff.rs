@@ -957,7 +957,7 @@ fn operation_progress_event(
     }
 }
 
-fn parse_agent_apps(value: &serde_json::Value) -> AppResult<Vec<AgentAppRecord>> {
+pub(super) fn parse_agent_apps(value: &serde_json::Value) -> AppResult<Vec<AgentAppRecord>> {
     serde_json::from_value::<Vec<AgentAppRecord>>(value.clone())
         .map(|apps| apps.into_iter().map(AgentAppRecord::normalize).collect())
         .map_err(|error| {

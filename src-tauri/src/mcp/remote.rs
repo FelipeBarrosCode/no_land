@@ -249,11 +249,12 @@ async fn local_path(
     if canonical.starts_with(app_data) || key_path.is_some_and(|key|key==canonical) || canonical.components().any(|c|matches!(c,std::path::Component::Normal(s) if [".ssh",".aws",".gnupg",".kube",".azure","keychains"].contains(&s.to_string_lossy().to_ascii_lowercase().as_str()))) {
         return Err("App credentials and local SSH/cloud credential directories cannot be transferred through MCP".into());
     }
-    if !config
-        .local_roots
-        .iter()
-        .filter_map(|r| Path::new(r).canonicalize().ok())
-        .any(|r| canonical.starts_with(r))
+    if !config.all_local_files
+        && !config
+            .local_roots
+            .iter()
+            .filter_map(|r| Path::new(r).canonicalize().ok())
+            .any(|r| canonical.starts_with(r))
     {
         return Err("This local path is not under a user-granted transfer directory".into());
     }

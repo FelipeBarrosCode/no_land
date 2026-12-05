@@ -414,6 +414,8 @@
   "provisioning.docker.compatibilityRuntimeUnverified": "Questa attività salvata non ha verificato PRoot Next. Riprendi e verifica di nuovo per installare l’ambiente di compatibilità a versione fissata prima della configurazione NVIDIA.",
   "provisioning.docker.compatibilityDisclosure": "Prima del provisioning: la configurazione installa una versione fissata di PRoot Next per la compatibilità delle app desktop. PRoot non è una sandbox di sicurezza. È stato osservato che Steam passa automaticamente alla modalità senza sandbox anche senza opzioni esplicite; altre app possono a loro volta indebolire il proprio isolamento. Esegui solo app affidabili. Installare PRoot non garantisce che un gioco o un’app sia supportato o isolato. Questa configurazione non allenta la politica di sandbox dell’host. Confermare un nuovo noleggio avvia automaticamente il provisioning.",
   "provisioning.docker.installDefaultApps": "Installa Steam",
+  "provisioning.docker.installSharedStorage": "Installa e verifica l'archiviazione condivisa",
+  "provisioning.docker.installAppRuntime": "Installa e verifica l'ambiente di esecuzione delle applicazioni",
   "provisioning.docker.defaultAppsUnverified": "Questa attività salvata non ha verificato Steam. Riprendi e verifica di nuovo per installare Steam.",
   "provisioning.docker.startSunshine": "Start persistent Sunshine with NvFBC capture in the dedicated NVIDIA Xorg desktop session",
   "provisioning.docker.installComplete": "Desktop and Sunshine services started. The QUIC relay authenticated, Moonlight pairing completed, and the app list was fetched.",

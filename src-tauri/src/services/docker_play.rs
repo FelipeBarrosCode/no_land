@@ -365,6 +365,7 @@ pub async fn prepare_with_transport(
         private_key_path: key.clone(),
         ssh_password: String::new(),
     };
+    super::docker_display::recover_for_play(context, instance_id, api_key, &orchestration).await?;
     // Always replace the session: the last stream's UDP source pins are not reusable.
     // Install the drop guard inside scoped so a post-start cancellation cannot leak it.
     let mut cleanup = scoped(context, api_key, instance_id, async {

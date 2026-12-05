@@ -2,6 +2,7 @@
 use std::{path::Path, process::Stdio, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[path = "docker_provisioning_artifacts.rs"]
 pub(super) mod artifacts;
@@ -34,6 +35,8 @@ const SUNSHINE_STARTUP: &str =
     include_str!("../../../streaming-images/vast-docker/startup-sunshine-x11.py");
 const INSTALL_DEFAULT_APPS: &str =
     include_str!("../../../streaming-images/vast-docker/install-default-apps.py");
+const INSTALL_SHARED_STORAGE: &str =
+    include_str!("../../../scripts/runtime/install-container-storage.py");
 const DEFAULT_APPS_TIMEOUT: Duration = Duration::from_secs(1530);
 
 const ARTIFACT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(330);
@@ -67,22 +70,30 @@ pub(crate) enum ProvisionStage {
     PairMoonlight,
     Complete,
     InstallDefaultApps,
+    InstallSharedStorage,
+    InstallAppRuntime,
 }
 
 async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     let context = &job.context;
     let snapshot = &job.initial;
     let instance_id = job.instance_id;
-    let (instance, sunshine, relay) = job
+    let (instance, sunshine, relay, storage, runtime) = job
         .stage(ProvisionStage::VerifyRental, async {
             // Fail before remote setup if approved precompiled uploads are missing.
             // Never compile Sunshine on a paid runtime container.
             let sunshine = read_artifact(artifacts::Kind::Sunshine).await?;
             let relay = read_artifact(artifacts::Kind::Relay).await?;
+            let storage = artifacts::read_state_agent().await?;
+            let bytes = super::runtime_manager::docker_source_bundle()?;
+            let runtime = Artifact {
+                digest: hex::encode(Sha256::digest(&bytes)),
+                bytes,
+            };
             // Validate the local client before spending time changing the rental.
             artifacts::read_desktop_relay().await?;
             let instance = wait_for_rental(job).await?;
-            Ok((instance, sunshine, relay))
+            Ok((instance, sunshine, relay, storage, runtime))
         })
         .await?;
     let key = &snapshot.ssh.private_key_path;
@@ -229,6 +240,25 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
             Ok((configuration, edid))
         })
         .await?;
+    job.stage(ProvisionStage::InstallSharedStorage, async {
+        job.check_authorization().await?;
+        let uploaded = upload_artifact(
+            &remote,
+            &known_hosts,
+            instance_id,
+            "state-agent",
+            storage,
+            job,
+        )
+        .await?;
+        job.check_authorization().await?;
+        measure(
+            "docker_install_shared_storage",
+            install_artifact(&remote, &known_hosts, instance_id, uploaded),
+        )
+        .await
+    })
+    .await?;
     job.stage(ProvisionStage::StartSunshine, async {
         let startup = desktop_command(&configuration, &edid, "start");
         run_scoped_step(
@@ -238,6 +268,25 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
             "NOLAND_SUNSHINE_STARTUP_V1",
             &startup,
             Duration::from_secs(115),
+        )
+        .await
+    })
+    .await?;
+    job.stage(ProvisionStage::InstallAppRuntime, async {
+        job.check_authorization().await?;
+        let uploaded = upload_artifact(
+            &remote,
+            &known_hosts,
+            instance_id,
+            "runtime-sources",
+            runtime,
+            job,
+        )
+        .await?;
+        job.check_authorization().await?;
+        measure(
+            "docker_install_app_runtime",
+            install_artifact(&remote, &known_hosts, instance_id, uploaded),
         )
         .await
     })
@@ -789,12 +838,19 @@ async fn artifact_phase(
     let phase = if bytes.is_some() { "upload" } else { "install" };
     let deadline = if bytes.is_some() {
         ARTIFACT_UPLOAD_TIMEOUT
+    } else if artifact.kind == "runtime-sources" {
+        Duration::from_secs(2730)
     } else {
         ARTIFACT_INSTALL_TIMEOUT
     };
+    let script = if artifact.kind == "state-agent" && bytes.is_none() {
+        format!("install_state_agent() {{\npython3 -I - \"$@\" <<'NOLAND_STORAGE_INSTALLER'\n{INSTALL_SHARED_STORAGE}\nNOLAND_STORAGE_INSTALLER\n}}\n{INSTALL_ARTIFACT}")
+    } else {
+        INSTALL_ARTIFACT.to_owned()
+    };
     let line = format!(
         "sh -c '{}' noland-install {} {instance_id} {} {} {} {phase}",
-        INSTALL_ARTIFACT.replace('\'', "'\\''"),
+        script.replace("\r\n", "\n").replace('\'', "'\\''"),
         artifact.nonce,
         artifact.kind,
         artifact.byte_len,
@@ -909,6 +965,8 @@ fn parse_artifact_result(
         Some("missing_binary") => "the installed package did not provide /opt/noland/sunshine-x11/bin/sunshine",
         Some("temp_failed" | "relay_install") => "could not write the container installation files",
         Some("staging_missing") => "the verified upload staging file is missing or unsafe; Resume to upload it again",
+        Some("storage_install") => "Shared Storage installation or its live health check failed; check the managed state-agent service and wait for active storage operations before resuming",
+        Some("runtime_install") => "the application runtime image, companion, or live doctor checks failed; inspect /opt/noland/runtime/control/runtime-install.log and Resume to reuse verified downloads",
         _ => "no verified installation result was returned",
     };
     Err(AppError::Provisioning(format!(

@@ -27,13 +27,16 @@ class PipeWireTests(unittest.TestCase):
         with patch.object(startup, 'read_private', return_value='wireplumber.profiles = { }\n'):
             files = startup.pipewire_files()
         core, pulse, policy = (files[name] for name in ('pipewire.conf', 'pipewire-pulse.conf', 'wireplumber.conf'))
-        for key, value in [('rate', 48000), ('quantum', 256), ('min-quantum', 256),
+        for key, value in [('rate', 48000), ('quantum', 512), ('min-quantum', 512),
                            ('max-quantum', 1024), ('quantum-limit', 8192)]:
             self.assertIn(f'default.clock.{key} = {value}', core)
             kvm = (Path(__file__).resolve().parents[2] / 'src-tauri/src/services/sunshine.rs').read_text()
-            self.assertIn(f'default.clock.{key} = {128 if key == "min-quantum" else value}', kvm)
+            kvm_value = 128 if key == "min-quantum" else 256 if key == "quantum" else value
+            self.assertIn(f'default.clock.{key} = {kvm_value}', kvm)
         self.assertIn(str(self.root / 'session/run/pulse/native'), pulse)
         self.assertNotIn('tcp:', pulse)
+        for key in ('pulse.min.req', 'pulse.min.frag', 'pulse.min.quantum'):
+            self.assertIn(f'{key} = 512/48000', pulse)
         for feature in ('hardware.audio', 'hardware.bluetooth', 'hardware.video-capture',
                         'monitor.alsa', 'monitor.bluez', 'monitor.v4l2'):
             self.assertIn(feature + ' = disabled', policy)
@@ -43,8 +46,8 @@ class PipeWireTests(unittest.TestCase):
 
     def test_recognized_quantum_upgrade_preserves_original_and_is_idempotent(self):
         user = SimpleNamespace(pw_gid=4242)
-        current = 'default.clock.min-quantum = 256\n'
-        legacy = current.replace('256', '128')
+        current = 'default.clock.min-quantum = 512\n'
+        legacy = current.replace('512', '128')
         (self.root / 'pipewire.conf').write_text(legacy)
         files = {'pipewire.conf': current, 'pipewire-pulse.conf': 'pulse\n'}
         with patch.object(startup, 'read_private', side_effect=self.read_fixture), \
@@ -60,7 +63,7 @@ class PipeWireTests(unittest.TestCase):
         legacy = 'default.clock.min-quantum = 128\n'
         (self.root / 'pipewire.conf').write_text(legacy)
         (self.root / 'pipewire-pulse.conf').write_text('unrecognized user edit')
-        files = {'pipewire.conf': legacy.replace('128', '256'), 'pipewire-pulse.conf': 'pulse\n'}
+        files = {'pipewire.conf': legacy.replace('128', '512'), 'pipewire-pulse.conf': 'pulse\n'}
         with patch.object(startup, 'read_private', side_effect=self.read_fixture), \
                 patch.object(startup, 'pipewire_files', return_value=files), \
                 patch.object(startup, 'replace_private') as replace, \
@@ -70,6 +73,39 @@ class PipeWireTests(unittest.TestCase):
         replace.assert_not_called()
         write.assert_not_called()
         self.assertEqual((self.root / 'pipewire.conf').read_text(), legacy)
+
+    def test_capture_minimum_upgrade_preserves_legacy_and_is_idempotent(self):
+        user = SimpleNamespace(pw_gid=4242)
+        with patch.object(startup, 'read_private', return_value='wireplumber.profiles = { }\n'):
+            files = startup.pipewire_files()
+        current = files['pipewire-pulse.conf']
+        legacy = current.replace('512/48000', '256/48000')
+        for key in ('pulse.min.req', 'pulse.min.frag', 'pulse.min.quantum'):
+            legacy = legacy.replace(f'{key} = 256/48000', f'{key} = 128/48000')
+        for name, content in files.items():
+            (self.root / name).write_text(legacy if name == 'pipewire-pulse.conf' else content)
+        with patch.object(startup, 'read_private', side_effect=self.read_fixture), \
+                patch.object(startup, 'pipewire_files', return_value=files), \
+                patch.object(startup.os, 'fchown'):
+            startup.ensure_pipewire_files(user)
+            startup.ensure_pipewire_files(user)
+        self.assertEqual((self.root / 'pipewire-pulse.conf').read_text(), current)
+        self.assertEqual((self.root / 'pipewire-pulse.conf.minimum128.bak').read_text(), legacy)
+
+    def test_aligned_256_graph_and_capture_upgrade_together(self):
+        user = SimpleNamespace(pw_gid=4242)
+        with patch.object(startup, 'read_private', return_value='wireplumber.profiles = { }\n'):
+            files = startup.pipewire_files()
+        for name, content in files.items():
+            legacy = content.replace(' = 512\n', ' = 256\n').replace('512/48000', '256/48000')
+            (self.root / name).write_text(legacy)
+        with patch.object(startup, 'read_private', side_effect=self.read_fixture), \
+                patch.object(startup, 'pipewire_files', return_value=files), \
+                patch.object(startup.os, 'fchown'):
+            startup.ensure_pipewire_files(user)
+            startup.validate_pipewire_files()
+        self.assertTrue((self.root / 'pipewire.conf.quantum256.bak').exists())
+        self.assertTrue((self.root / 'pipewire-pulse.conf.minimum256.bak').exists())
 
     def test_unsupported_wireplumber_policy_is_rejected(self):
         with patch.object(startup, 'read_private', return_value='# old policy format\n'):

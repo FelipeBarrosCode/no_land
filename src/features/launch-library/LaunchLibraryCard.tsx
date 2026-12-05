@@ -17,6 +17,7 @@ interface LaunchPcCardProps {
 interface SoftwareLaunchCardProps {
   item: LaunchLibraryItem;
   catalogReadOnly?: boolean;
+  docker: boolean;
   artwork: SoftwareArtworkResult | undefined;
   artworkLoading: boolean;
   job: LaunchSoftwareJob | null;
@@ -63,12 +64,18 @@ function jobProgress(job: LaunchSoftwareJob): number {
   }
 }
 
-function targetStatus(item: LaunchLibraryItem): string {
+function targetStatus(item: LaunchLibraryItem, docker: boolean, catalogReadOnly: boolean): string {
+  if (item.launchable) return item.restoreRequired ? "Restore & Launch" : "Launch";
+  if (item.inSharedStorage && !item.installed) {
+    if (!item.latestBundleId) return "No complete app backup — install the app first";
+    if (docker) return "Complete backup — Restore & Launch is unavailable on Docker";
+    if (catalogReadOnly) return "Complete backup — could not check this rental";
+  }
   switch (item.targetState) {
     case "verified": return "Launch target verified";
     case "unknown": return "Launch target could not be verified";
     case "missing":
-      if (item.restoreRequired) return "Restore, then launch";
+      if (docker) return "Launch target is unavailable in the managed desktop";
       return item.inSharedStorage
         ? "Target missing — no complete application backup"
         : "Target missing — install the application first";
@@ -129,6 +136,7 @@ export function LaunchPcCard({ available, disabled, onLaunch }: LaunchPcCardProp
 export function SoftwareLaunchCard({
   item,
   catalogReadOnly = false,
+  docker,
   artwork,
   artworkLoading,
   job,
@@ -149,22 +157,20 @@ export function SoftwareLaunchCard({
     }
   }, [catalogReadOnly, artwork, artworkLoading, artworkName, onLoadArtwork, requestedArtwork]);
 
-  const active = !catalogReadOnly && (launching || job !== null);
-  const failed = !catalogReadOnly && job ? isFailedLaunchJob(job) : false;
+  const active = launching || job !== null;
+  const failed = job ? isFailedLaunchJob(job) : false;
   const progress = job ? jobProgress(job) : 0;
-  const statusText = catalogReadOnly
-    ? "Not checked on this rental"
-    : launching
+  const statusText = launching
       ? "Starting launch…"
       : job
         ? job.error || job.message || job.status
-        : targetStatus(item);
+        : targetStatus(item, docker, catalogReadOnly);
 
   return (
     <button
       type="button"
       className={cardClassName}
-      disabled={catalogReadOnly || disabled || !item.launchable}
+      disabled={disabled || !item.launchable}
       onClick={onLaunch}
     >
       <div className="relative h-32 shrink-0 overflow-hidden border-b border-[#354269] bg-[linear-gradient(135deg,_#111a38,_#1b2948_48%,_#0a0e1f)]">
@@ -189,14 +195,16 @@ export function SoftwareLaunchCard({
 
       <div className="flex flex-1 flex-col p-4">
         <div className="flex flex-wrap gap-2">
-          {!catalogReadOnly && item.installed ? <Badge>{"Detected on this PC"}</Badge> : null}
+          {item.installed ? <Badge>{"Detected on this PC"}</Badge> : null}
           {item.inSharedStorage ? <Badge>{translate("generated.9644abb4fc9584d2")}</Badge> : null}
           {!catalogReadOnly && item.restoreRequired ? <Badge tone="amber">{translate("generated.0d020c02b73983d3")}</Badge> : null}
         </div>
 
         <h3 className="mt-4 font-display text-base text-white">{item.displayName}</h3>
         <p className="mt-2 text-xs uppercase tracking-wider text-[#7890ae]">
-          {catalogReadOnly ? "Catalog metadata" : item.launchMethod || "Detected software"}
+          {item.launchMethod && item.launchMethod !== "unavailable"
+            ? item.launchMethod
+            : item.inSharedStorage ? "Shared Storage catalog" : "Detected software"}
         </p>
 
         {item.sourceLabels.length > 0 ? (
@@ -215,12 +223,12 @@ export function SoftwareLaunchCard({
               role="status"
               className={clsx(
                 "break-words font-display text-[10px] uppercase tracking-[0.1em]",
-                failed ? "text-red-300" : active ? "text-neon-cyan" : !catalogReadOnly && item.launchable ? "text-neon-lime" : "text-[#7890ae]",
+                failed ? "text-red-300" : active ? "text-neon-cyan" : item.launchable ? "text-neon-lime" : "text-[#7890ae]",
               )}
             >
               {statusText}
             </p>
-            {!catalogReadOnly && job?.streamStarted ? <span className="text-xs text-neon-lime">{translate("generated.a951c5945635e2d3")}</span> : null}
+            {job?.streamStarted ? <span className="text-xs text-neon-lime">{translate("generated.a951c5945635e2d3")}</span> : null}
           </div>
 
           {active ? (

@@ -123,7 +123,7 @@ fn admitted_verification_pool_really_runs_more_than_sixteen_workers() {
         &mut transaction,
         admitted.reconstruction_workers,
         io,
-        move |resolved_workers| {
+        move |resolved_workers, _sync_workers| {
             assert_eq!(resolved_workers, workers);
             VerificationPool::start(resolved_workers, move |task, stats, stopped, buffer| {
                 started.send(std::thread::current().id()).unwrap();
@@ -579,6 +579,9 @@ async fn streaming_publishes_during_idle_download_and_reports_final_hash_failure
     .unwrap();
     assert_eq!(report.restore.published_entries, 1);
     assert!(published.is_none());
+    assert!(report.io.assembly_input_timeouts > 0);
+    assert!(report.io.assembly_input_wait_us > 0);
+    assert!(report.io.decoder_input_wait_us > 0);
 
     let mut bad_file = file("game/save", payload);
     bad_file.file_hash = noland_cas::blake3_hex(b"wrong full-file digest");

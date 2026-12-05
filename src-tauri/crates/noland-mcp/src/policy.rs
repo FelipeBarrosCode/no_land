@@ -17,6 +17,7 @@ pub struct Config {
     pub desktop: bool,
     pub dialogs: bool,
     pub local_roots: Vec<String>,
+    pub all_local_files: bool,
 }
 
 impl Default for Config {
@@ -32,6 +33,7 @@ impl Default for Config {
             desktop: false,
             dialogs: false,
             local_roots: vec![],
+            all_local_files: false,
         }
     }
 }
@@ -47,6 +49,8 @@ impl Config {
         self.elevated = true;
         self.desktop = true;
         self.dialogs = true;
+        self.all_local_files = true;
+        self.local_roots.clear();
         self
     }
 
@@ -241,10 +245,8 @@ mod tests {
         assert!(
             config.control && config.shell && config.elevated && config.desktop && config.dialogs
         );
-        assert!(
-            config.local_roots.is_empty(),
-            "no arbitrary local filesystem grant"
-        );
+        assert!(config.all_local_files);
+        assert!(config.local_roots.is_empty());
         config.validate().unwrap();
     }
 
@@ -257,6 +259,7 @@ mod tests {
         assert!(config.allows_instance(42));
         assert!(!config.allows_instance(43));
         assert!(!config.all_instances);
+        assert!(!config.all_local_files);
     }
 
     #[test]

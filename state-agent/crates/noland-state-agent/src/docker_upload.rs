@@ -286,16 +286,22 @@ fn phase(
         .set_operation_progress(op.operation_id, Some(&progress))
 }
 
-pub(crate) async fn run_backup(
+pub(crate) struct PreparedUpload {
+    snapshot: Snapshot,
+    scope: Scope,
+    operation: OperationRecord,
+    metrics: OperationMetrics,
+}
+
+/// Finish the local, no-follow snapshot before acquiring any remote repository
+/// claim. Invalid/missing app paths must not create cloud metadata.
+pub(crate) fn prepare_upload(
     agent: &StateAgent,
     app_id: &AppId,
     mode: BackupMode,
-    provider: &dyn SharedStorageProvider,
-    master: &MasterKey,
-    operation_id: Option<Uuid>,
-) -> Result<BundleManifest> {
+    id: Uuid,
+) -> Result<PreparedUpload> {
     let now = Utc::now();
-    let id = operation_id.unwrap_or_else(Uuid::new_v4);
     let mut op = agent.db.get_operation(id)?.unwrap_or(OperationRecord {
         operation_id: id,
         kind: "backup".into(),
@@ -309,18 +315,72 @@ pub(crate) async fn run_backup(
     if !op.detail_json.is_object() {
         op.detail_json = serde_json::json!({});
     }
-    let result = upload(agent, app_id, mode, provider, master, &mut op).await;
+    let result = (|| {
+        let started = std::time::Instant::now();
+        let mut metrics = OperationMetrics::default();
+        phase(
+            agent,
+            &mut op,
+            BackupState::Reconciling,
+            "syncing",
+            "Syncing selected app files before upload",
+            0,
+            &metrics,
+        )?;
+        agent
+            .db
+            .get_app(app_id)?
+            .ok_or_else(|| StateError::NotFound(app_id.to_string()))?;
+        let scope = Scope::load(agent, app_id, mode)?;
+        let snapshot = filesystem::capture(agent, app_id, &scope, id)?;
+        metrics.num_files_scanned = snapshot.files.len() as u64;
+        metrics.num_candidate_paths = metrics.num_files_scanned;
+        metrics.bytes_scanned = snapshot.files.iter().map(|file| file.metadata.len()).sum();
+        metrics.reconciliation_duration_ms = started.elapsed().as_millis() as u64;
+        metrics.snapshot_duration_ms = metrics.reconciliation_duration_ms;
+        Ok((snapshot, metrics, scope))
+    })();
     if let Err(error) = &result {
-        op.state = if agent.operations.cancel_requested(id) {
-            "CANCELLED"
-        } else {
-            "FAILED"
-        }
-        .into();
-        op.updated_at = Utc::now();
-        op.last_error = Some(error.to_string());
-        agent.db.upsert_operation(&op)?;
-        agent.db.set_operation_progress(id, None)?;
+        fail_upload(agent, &mut op, error)?;
+    }
+    let (snapshot, metrics, scope) = result?;
+    Ok(PreparedUpload {
+        snapshot,
+        scope,
+        operation: op,
+        metrics,
+    })
+}
+
+fn fail_upload(agent: &StateAgent, op: &mut OperationRecord, error: &StateError) -> Result<()> {
+    op.state = if agent.operations.cancel_requested(op.operation_id) {
+        "CANCELLED"
+    } else {
+        "FAILED"
+    }
+    .into();
+    op.updated_at = Utc::now();
+    op.last_error = Some(error.to_string());
+    agent.db.upsert_operation(op)?;
+    agent.db.set_operation_progress(op.operation_id, None)
+}
+
+pub(crate) async fn run_backup(
+    agent: &StateAgent,
+    app_id: &AppId,
+    mode: BackupMode,
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    mut prepared: PreparedUpload,
+) -> Result<BundleManifest> {
+    // Repository admission records its ownership diagnostics after preparation.
+    // Retain those fields when publishing subsequent snapshot/upload progress.
+    if let Some(operation) = agent.db.get_operation(prepared.operation.operation_id)? {
+        prepared.operation = operation;
+    }
+    let result = upload(agent, app_id, mode, provider, master, &mut prepared).await;
+    if let Err(error) = &result {
+        fail_upload(agent, &mut prepared.operation, error)?;
     }
     result
 }
@@ -331,33 +391,20 @@ async fn upload(
     mode: BackupMode,
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
-    op: &mut OperationRecord,
+    prepared: &mut PreparedUpload,
 ) -> Result<BundleManifest> {
+    let PreparedUpload {
+        snapshot,
+        scope,
+        operation: op,
+        metrics,
+    } = prepared;
     let started = std::time::Instant::now();
-    let mut metrics = OperationMetrics::default();
-    phase(
-        agent,
-        op,
-        BackupState::Reconciling,
-        "syncing",
-        "Syncing selected app files before upload",
-        0,
-        &metrics,
-    )?;
+    cancelled(agent, op.operation_id)?;
     let identity = agent
         .db
         .get_app(app_id)?
         .ok_or_else(|| StateError::NotFound(app_id.to_string()))?;
-    let scope = Scope::load(agent, app_id, mode)?;
-
-    // Sync always precedes parent/no-op decisions. A missing dirty event can
-    // never turn a Docker upload into a no-op.
-    let snapshot = filesystem::capture(agent, app_id, &scope, op.operation_id)?;
-    metrics.num_files_scanned = snapshot.files.len() as u64;
-    metrics.num_candidate_paths = metrics.num_files_scanned;
-    metrics.bytes_scanned = snapshot.files.iter().map(|file| file.metadata.len()).sum();
-    metrics.reconciliation_duration_ms = started.elapsed().as_millis() as u64;
-    metrics.snapshot_duration_ms = metrics.reconciliation_duration_ms;
     let catalog = load_catalog(provider, master).await?;
     let parent = if let Some(bundle_id) = catalog
         .apps
@@ -619,7 +666,8 @@ async fn upload(
             .remove_file_state(app_id, &tombstone.logical_root, &tombstone.relative_path)?;
     }
     agent.db.clear_dirty(app_id)?;
-    metrics.total_duration_ms = started.elapsed().as_millis() as u64;
+    metrics.total_duration_ms =
+        (started.elapsed().as_millis() as u64).saturating_add(metrics.snapshot_duration_ms);
     op.detail_json["bundle_id"] = manifest.bundle_id.to_string().into();
     op.detail_json["commit_id"] = manifest.commit_id.to_string().into();
     phase(

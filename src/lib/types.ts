@@ -734,6 +734,7 @@ export interface LaunchLibraryResponse {
   launchPcAvailable: boolean;
   cloudCatalogState: "notChecked" | "available" | "empty" | "failed";
   catalogUnavailableReason?: string;
+  inventoryUnavailableReason?: string;
   catalogReadOnly?: boolean;
   items: LaunchLibraryItem[];
 }

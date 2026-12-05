@@ -71,6 +71,7 @@ function RootRoute() {
   );
   const startPlayExisting = useAppStore((state) => state.startPlayExisting);
   const launchLibrary = useAppStore((state) => state.launchLibrary);
+  const sharedStorageProfiles = useAppStore((state) => state.sharedStorageProfiles);
   const launchLibraryLoading = useAppStore((state) => state.launchLibraryLoading);
   const launchSoftwareJob = useAppStore((state) => state.launchSoftwareJob);
   const launchingSoftwareAppId = useAppStore(
@@ -222,6 +223,7 @@ function RootRoute() {
       onResumeProvisioningExisting={resumeProvisioningExisting}
       onStartPlayExisting={startPlayExisting}
       launchLibrary={launchLibrary}
+      sharedStorageProfiles={sharedStorageProfiles}
       launchLibraryLoading={launchLibraryLoading}
       launchSoftwareJob={launchSoftwareJob}
       launchingSoftwareAppId={launchingSoftwareAppId}

@@ -1,4 +1,8 @@
-use std::{collections::HashMap, panic::AssertUnwindSafe, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    panic::AssertUnwindSafe,
+    sync::{atomic::Ordering, OnceLock},
+};
 
 use futures_util::FutureExt;
 use serde_json::{json, Value};
@@ -22,7 +26,8 @@ use crate::{
         instance_lifecycle::{InstanceActionGuard, InstanceLifecycleService},
         launch_library::{
             check_launch_target, docker_launch_library, launch_remote_software,
-            load_launch_entries, load_launch_library, LaunchLibraryEntry,
+            load_launch_entries, load_launch_library, merge_catalog_items,
+            prepare_docker_software_launch, LaunchLibraryEntry,
         },
         remote_exec::RemoteExec,
         shared_storage::{
@@ -80,8 +85,6 @@ async fn read_instance_launch_library(
     context: &AppContext,
     request: CatalogReadRequest,
 ) -> Result<LaunchLibraryResponse, FrontendError> {
-    use std::sync::atomic::Ordering;
-
     request.check()?;
     let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
     let check = || -> Result<(), FrontendError> {
@@ -104,22 +107,55 @@ async fn read_instance_launch_library(
     };
     check()?;
     let response = if is_docker {
-        docker_launch_library(context, instance_id, &request).await?
+        Box::pin(docker_launch_library(context, instance_id, &request)).await?
     } else {
         crate::services::runtime_backend::require_streaming_backend(context, instance_id).await?;
         check()?;
-        let remote = super::build_remote_exec_for_instance(context, instance_id).await?;
         let target_user = context.config.audio_target_user.clone();
         let launch_pc_available = launch_pc_available(context, instance_id).await;
         check()?;
-        load_launch_library(
-            context,
-            &remote,
-            &target_user,
-            instance_id,
-            launch_pc_available,
-        )
-        .await?
+        let load = async {
+            let remote = super::build_remote_exec_for_instance(context, instance_id).await?;
+            load_launch_library(
+                context,
+                &remote,
+                &target_user,
+                instance_id,
+                launch_pc_available,
+            )
+            .await
+        };
+        let result = tokio::select! {
+            result = load => result,
+            _ = request.cancelled() => return Err(AppError::Cancelled.into()),
+        };
+        check()?;
+        match result {
+            Ok(mut response) if response.cloud_catalog_state == LaunchCloudCatalogState::Failed => {
+                let catalog =
+                    local_catalog::read_launch_catalog(context, instance_id, &request).await?;
+                if matches!(
+                    catalog.cloud_catalog_state,
+                    LaunchCloudCatalogState::Available | LaunchCloudCatalogState::Empty
+                ) {
+                    response.cloud_catalog_state = catalog.cloud_catalog_state;
+                    response.items = merge_catalog_items(response.items, catalog.items);
+                } else {
+                    response.catalog_unavailable_reason = catalog.catalog_unavailable_reason;
+                }
+                response
+            }
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(instance_id, %error, "KVM launch library unavailable; reading the profile catalog locally");
+                let mut response =
+                    local_catalog::read_launch_catalog(context, instance_id, &request).await?;
+                response.launch_pc_available = launch_pc_available;
+                response.inventory_unavailable_reason =
+                    Some("Software on this KVM rental could not be checked.".into());
+                response
+            }
+        }
     };
     check()?;
     Ok(response)
@@ -138,13 +174,14 @@ pub async fn launch_instance_software(
     if app_id.is_empty() {
         return Err(AppError::InvalidInput("Choose an application to launch.".into()).into());
     }
-    if super::docker_play_instance(context.inner(), instance_id).await? {
-        return Err(AppError::InvalidInput(
-            "Automatic game launch and Shared Storage restore are not yet supported for Docker. Use Launch PC and launch the game from the desktop.".into(),
-        ).into());
+    let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
+    let is_docker = super::docker_play_instance(context.inner(), instance_id).await?;
+    if is_docker {
+        crate::services::runtime_backend::require_docker_test_build()?;
+    } else {
+        crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
+            .await?;
     }
-    crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
-        .await?;
     let action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "library launch")
             .await?;
@@ -173,6 +210,7 @@ pub async fn launch_instance_software(
             false,
             action,
             job,
+            epoch,
         )
         .await);
     }
@@ -181,7 +219,7 @@ pub async fn launch_instance_software(
     let context = context.inner().clone();
     tauri::async_runtime::spawn(async move {
         let moonlight = app.state::<MoonlightManager>();
-        execute_launch_job(&app, &context, moonlight.inner(), true, action, job).await;
+        execute_launch_job(&app, &context, moonlight.inner(), true, action, job, epoch).await;
     });
     Ok(queued)
 }
@@ -253,17 +291,22 @@ async fn execute_launch_job(
     allow_restore: bool,
     action: InstanceActionGuard,
     mut job: LaunchSoftwareJob,
+    epoch: u64,
 ) -> LaunchSoftwareJob {
-    let result = AssertUnwindSafe(run_launch(app, context, moonlight, allow_restore, &mut job))
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| {
-            tracing::error!(job_id = %job.job_id, "Launch worker stopped unexpectedly");
-            Err(
-                "The launch worker stopped unexpectedly. Check the instance before retrying."
-                    .into(),
-            )
-        });
+    let result = AssertUnwindSafe(Box::pin(run_launch(
+        app,
+        context,
+        moonlight,
+        allow_restore,
+        &mut job,
+        epoch,
+    )))
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|_| {
+        tracing::error!(job_id = %job.job_id, "Launch worker stopped unexpectedly");
+        Err("The launch worker stopped unexpectedly. Check the instance before retrying.".into())
+    });
     job.finished_at = Some(chrono::Utc::now().to_rfc3339());
     match result {
         Ok(()) => {
@@ -287,7 +330,32 @@ async fn run_launch(
     moonlight: &MoonlightManager,
     allow_restore: bool,
     job: &mut LaunchSoftwareJob,
+    epoch: u64,
 ) -> Result<(), String> {
+    let scope_changed =
+        "The account or Shared Storage profile changed; reopen the library and try again.";
+    let check_scope = || {
+        if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch
+            || context.quit_rental_cleanup.load(Ordering::SeqCst)
+        {
+            Err(scope_changed.to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_scope()?;
+    let selected_profile = launch_profile(&context.load_state().await);
+    let check_profile = || async {
+        // Restoring can refresh the selected profile's OAuth token. That
+        // invalidates catalog reads but doesn't change the selected repository.
+        if context.quit_rental_cleanup.load(Ordering::SeqCst)
+            || launch_profile(&context.load_state().await) != selected_profile
+        {
+            Err(scope_changed.to_string())
+        } else {
+            Ok(())
+        }
+    };
     let instance_id = job.instance_id;
     let app_id = job.app_id.clone();
     set_launch_phase(
@@ -296,11 +364,34 @@ async fn run_launch(
         "Checking the application on this instance",
     )
     .await;
+    if super::docker_play_instance(context, instance_id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        let launch = prepare_docker_software_launch(context, instance_id, &app_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let operations = launch
+            .recent_operations(context, &app_id)
+            .await
+            .map_err(|error| {
+                format!("Could not check pending restores for this application: {error}")
+            })?;
+        if let Some(operation_id) = check_recent_restores(operations)? {
+            return Err(format!(
+                "Restore {operation_id} was interrupted. Use Shared Storage recovery before launching this application."
+            ));
+        }
+        check_scope()?;
+        start_library_stream(app, context, moonlight, job).await?;
+        check_scope()?;
+        return launch.launch().await.map_err(|error| error.to_string());
+    }
     let remote = super::build_remote_exec_for_instance(context, instance_id)
         .await
         .map_err(|error| error.to_string())?;
     let target_user = &context.config.audio_target_user;
-    let (catalog, entries) = load_launch_entries(context, &remote, target_user, instance_id)
+    let (catalog, _, entries) = load_launch_entries(context, &remote, target_user, instance_id)
         .await
         .map_err(|error| error.to_string())?;
     let mut entry = find_entry(entries, &app_id, catalog)?;
@@ -309,6 +400,7 @@ async fn run_launch(
     // state-agent. A newly published executable alone isn't sufficient.
     let interrupted = interrupted_app_restore(&remote, &app_id).await?;
     check_launch_target(&remote, target_user, &mut entry).await;
+    check_scope()?;
     let display_name = entry.item.display_name.clone();
     match entry.item.target_state {
         LaunchTargetState::Unknown => return Err(format!(
@@ -338,6 +430,7 @@ async fn run_launch(
             crate::services::runtime_backend::require_streaming_backend(context, instance_id)
                 .await
                 .map_err(|error| error.to_string())?;
+            check_scope()?;
             let restored = SharedStorageManager::start_agent_restore(
                 context, &remote, instance_id, target_user, &app_id, bundle_id, "complete_application",
             )
@@ -345,9 +438,11 @@ async fn run_launch(
             .map_err(|error| format!("Could not restore {display_name}: {error}"))?;
             require_completed_restore(&restored)?;
             job.restore_performed = true;
+            check_profile().await?;
 
             if let Some(overlay_bundle_id) = entry.personal_state_overlay_bundle_id.as_deref() {
                 set_launch_phase(job, "applying_personal_state", "Applying newer personal state").await;
+                check_profile().await?;
                 let overlay = SharedStorageManager::start_agent_restore(
                     context, &remote, instance_id, target_user, &app_id, overlay_bundle_id, "personal_state",
                 )
@@ -359,7 +454,7 @@ async fn run_launch(
             }
 
             set_launch_phase(job, "verifying_restore", "Verifying the restored application").await;
-            let (_, refreshed) = load_launch_entries(context, &remote, target_user, instance_id)
+            let (_, _, refreshed) = load_launch_entries(context, &remote, target_user, instance_id)
                 .await
                 .map_err(|error| error.to_string())?;
             if let Some(refreshed_entry) = refreshed.into_iter().find(|entry| entry.item.app_id == app_id) {
@@ -378,10 +473,33 @@ async fn run_launch(
         }
     }
 
+    check_profile().await?;
+    start_library_stream(app, context, moonlight, job).await?;
+    check_profile().await?;
+    launch_remote_software(&remote, target_user, &entry)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn launch_profile(state: &PersistedAppState) -> Value {
+    let profiles = state
+        .shared_storage_profiles
+        .iter()
+        .filter(|profile| profile.active)
+        .collect::<Vec<_>>();
+    json!([state.credentials.vast_api_key, profiles])
+}
+
+async fn start_library_stream(
+    app: &AppHandle,
+    context: &AppContext,
+    moonlight: &MoonlightManager,
+    job: &mut LaunchSoftwareJob,
+) -> Result<(), String> {
     set_launch_phase(job, "starting_stream", "Starting the PC stream").await;
     Box::pin(super::start_launch_pc_for_instance(
         app,
-        instance_id,
+        job.instance_id,
         context,
         moonlight,
     ))
@@ -395,9 +513,7 @@ async fn run_launch(
     )
     .await;
 
-    launch_remote_software(&remote, target_user, &entry)
-        .await
-        .map_err(|error| error.to_string())
+    Ok(())
 }
 
 fn find_entry(

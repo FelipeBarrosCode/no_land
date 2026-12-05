@@ -1,9 +1,11 @@
 """Exercise upload/install separation using isolated files and command shims."""
 import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -187,6 +189,30 @@ if os.environ.get('PACKAGE_MODIFIED'): print('package content differs')
         self.sunshine.write_bytes(b'changed binary')
         self.assertIn(' needs_install\n', self.phase('check'))
         self.assertFalse(self.work.exists())
+
+    def test_runtime_install_acknowledges_only_successful_qualification(self):
+        payload = b'''set -eu
+[ "$1" = 42 ]
+[ "${#2}" = 64 ]
+printf '%s\\n' "$1:$2" >> "$TRACE"
+exit "${QUALIFICATION_EXIT:-0}"
+'''
+        bundle = io.BytesIO()
+        with tarfile.open(fileobj=bundle, mode='w:gz') as archive:
+            entry = tarfile.TarInfo('scripts/runtime/install-container-runtime.sh')
+            entry.size = len(payload)
+            entry.mode = 0o644
+            archive.addfile(entry, io.BytesIO(payload))
+        self.data = bundle.getvalue()
+        self.digest = hashlib.sha256(self.data).hexdigest()
+        for result, expected in [('1', 'runtime_install'), ('0', 'installed')]:
+            with self.subTest(qualification_exit=result):
+                self.env['QUALIFICATION_EXIT'] = result
+                self.assertIn(' needs_install\n', self.phase('check', kind='runtime-sources'))
+                self.assertIn(' uploaded\n', self.phase('upload', self.data, kind='runtime-sources'))
+                self.assertIn(' ' + expected + '\n', self.phase('install', kind='runtime-sources'))
+                self.assertFalse(self.work.exists())
+        self.assertEqual(self.trace.read_text().splitlines(), ['42:' + self.digest] * 2)
 
 
 if __name__ == '__main__':

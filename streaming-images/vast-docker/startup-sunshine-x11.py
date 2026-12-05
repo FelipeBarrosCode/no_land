@@ -15,9 +15,10 @@ start (the default) additionally verifies service health, not NVENC/streaming.
 State is retained across calls; changed configuration requires explicit operator action.
 
 Control-only invocation: python3 -I -B - control-v1 NONCE ACTION INSTANCE_ID MODE_BASE64
-ACTION is status/apply/restart; MODE_BASE64 is JSON null or a DisplayModeSpec.
+ACTION is status/apply/restart/recover; MODE_BASE64 is JSON null or a DisplayModeSpec.
 This path only accepts an existing authenticated runtime and existing startup lock.
-It never provisions, replaces EDID, starts a supervisor, or restarts Xorg/the relay.
+Restart/recover can start the validated private supervisor and stopped workers.
+Recover leaves healthy services running. Neither operation provisions or replaces EDID.
 Selections survive control restarts and explicit managed starts; independent Xorg
 crash recovery is not a selection replay hook (the hashed worker stays unchanged).
 """
@@ -298,16 +299,16 @@ def check_ports():''')
 
 
 def pipewire_files():
-    # KVM's rate/default quantum, with a Docker-specific 256-sample floor.
-    # Without RT scheduling, negotiated 128-sample cycles caused live xruns.
+    # Docker has no guaranteed RT scheduling. Keep graph and capture buffering
+    # aligned at 512 frames (10.67 ms); 256 still produced live capture xruns.
     # Explicit private configs bypass provider /etc and user drop-ins.
     core = '''context.properties = {
     core.daemon = true
     core.name = pipewire-0
     default.clock.rate = 48000
     default.clock.allowed-rates = [ 48000 ]
-    default.clock.quantum = 256
-    default.clock.min-quantum = 256
+    default.clock.quantum = 512
+    default.clock.min-quantum = 512
     default.clock.max-quantum = 1024
     default.clock.quantum-limit = 8192
 }
@@ -352,16 +353,16 @@ context.modules = [
 ]
 pulse.properties = {
     server.address = [ "unix:SOCKET" ]
-    pulse.min.req = 128/48000
-    pulse.default.req = 256/48000
-    pulse.min.frag = 128/48000
-    pulse.default.frag = 256/48000
-    pulse.default.tlength = 256/48000
-    pulse.min.quantum = 128/48000
+    pulse.min.req = 512/48000
+    pulse.default.req = 512/48000
+    pulse.min.frag = 512/48000
+    pulse.default.frag = 512/48000
+    pulse.default.tlength = 512/48000
+    pulse.min.quantum = 512/48000
     pulse.default.format = F32
     pulse.default.position = [ FL FR ]
 }
-stream.properties = { node.latency = 256/48000 }
+stream.properties = { node.latency = 512/48000 }
 pulse.cmd = [
     { cmd = "load-module" args = "module-null-sink sink_name=noland rate=48000 channels=2" }
 ]
@@ -405,7 +406,7 @@ wireplumber.settings = {
 def ensure_pipewire_files(user):
     files = pipewire_files()
     changes = []
-    # Validate the entire set before accepting the one recognized timing upgrade.
+    # Validate the entire set before accepting recognized timing upgrades.
     # Unknown edits still fail closed, without partially changing other files.
     for name, content in files.items():
         path = ROOT / name
@@ -413,20 +414,36 @@ def ensure_pipewire_files(user):
             current = read_private(path)
             if current == content:
                 continue
-            legacy = content.replace('default.clock.min-quantum = 256\n',
-                                     'default.clock.min-quantum = 128\n', 1)
-            if name != 'pipewire.conf' or current != legacy:
+            if name == 'pipewire.conf':
+                old = content.replace('default.clock.quantum = 512\n',
+                                      'default.clock.quantum = 256\n', 1)
+                old = old.replace('default.clock.min-quantum = 512\n',
+                                  'default.clock.min-quantum = 256\n', 1)
+                candidates = [(old, 'pipewire.conf.quantum256.bak'),
+                              (old.replace('default.clock.min-quantum = 256\n',
+                                           'default.clock.min-quantum = 128\n', 1),
+                               'pipewire.conf.quantum128.bak')]
+            elif name == 'pipewire-pulse.conf':
+                old = content.replace('512/48000', '256/48000')
+                candidates = [(old, 'pipewire-pulse.conf.minimum256.bak')]
+                for key in ('pulse.min.req', 'pulse.min.frag', 'pulse.min.quantum'):
+                    old = old.replace(f'{key} = 256/48000\n', f'{key} = 128/48000\n', 1)
+                candidates.append((old, 'pipewire-pulse.conf.minimum128.bak'))
+            else:
                 raise Failure('audio_configuration_changed')
-            backup = ROOT / 'pipewire.conf.quantum128.bak'
+            match = next(((legacy, backup) for legacy, backup in candidates if current == legacy), None)
+            if match is None:
+                raise Failure('audio_configuration_changed')
+            legacy, backup = match
+            backup = ROOT / backup
             if backup.exists() or backup.is_symlink():
                 if read_private(backup) != legacy:
                     raise Failure('audio_configuration_changed')
-            changes.append((path, content, legacy))
+            changes.append((path, content, legacy, backup))
         else:
-            changes.append((path, content, None))
-    for path, content, legacy in changes:
+            changes.append((path, content, None, None))
+    for path, content, legacy, backup in changes:
         if legacy is not None:
-            backup = ROOT / 'pipewire.conf.quantum128.bak'
             if not backup.exists():
                 write_private(backup, legacy, user.pw_gid)
             replace_private(path, content, user.pw_gid)
@@ -2061,11 +2078,93 @@ def control_restore_selection(user, meta):
             control_switch(user, meta, selected)
 
 
+def control_start_supervisor(user, meta):
+    """Recover a dead private supervisor after restart, under startup.lock."""
+    import socket
+    pidfile = ROOT / 'control/supervisord.pid'
+    if pidfile.exists():
+        pid = int(read_private(pidfile).strip())
+        if pid <= 1 or Path('/proc', str(pid)).exists():
+            raise Failure('supervisor_unreachable')
+    # A missing/stale pidfile alone is not evidence that the supervisor is dead.
+    # Refuse to launch alongside a surviving supervisor or orphaned worker.
+    owned_paths = {str(ROOT / name).encode() for name in
+                   ('supervisord.conf', 'worker.py', 'xorg-worker.py', 'xorg.conf')}
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            args = (process / 'cmdline').read_bytes().split(b'\0')
+        except FileNotFoundError:
+            continue
+        if owned_paths.intersection(args):
+            raise Failure('supervisor_unreachable')
+    sockpath = ROOT / 'control/supervisor.sock'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        try:
+            connection.connect(str(sockpath))
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        else:
+            raise Failure('supervisor_unreachable')
+    control_idle(user, meta, {'desktop': {'statename': 'STOPPED'}})
+    # Recheck root ownership/types immediately before removing only stale private
+    # control endpoints. Configuration, pairing and session data are retained.
+    validate_privileged_paths()
+    sockpath.unlink(missing_ok=True)
+    pidfile.unlink(missing_ok=True)
+    options = dict(env=dict(session_env(user, meta), HOME=str(ROOT), USER='root',
+                           LOGNAME='root', PYTHONNOUSERSITE='1',
+                           PYTHONDONTWRITEBYTECODE='1'), cwd=ROOT)
+    command(['supervisord', '-c', str(ROOT / 'supervisord.conf')],
+            start_new_session=True, umask=0o077, **options)
+
+
+def control_recover(user, meta, restart=False):
+    supervisor_started = False
+    try:
+        ctl, options, processes = control_supervisor(user, meta)
+    except subprocess.CalledProcessError:
+        control_start_supervisor(user, meta)
+        supervisor_started = True
+        ctl, options, processes = control_supervisor(user, meta)
+    if (processes['xorg']['statename'] == 'RUNNING' and
+            control_health(user, meta, processes) is not None):
+        if supervisor_started:
+            control_restore_selection(user, meta)
+            return
+        if not restart:
+            return
+        control_idle(user, meta, processes)
+        command(ctl + ['restart', 'desktop'], **options)
+    else:
+        # Never interrupt an active or unverified running desktop to repair it.
+        if processes['desktop']['statename'] in ('STOPPED', 'EXITED', 'FATAL'):
+            control_idle(user, meta, processes)
+        for name in ('xorg', 'desktop'):
+            if processes[name]['statename'] in ('STOPPED', 'EXITED', 'FATAL'):
+                try:
+                    command(ctl + ['start', name], **options)
+                except subprocess.CalledProcessError:
+                    # Autostart may have won; live health below decides success.
+                    pass
+    deadline = time.monotonic() + 55
+    while time.monotonic() < deadline:
+        _, _, processes = control_supervisor(user, meta)
+        if (processes['xorg']['statename'] == 'RUNNING' and
+                control_health(user, meta, processes) is not None):
+            control_restore_selection(user, meta)
+            return
+        time.sleep(.5)
+    raise Failure('session_not_ready')
+
+
 def control_run(action, instance_id, mode):
     if (os.geteuid() != 0 or not (Path('/.dockerenv').is_file() or Path('/run/.containerenv').is_file()) or
             (os.environ.get('CONTAINER_ID') and os.environ['CONTAINER_ID'] != instance_id)):
         raise Failure('invalid_scope')
-    if action not in ('status', 'apply', 'restart'):
+    if action not in ('status', 'apply', 'restart', 'recover'):
         raise Failure('invalid_arguments')
     # Validate the parent chain before opening even the existing lock file.
     for path in (ROOT.parent.parent, ROOT.parent, ROOT):
@@ -2082,35 +2181,23 @@ def control_run(action, instance_id, mode):
         except BlockingIOError:
             raise Failure('startup_busy')
         user, meta, edid_hash = control_validate()
+        if meta.get('instance_id') != instance_id:
+            raise Failure('wrong_rental')
         selected = control_selection(meta)
+        if action in ('restart', 'recover'):
+            control_recover(user, meta, restart=action == 'restart')
         ctl, options, processes = control_supervisor(user, meta)
-        if action != 'status':
+        if action == 'apply':
             if processes['xorg']['statename'] != 'RUNNING':
                 raise Failure('session_not_ready')
-            if action == 'apply':
-                control_mode(mode)
-                control_matching(mode, control_modes(user, meta)[1])
+            control_mode(mode)
+            control_matching(mode, control_modes(user, meta)[1])
             control_idle(user, meta, processes)
-            if action == 'apply':
-                if control_health(user, meta, processes) is None:
-                    raise Failure('session_not_ready')
-                control_switch(user, meta, mode)
-                if control_health(user, meta, processes) is None:
-                    raise Failure('session_not_ready')
-            else:
-                # Never restart Xorg, the relay, the supervisor itself, or any
-                # provider/host services. The worker owns KDE/audio/Sunshine.
-                verb = 'restart' if processes['desktop']['statename'] == 'RUNNING' else 'start'
-                command(ctl + [verb, 'desktop'], **options)
-                deadline = time.monotonic() + 55
-                while time.monotonic() < deadline:
-                    _, _, processes = control_supervisor(user, meta)
-                    if control_health(user, meta, processes) is not None:
-                        break
-                    time.sleep(.5)
-                else:
-                    raise Failure('session_not_ready')
-                control_restore_selection(user, meta)
+            if control_health(user, meta, processes) is None:
+                raise Failure('session_not_ready')
+            control_switch(user, meta, mode)
+            if control_health(user, meta, processes) is None:
+                raise Failure('session_not_ready')
         _, _, processes = control_supervisor(user, meta)
         xorg_active = processes['xorg']['statename'] == 'RUNNING'
         output, active = None, None

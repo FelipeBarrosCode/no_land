@@ -9,6 +9,24 @@ use std::time::Duration;
 
 const BINARY: &str = "/usr/local/bin/noland-runtime";
 
+pub(crate) fn docker_pin(
+    context: &super::app_context::AppContext,
+    instance_id: u64,
+) -> AppResult<std::path::PathBuf> {
+    let path = context
+        .state_store
+        .path()
+        .parent()
+        .ok_or_else(|| AppError::State("App data unavailable".into()))?
+        .join(format!("docker-preflight-{instance_id}.known-hosts"));
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err(AppError::InvalidInput(
+            "Managed Docker SSH host pin is missing".into(),
+        ));
+    }
+    Ok(path)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
@@ -240,8 +258,25 @@ const SOURCES: &[(&str, &[u8])] = &[
 ];
 
 fn source_bundle() -> AppResult<Vec<u8>> {
+    bundle_sources(&[])
+}
+
+pub(crate) fn docker_source_bundle() -> AppResult<Vec<u8>> {
+    bundle_sources(&[
+        (
+            "scripts/runtime/install-container-runtime.sh",
+            include_bytes!("../../../scripts/runtime/install-container-runtime.sh"),
+        ),
+        (
+            "streaming-images/vast-docker/startup-sunshine-x11.py",
+            include_bytes!("../../../streaming-images/vast-docker/startup-sunshine-x11.py"),
+        ),
+    ])
+}
+
+fn bundle_sources(extra: &[(&str, &[u8])]) -> AppResult<Vec<u8>> {
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
-    for (path, bytes) in SOURCES {
+    for (path, bytes) in SOURCES.iter().chain(extra) {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
@@ -338,5 +373,29 @@ mod tests {
         assert!(paths
             .iter()
             .all(|path| !path.contains("target/") && !path.contains(".pem")));
+    }
+
+    #[test]
+    fn docker_bundle_contains_container_installer_and_managed_descriptor_helper() {
+        let bytes = super::docker_source_bundle().unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        let paths = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().into_owned())
+            .collect::<Vec<_>>();
+        for path in [
+            "runtime-agent/Cargo.lock",
+            "runtime-contracts/src/session.rs",
+            "runtime-images/ubuntu24/packages.txt",
+            "runtime-images/ubuntu24/glibc-probe.c",
+            "scripts/runtime/install-container-runtime.sh",
+            "streaming-images/vast-docker/startup-sunshine-x11.py",
+        ] {
+            assert!(
+                paths.iter().any(|p| p == std::path::Path::new(path)),
+                "{path}"
+            );
+        }
     }
 }

@@ -10,6 +10,8 @@ pub struct LaunchLibraryResponse {
     pub catalog_read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_unavailable_reason: Option<String>,
     pub items: Vec<LaunchLibraryItem>,
 }
 

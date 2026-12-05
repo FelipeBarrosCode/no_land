@@ -208,12 +208,13 @@ test('all notification paths use the shared gate, with retry reserved for settin
   assert.match(read('src/features/settings/NotificationSettings.tsx'), /if \(enabled\)[\s\S]*ensureNotificationPermission\(true\)/);
 });
 
-test('MCP startup uses the exact persisted grant even while maintenance owns the lock', {
+test('MCP startup retains the saved opt-in and applies the single-switch capability policy', {
   skip: !existsSync(new URL('src-tauri/src/mcp/mod.rs', root)),
 }, () => {
   const initialize = read('src-tauri/src/mcp/mod.rs').split('pub fn initialize(')[1].split('impl McpManager')[0];
   assert.match(initialize, /config: Config/);
-  assert.doesNotMatch(initialize, /try_read|unwrap_or_default|for_local_agents/);
+  assert.doesNotMatch(initialize, /try_read|unwrap_or_default/);
+  assert.match(initialize, /let config = config\.for_local_agents\(\);/);
   const startup = read('src-tauri/src/main.rs');
   assert.match(startup, /let mcp_config = initial_state\.mcp\.clone\(\);/);
   assert.match(startup, /mcp::initialize\(app\.handle\(\), context\.clone\(\), mcp_config\);/);

@@ -3,7 +3,7 @@ export { buildMcpSetupPrompt, MCP_SETUP_PROMPT } from "./mcpSetup";
 
 export interface McpConfig {
   enabled: boolean; port: number; instances: number[]; allInstances: boolean; control: boolean;
-  shell: boolean; elevated: boolean; desktop: boolean; dialogs: boolean; localRoots: string[];
+  shell: boolean; elevated: boolean; desktop: boolean; dialogs: boolean; localRoots: string[]; allLocalFiles: boolean;
 }
 export interface McpApproval {
   id: string; tool: string; instanceId: number | null; arguments: unknown;

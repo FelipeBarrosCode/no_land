@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use base64::Engine;
 use futures_util::{stream, StreamExt};
@@ -12,8 +12,11 @@ use crate::{
     services::{
         app_context::AppContext,
         remote_exec::RemoteExec,
+        runtime_manager,
         shared_storage::{
             agent_handoff::{AgentAppRecord, AgentCatalogAppRecord},
+            docker_upload,
+            local_catalog::{self, CatalogReadRequest},
             shared_storage_manager::SharedStorageManager,
         },
     },
@@ -55,10 +58,225 @@ enum LaunchPlan {
 pub(crate) async fn docker_launch_library(
     context: &AppContext,
     instance_id: u64,
-    request: &super::shared_storage::local_catalog::CatalogReadRequest,
+    request: &CatalogReadRequest,
 ) -> AppResult<LaunchLibraryResponse> {
     super::runtime_backend::require_docker_test_build()?;
-    super::shared_storage::local_catalog::docker_catalog(context, instance_id, request).await
+    let (catalog, inventory) = tokio::join!(
+        local_catalog::read_launch_catalog(context, instance_id, request),
+        async {
+            tokio::select! {
+                _ = request.cancelled() => Err(AppError::Cancelled),
+                result = tokio::time::timeout(Duration::from_secs(30), docker_inventory(context, instance_id)) =>
+                    result.map_err(|_| AppError::Timeout("Docker inventory timed out".into()))?,
+            }
+        },
+    );
+    let mut response = catalog?;
+    request.check()?;
+    match inventory {
+        Ok(entries) => {
+            response.catalog_read_only = false;
+            response.items =
+                merge_catalog_items(entries.into_iter().map(|entry| entry.item), response.items);
+        }
+        Err(error) => {
+            warn!(instance_id, %error, "Docker launch inventory is unavailable");
+            response.inventory_unavailable_reason =
+                Some("Software on this Docker rental could not be checked.".into());
+        }
+    }
+    Ok(response)
+}
+
+pub(crate) fn merge_catalog_items(
+    inventory: impl IntoIterator<Item = LaunchLibraryItem>,
+    catalog: Vec<LaunchLibraryItem>,
+) -> Vec<LaunchLibraryItem> {
+    let mut items: BTreeMap<_, _> = inventory
+        .into_iter()
+        .map(|item| (item.app_id.clone(), item))
+        .collect();
+    for cloud in catalog {
+        if let Some(local) = items.get_mut(&cloud.app_id) {
+            local.in_shared_storage = true;
+            local.latest_bundle_id = cloud.latest_bundle_id;
+            local.source_labels.push("Shared Storage".into());
+            local.aliases = unique_aliases(
+                std::mem::take(&mut local.aliases)
+                    .into_iter()
+                    .chain(cloud.aliases)
+                    .chain([cloud.display_name])
+                    .collect(),
+                &local.display_name,
+            );
+        } else {
+            items.insert(cloud.app_id.clone(), cloud);
+        }
+    }
+    let mut items = items.into_values().collect::<Vec<_>>();
+    items.sort_by_cached_key(|item| item.display_name.to_ascii_lowercase());
+    items
+}
+
+struct DockerLaunchTarget {
+    remote: RemoteExec,
+    pin: std::path::PathBuf,
+}
+
+impl DockerLaunchTarget {
+    async fn connect(context: &AppContext, instance_id: u64) -> AppResult<Self> {
+        Ok(Self {
+            remote: docker_upload::remote(context, instance_id).await?,
+            pin: runtime_manager::docker_pin(context, instance_id)?,
+        })
+    }
+
+    async fn inventory(
+        &self,
+        context: &AppContext,
+        instance_id: u64,
+    ) -> AppResult<Vec<LaunchLibraryEntry>> {
+        let records = docker_upload::launch_app_records(context, &self.remote, instance_id).await?;
+        Ok(merge_launch_library(records, Vec::new()))
+    }
+}
+
+fn docker_launch_route(entry: &LaunchLibraryEntry) -> Option<(&'static str, String)> {
+    if let Some(id) = entry.item.app_id.strip_prefix("noland:runtime:") {
+        return uuid::Uuid::parse_str(id)
+            .ok()
+            .map(|id| ("runtime", id.to_string()));
+    }
+    match launch_plan(entry) {
+        Some(LaunchPlan::Steam(id)) => Some(("steam", id.to_string())),
+        _ => entry
+            .desktop_entry_id
+            .as_ref()
+            .filter(|id| valid_desktop_id(id))
+            .map(|id| ("desktop", id.clone())),
+    }
+}
+
+async fn docker_verified_targets(
+    remote: &RemoteExec,
+    pin: &Path,
+    instance_id: u64,
+    entries: &mut [LaunchLibraryEntry],
+) -> AppResult<()> {
+    for batch in entries.chunks_mut(100) {
+        let mut candidates = batch
+            .iter_mut()
+            .filter_map(|entry| {
+                let route = docker_launch_route(entry)?;
+                Some((entry, route))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            continue;
+        }
+        let routes = serde_json::to_string(
+            &candidates
+                .iter()
+                .map(|(_, route)| route)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| AppError::Serialization(error.to_string()))?;
+        let result =
+            runtime_manager::run_docker(remote, pin, instance_id, &["library-check", &routes])
+                .await?;
+        let states: Vec<LaunchTargetState> = serde_json::from_value(result)
+            .map_err(|error| AppError::Serialization(error.to_string()))?;
+        if states.len() != candidates.len() {
+            return Err(AppError::State(
+                "Incomplete Docker launch verification".into(),
+            ));
+        }
+        for ((entry, (route, _)), state) in candidates.drain(..).zip(states) {
+            entry.set_target_state(state);
+            entry.item.installed = state != LaunchTargetState::Missing;
+            entry.item.launch_method = route.into();
+        }
+    }
+    Ok(())
+}
+
+async fn docker_inventory(
+    context: &AppContext,
+    instance_id: u64,
+) -> AppResult<Vec<LaunchLibraryEntry>> {
+    let target = DockerLaunchTarget::connect(context, instance_id).await?;
+    let mut entries = target.inventory(context, instance_id).await?;
+    docker_verified_targets(&target.remote, &target.pin, instance_id, &mut entries).await?;
+    Ok(entries)
+}
+
+pub(crate) struct DockerSoftwareLaunch {
+    target: DockerLaunchTarget,
+    instance_id: u64,
+    route: &'static str,
+    id: String,
+}
+
+impl DockerSoftwareLaunch {
+    pub(crate) async fn recent_operations(
+        &self,
+        context: &AppContext,
+        app_id: &str,
+    ) -> AppResult<serde_json::Value> {
+        docker_upload::launch_app_recent_operations(
+            context,
+            &self.target.remote,
+            self.instance_id,
+            app_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn launch(self) -> AppResult<()> {
+        runtime_manager::run_docker(
+            &self.target.remote,
+            &self.target.pin,
+            self.instance_id,
+            &["library-launch", self.route, &self.id],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn prepare_docker_software_launch(
+    context: &AppContext,
+    instance_id: u64,
+    app_id: &str,
+) -> AppResult<DockerSoftwareLaunch> {
+    let target = DockerLaunchTarget::connect(context, instance_id).await?;
+    let mut entries = target.inventory(context, instance_id).await?;
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.item.app_id == app_id)
+        .ok_or_else(|| {
+            AppError::InvalidInput("This application is not installed on the Docker rental.".into())
+        })?;
+    docker_verified_targets(
+        &target.remote,
+        &target.pin,
+        instance_id,
+        std::slice::from_mut(entry),
+    )
+    .await?;
+    let (route, id) = docker_launch_route(entry)
+        .filter(|_| entry.item.target_state == LaunchTargetState::Verified)
+        .ok_or_else(|| {
+            AppError::InvalidInput(
+                "This application has no verified launch target on the Docker rental.".into(),
+            )
+        })?;
+    Ok(DockerSoftwareLaunch {
+        target,
+        instance_id,
+        route,
+        id,
+    })
 }
 
 pub(crate) async fn load_launch_library(
@@ -68,7 +286,7 @@ pub(crate) async fn load_launch_library(
     instance_id: u64,
     launch_pc_available: bool,
 ) -> AppResult<LaunchLibraryResponse> {
-    let (cloud_catalog_state, mut entries) =
+    let (cloud_catalog_state, inventory_available, mut entries) =
         load_launch_entries(context, remote, target_user, instance_id).await?;
     stream::iter(&mut entries)
         .for_each_concurrent(4, |entry| check_launch_target(remote, target_user, entry))
@@ -79,6 +297,8 @@ pub(crate) async fn load_launch_library(
         cloud_catalog_state,
         catalog_read_only: false,
         catalog_unavailable_reason: None,
+        inventory_unavailable_reason: (!inventory_available)
+            .then(|| "Software on this KVM rental could not be listed.".into()),
         items: entries.into_iter().map(|entry| entry.item).collect(),
     })
 }
@@ -88,13 +308,39 @@ pub(crate) async fn load_launch_entries(
     remote: &RemoteExec,
     target_user: &str,
     instance_id: u64,
-) -> AppResult<(LaunchCloudCatalogState, Vec<LaunchLibraryEntry>)> {
+) -> AppResult<(LaunchCloudCatalogState, bool, Vec<LaunchLibraryEntry>)> {
     // Keep direct/shared callers (including MCP) outside VM bootstrap unless
     // this instance has an admitted KVM backend. Catalog reads can install agents.
     super::runtime_backend::require_streaming_backend(context, instance_id).await?;
-    let mut local = SharedStorageManager::list_agent_app_records(remote, target_user).await?;
+    let (local, runtime, catalog) = tokio::join!(
+        SharedStorageManager::list_agent_app_records(remote, target_user),
+        runtime_manager::apps(remote, target_user),
+        async {
+            if context
+                .state
+                .read()
+                .await
+                .shared_storage_profiles
+                .iter()
+                .filter(|profile| profile.active)
+                .count()
+                == 1
+            {
+                SharedStorageManager::list_agent_catalog_records(context, remote, target_user).await
+            } else {
+                Err(AppError::InvalidInput(
+                    "Select one active Shared Storage profile.".into(),
+                ))
+            }
+        },
+    );
+    let inventory_available = local.is_ok();
+    let mut local = local.unwrap_or_else(|error| {
+        warn!(instance_id, %error, "KVM launch inventory is unavailable");
+        Vec::new()
+    });
     // Optional companion failures must not make the normal library unavailable.
-    match super::runtime_manager::apps(remote, target_user).await {
+    match runtime {
         Ok(apps) => local.extend(
             apps.into_iter()
                 .filter(|a| a.profile == noland_runtime_contracts::PROFILE)
@@ -113,9 +359,8 @@ pub(crate) async fn load_launch_entries(
             warn!(%error, "Optional runtime library unavailable; keeping native/Steam routes")
         }
     }
-    let catalog =
-        SharedStorageManager::list_agent_catalog_records(context, remote, target_user).await;
-    Ok(merge_with_cloud_catalog(instance_id, local, catalog))
+    let (state, entries) = merge_with_cloud_catalog(instance_id, local, catalog);
+    Ok((state, inventory_available, entries))
 }
 
 fn merge_with_cloud_catalog(
@@ -1242,6 +1487,55 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_catalog_keeps_cloud_only_apps_without_enabling_docker_restore() {
+        let local = AgentAppRecord {
+            app_id: "steam:480".into(),
+            display_name: "Spacewar".into(),
+            canonical_executable: None,
+            desktop_entry_id: None,
+            steam_app_id: Some(480),
+            launcher: Some("steam".into()),
+            aliases: vec![],
+            icon_path: None,
+        };
+        let mut entries = merge_launch_library(vec![local], vec![]);
+        let mut backup = entries[0].item.clone();
+        backup.installed = false;
+        backup.in_shared_storage = true;
+        backup.latest_bundle_id = Some("complete-bundle".into());
+        backup.display_name = "Spacewar Cloud".into();
+        let settings = LaunchLibraryItem {
+            app_id: "desktop:settings-only".into(),
+            display_name: "Settings Only".into(),
+            latest_bundle_id: None,
+            ..backup.clone()
+        };
+        let cloud_only = LaunchLibraryItem {
+            app_id: "steam:481".into(),
+            display_name: "Other Game".into(),
+            ..backup.clone()
+        };
+        entries[0].set_target_state(LaunchTargetState::Verified);
+
+        let items = merge_catalog_items(
+            entries.into_iter().map(|entry| entry.item),
+            vec![backup, settings, cloud_only],
+        );
+        assert_eq!(items.len(), 3);
+        let installed = items
+            .iter()
+            .find(|item| item.app_id == "steam:480")
+            .unwrap();
+        assert!(installed.installed && installed.launchable && installed.in_shared_storage);
+        assert_eq!(installed.display_name, "Spacewar");
+        assert_eq!(installed.aliases, ["Spacewar Cloud"]);
+        for item in items.iter().filter(|item| item.app_id != "steam:480") {
+            assert!(item.in_shared_storage);
+            assert!(!item.installed && !item.launchable && !item.restore_required);
+        }
+    }
 
     #[test]
     fn unavailable_and_empty_catalog_keep_local_entries_but_report_different_states() {
