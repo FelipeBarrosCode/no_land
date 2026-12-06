@@ -2,15 +2,16 @@
 
 - File: `noland-sunshine-x11-fixed.deb`
 - Package: `noland-sunshine-x11`
-- Version: `2026.516.143833+noland.1`
+- Version: `2026.516.143833+noland.2`
 - Target: Linux x86-64 / Debian architecture `amd64`, Ubuntu 24.04-compatible userspace.
-- Size: 12,485,170 bytes.
-- SHA-256: `41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb`.
+- Size: 12,600,258 bytes.
+- SHA-256: `768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39`.
 - Installation prefix: `/opt/noland/sunshine-x11`.
 
-This is a copy of the existing approved local build, not a newly compiled package.
-The compiled No Land artifact descriptor already pins these exact bytes. It contains
-XTEST input support and NvFBC markers, assets, and no package maintainer hooks.
+The No Land artifact descriptor pins these exact bytes. It contains XTEST input,
+the Selkies gamepad add-ons, NvFBC capture and Sunshine assets. The package has no
+maintainer hooks. The add-ons are built from [Selkies 2.3.0](https://github.com/selkies-project/selkies/tree/17d85ae9b882af28f238d512124eae129dd1697a/addons)
+under MPL-2.0.
 
 ## No Land QUIC relay
 

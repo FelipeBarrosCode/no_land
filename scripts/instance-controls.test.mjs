@@ -17,6 +17,61 @@ function compile(source, mocks = {}, globals = {}) {
   return exports;
 }
 
+test('the Play picker restores cloud software on the first click and only launches a verified app', () => {
+  const calls = [];
+  const store = {
+    libraryRestores: {},
+    startLibraryRestore: (id, item) => { calls.push(['restore', id, item.appId]); },
+  };
+  const { LaunchLibraryModal } = compile(read('src/features/launch-library/LaunchLibraryModal.tsx'), {
+    react: {
+      useEffect() {},
+      useMemo: (compute) => compute(),
+      useState: (initial) => [initial === false ? true : initial, () => {}],
+    },
+    'react-router-dom': { useNavigate: () => () => {} },
+    '../../components/ui/Button': { Button: 'Button' },
+    '../../components/ui/ModalFrame': { ModalBody: 'ModalBody', ModalFrame: 'ModalFrame' },
+    '../../lib/i18n': { translate: (key) => key, useLocalization: () => ({ t: (key) => key }) },
+    '../../store/appStore': { useAppStore: (selector) => selector(store) },
+    './LaunchLibraryCard': { LaunchPcCard: 'LaunchPcCard', SoftwareLaunchCard: 'SoftwareLaunchCard' },
+  });
+  const item = {
+    appId: 'desktop:game', displayName: 'Cloud Game', artworkKey: 'game', aliases: [],
+    inSharedStorage: true, launchable: false, restoreRequired: true, latestBundleId: 'bundle',
+  };
+  const render = (software) => LaunchLibraryModal({
+    instanceId: 42, instanceLabel: 'Rental', profileId: 'cloud', launchPcAvailable: true,
+    library: { instanceId: 42, launchPcAvailable: true, items: [software] },
+    job: null, launchingAppId: null, artwork: {}, artworkLoading: {},
+    onLaunchSoftware: (id, appId) => { calls.push(['launch', id, appId]); },
+  });
+  function find(node, type) {
+    if (Array.isArray(node)) return node.map((child) => find(child, type)).find(Boolean);
+    if (node?.type === type) return node.props;
+    const children = node?.props?.children;
+    return children == null ? undefined : find(children, type);
+  }
+  const cloudCard = find(render(item), 'SoftwareLaunchCard');
+  assert.equal(cloudCard.canRestore, true);
+  assert.equal(cloudCard.disabled, false);
+  cloudCard.onLaunch();
+  assert.deepEqual(calls, [['restore', 42, 'desktop:game']]);
+
+  store.libraryRestores = {
+    game: { instanceId: 42, appId: item.appId, profileId: 'cloud', bundleId: 'bundle', job: null },
+  };
+  assert.equal(find(render(item), 'SoftwareLaunchCard').disabled, true);
+  assert.equal(find(render(item), 'LaunchPcCard').disabled, false);
+  assert.equal(calls.length, 1);
+
+  store.libraryRestores.game.job = { status: 'completed', finishedAt: 'now' };
+  const installedCard = find(render({ ...item, launchable: true, restoreRequired: false }), 'SoftwareLaunchCard');
+  assert.equal(installedCard.canRestore, false);
+  installedCard.onLaunch();
+  assert.deepEqual(calls, [['restore', 42, 'desktop:game'], ['launch', 42, 'desktop:game']]);
+});
+
 test('shared dropdown keyboard navigation skips disabled options and Escape does not commit', () => {
   let active = null;
   const changes = [];

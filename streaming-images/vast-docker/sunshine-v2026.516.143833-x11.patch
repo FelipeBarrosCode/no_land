@@ -283,29 +283,39 @@ diff --git a/src/platform/linux/input/x11_platform.cpp b/src/platform/linux/inpu
 new file mode 100644
 --- /dev/null
 +++ b/src/platform/linux/input/x11_platform.cpp
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,97 @@
 +/**
 + * @file src/platform/linux/input/x11_platform.cpp
 + * @brief Restricted No Land X11/XTEST implementation of the Linux input API.
 + */
 +#include "src/platform/common.h"
++#include "x11_gamepad_driver.hpp"
 +#include "x11_input.h"
 +
 +namespace platf {
-+  static x11_input *backend(input_t &input) {
-+    return static_cast<x11_input *>(input.get());
++  struct x11_backend {
++    x11_input *keyboard;
++    noland_gamepads gamepads;
++  };
++
++  static x11_backend *backend(input_t &input) {
++    return static_cast<x11_backend *>(input.get());
 +  }
 +
 +  input_t input() {
-+    return input_t {x11_input_open()};
++    auto *keyboard = x11_input_open();
++    return input_t {keyboard ? new x11_backend {keyboard, {}} : nullptr};
 +  }
 +
 +  void freeInput(void *input) {
-+    x11_input_close(static_cast<x11_input *>(input));
++    if (auto *state = static_cast<x11_backend *>(input)) {
++      x11_input_close(state->keyboard);
++      delete state;
++    }
 +  }
 +
 +  void release_x11_input(input_t &input) {
-+    x11_input_release_all(backend(input));
++    x11_input_release_all(backend(input)->keyboard);
 +  }
 +
 +  std::unique_ptr<client_input_t> allocate_client_input_context(input_t &) {
@@ -313,33 +323,33 @@ new file mode 100644
 +  }
 +
 +  void move_mouse(input_t &input, int dx, int dy) {
-+    x11_input_relative(backend(input), dx, dy);
++    x11_input_relative(backend(input)->keyboard, dx, dy);
 +  }
 +
 +  void abs_mouse(input_t &input, const touch_port_t &, float x, float y) {
 +    // input.cpp has already added the capture output's offset to x/y.
-+    x11_input_absolute(backend(input), x, y);
++    x11_input_absolute(backend(input)->keyboard, x, y);
 +  }
 +
 +  void button_mouse(input_t &input, int button, bool release) {
-+    x11_input_button(backend(input), button, release);
++    x11_input_button(backend(input)->keyboard, button, release);
 +  }
 +
 +  void scroll(input_t &input, int distance) {
-+    x11_input_scroll(backend(input), distance, false);
++    x11_input_scroll(backend(input)->keyboard, distance, false);
 +  }
 +
 +  void hscroll(input_t &input, int distance) {
-+    x11_input_scroll(backend(input), distance, true);
++    x11_input_scroll(backend(input)->keyboard, distance, true);
 +  }
 +
 +  void keyboard_update(input_t &input, uint16_t vk, bool release, uint8_t) {
-+    x11_input_key(backend(input), vk, release);
++    x11_input_key(backend(input)->keyboard, vk, release);
 +  }
 +
 +  util::point_t get_mouse_loc(input_t &input) {
 +    int x = 0, y = 0;
-+    if (!x11_input_location(backend(input), &x, &y)) {
++    if (!x11_input_location(backend(input)->keyboard, &x, &y)) {
 +      return {};
 +    }
 +    return {static_cast<double>(x), static_cast<double>(y)};
@@ -348,9 +358,15 @@ new file mode 100644
 +  void unicode(input_t &, char *, int) {}
 +  void touch_update(client_input_t *, const touch_port_t &, const touch_input_t &) {}
 +  void pen_update(client_input_t *, const touch_port_t &, const pen_input_t &) {}
-+  int alloc_gamepad(input_t &, const gamepad_id_t &, const gamepad_arrival_t &, feedback_queue_t) { return -1; }
-+  void free_gamepad(input_t &, int) {}
-+  void gamepad_update(input_t &, int, const gamepad_state_t &) {}
++  int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &, feedback_queue_t) {
++    return backend(input)->gamepads.allocate(id.globalIndex);
++  }
++  void free_gamepad(input_t &input, int id) {
++    backend(input)->gamepads.release(id);
++  }
++  void gamepad_update(input_t &input, int id, const gamepad_state_t &state) {
++    backend(input)->gamepads.update(id, state);
++  }
 +  void gamepad_touch(input_t &, const gamepad_touch_t &) {}
 +  void gamepad_motion(input_t &, const gamepad_motion_t &) {}
 +  void gamepad_battery(input_t &, const gamepad_battery_t &) {}
@@ -359,9 +375,10 @@ new file mode 100644
 +    return 0;
 +  }
 +
-+  std::vector<supported_gamepad_t> &supported_gamepads(input_t *) {
-+    static std::vector<supported_gamepad_t> none {{"", false, "gamepads.noland_x11_not_implemented"}}; // Config initialization requires a default entry.
-+    return none;
++  std::vector<supported_gamepad_t> &supported_gamepads(input_t *input) {
++    static std::vector<supported_gamepad_t> enabled {{"x360", true, ""}};
++    static std::vector<supported_gamepad_t> none {{"", false, "gamepads.noland_x11_not_implemented"}};
++    return input && input->get() && backend(*input)->gamepads.enabled ? enabled : none;
 +  }
 +}  // namespace platf
 diff --git a/src/rtsp.cpp b/src/rtsp.cpp

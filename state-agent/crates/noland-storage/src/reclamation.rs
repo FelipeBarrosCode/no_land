@@ -37,6 +37,8 @@ pub struct FullDeletionPlan {
     pub requested_count: usize,
     pub packs: BTreeMap<String, u64>,
     pub metadata: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retains_hosted_parent_packs: bool,
     target_hashes: BTreeMap<Uuid, (String, String)>,
     inventory_hash: String,
 }
@@ -98,6 +100,8 @@ impl FullDeletionPlan {
 struct InventoryBundle {
     target: DeletionTarget,
     packs: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    hosted_parent_packs: BTreeSet<String>,
     metadata: BTreeMap<String, u64>,
     manifest_hash: String,
     index_hash: String,
@@ -311,6 +315,7 @@ async fn inventory(
             .take_while(|(key, _)| key.starts_with(&metadata_prefix))
             .map(|(k, v)| (k.clone(), *v))
             .collect();
+        let hosted_parent_packs = hosted_parent_packs(&manifest, &index);
         output.push(InventoryBundle {
             target: DeletionTarget {
                 deletion: BundleDeletion {
@@ -322,6 +327,7 @@ async fn inventory(
                 logical_bytes: manifest.logical_size(),
             },
             packs,
+            hosted_parent_packs,
             metadata,
             manifest_hash: crate::compact_json_hash(&manifest)?,
             index_hash: crate::compact_json_hash(&index)?,
@@ -330,6 +336,61 @@ async fn inventory(
     }
     output.sort_by_key(|b| b.target.deletion.bundle_id);
     Ok(output)
+}
+
+fn hosted_parent_packs(
+    manifest: &BundleManifest,
+    index: &[noland_pack::PackIndexEntry],
+) -> BTreeSet<String> {
+    let parent_chunks = manifest
+        .files
+        .iter()
+        .filter(|file| manifest.is_hosted_parent_file(file))
+        .flat_map(|file| &file.chunks)
+        .map(|chunk| chunk.hash.as_str())
+        .collect::<BTreeSet<_>>();
+    if parent_chunks.is_empty() {
+        return BTreeSet::new();
+    }
+    let other_chunks = manifest
+        .files
+        .iter()
+        .filter(|file| !manifest.is_hosted_parent_file(file))
+        .flat_map(|file| &file.chunks)
+        .map(|chunk| chunk.hash.as_str())
+        .collect::<BTreeSet<_>>();
+    let private_packs = index
+        .iter()
+        .filter(|entry| {
+            !parent_chunks.contains(entry.chunk_hash.as_str())
+                || other_chunks.contains(entry.chunk_hash.as_str())
+        })
+        .map(|entry| entry.pack_id.as_str())
+        .collect::<BTreeSet<_>>();
+    index
+        .iter()
+        .map(|entry| &entry.pack_id)
+        .filter(|id| !private_packs.contains(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn shareable_parent_packs(items: &[InventoryBundle]) -> BTreeSet<&str> {
+    let private: BTreeSet<_> = items
+        .iter()
+        .flat_map(|bundle| {
+            bundle
+                .packs
+                .difference(&bundle.hosted_parent_packs)
+                .map(String::as_str)
+        })
+        .collect();
+    items
+        .iter()
+        .flat_map(|bundle| &bundle.hosted_parent_packs)
+        .map(String::as_str)
+        .filter(|id| !private.contains(id))
+        .collect()
 }
 
 // Keep the exact inventory, admission identity and deletion intent explicit.
@@ -360,12 +421,22 @@ async fn build_plan(
             (bundle.manifest_hash.clone(), bundle.index_hash.clone()),
         );
     }
-    if automatic {
-        for bundle in items
-            .iter()
-            .filter(|b| !selected.contains(&b.target.deletion.bundle_id))
-        {
-            packs.retain(|id| !bundle.packs.contains(id));
+    let retained_parent = if automatic {
+        BTreeSet::new()
+    } else {
+        shareable_parent_packs(items)
+    };
+    let mut retains_hosted_parent_packs = false;
+    for bundle in items
+        .iter()
+        .filter(|b| !selected.contains(&b.target.deletion.bundle_id))
+    {
+        for pack in &bundle.packs {
+            if automatic || retained_parent.contains(pack.as_str()) {
+                if packs.remove(pack) && !automatic {
+                    retains_hosted_parent_packs = true;
+                }
+            }
         }
     }
     if packs.len() > LIMIT_PACKS {
@@ -400,6 +471,7 @@ async fn build_plan(
         requested_count,
         packs: pack_sizes,
         metadata,
+        retains_hosted_parent_packs,
         target_hashes,
         inventory_hash: crate::compact_json_hash(items)?,
     };
@@ -487,9 +559,10 @@ async fn expand_plan(
     }
     let mut queue = std::collections::VecDeque::from_iter(selected.iter().copied());
     let mut visited_packs = BTreeSet::new();
+    let preserved = shareable_parent_packs(items);
     while let Some(id) = queue.pop_front() {
         for pack in &items[by_id[&id]].packs {
-            if !visited_packs.insert(pack.as_str()) {
+            if preserved.contains(pack.as_str()) || !visited_packs.insert(pack.as_str()) {
                 continue;
             }
             for other in &owners[pack.as_str()] {

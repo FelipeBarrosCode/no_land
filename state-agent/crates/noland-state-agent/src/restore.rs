@@ -253,6 +253,9 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                 )));
             }
             let priority_plan = plan.priority_plan();
+            let reports_launch_ready = !crate::hosted::is_hosted(&plan.manifest.app.app_id)
+                || (mode != RestoreMode::PersonalState
+                    && plan.manifest.mode == BackupMode::CompleteApplication);
             let total_files = u64::try_from(priority_plan.entries.len()).unwrap_or(u64::MAX);
             let ready_to_launch_files = u64::try_from(
                 priority_plan
@@ -337,7 +340,7 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                         progress.total_units = Some(sample.total_entries);
                         progress.unit = Some("files".into());
                         progress.detail_json["ready_to_launch_reached"] =
-                            serde_json::json!(sample.ready_to_launch);
+                            serde_json::json!(reports_launch_ready && sample.ready_to_launch);
                         // Admission can tighten explicit options if resources
                         // changed during manifest/index preparation. Keep legacy
                         // plan labels truthful as well as the requested/effective
@@ -370,7 +373,7 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                             "assembled_bytes_per_second": sample.assembled_bytes as f64 * 1000.0 / sample.elapsed_ms.max(1) as f64,
                             "io": sample.io,
                         });
-                        if sample.ready_to_launch {
+                        if reports_launch_ready && sample.ready_to_launch {
                             progress.detail_json["milestones"] =
                                 serde_json::json!(["READY_TO_LAUNCH"]);
                         }
@@ -397,8 +400,10 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                     serde_json::json!(report.restore.published_entries);
                 progress.detail_json["complete_reused_files"] =
                     serde_json::json!(report.restore.reused_entries);
-                progress.detail_json["milestones"] =
-                    serde_json::json!(["READY_TO_LAUNCH"]);
+                if reports_launch_ready {
+                    progress.detail_json["milestones"] =
+                        serde_json::json!(["READY_TO_LAUNCH"]);
+                }
                 // A personal-state selection from a complete bundle is not a
                 // complete local parent. Only a successful, fully selected
                 // publication may enable backup's unchanged-parent shortcut.
@@ -616,6 +621,9 @@ fn steam_restore_prerequisites(
 }
 
 fn prepare_restore_roots(agent: &StateAgent, bundle: &BundleManifest) -> Result<LogicalRootMap> {
+    if crate::hosted::is_hosted(&bundle.app.app_id) {
+        return crate::hosted::restore_roots(agent, bundle);
+    }
     if agent.config.docker_session.is_some() {
         return crate::docker_upload::restore_roots(agent, bundle);
     }

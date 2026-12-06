@@ -318,7 +318,15 @@ fn bwrap(
     data: &Path,
     app_directory: &Path,
 ) -> Result<Command> {
-    bwrap_with_view(store, session, gpu, data, app_directory, AppView::ReadOnly)
+    bwrap_with_view(
+        store,
+        session,
+        gpu,
+        data,
+        app_directory,
+        AppView::ReadOnly,
+        false,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +343,7 @@ fn bwrap_with_view(
     data: &Path,
     app_directory: &Path,
     view: AppView<'_>,
+    gamepad: bool,
 ) -> Result<Command> {
     let root = store.root()?;
     artifact::validate_root(&root)?;
@@ -379,7 +388,7 @@ fn bwrap_with_view(
         format!("{group}\n{}:x:{}:\n", d.user, d.gid),
     )?;
     if session.engine == noland_runtime_contracts::session::ExecutionEngine::Proot {
-        return proot_command(&root, session, gpu, data, app_directory, view);
+        return proot_command(&root, session, gpu, data, app_directory, view, gamepad);
     }
     let mut c = clean_command("timeout");
     // Caller adjusts the timeout for supervised application launches.
@@ -513,6 +522,7 @@ fn proot_command(
     data: &Path,
     app_directory: &Path,
     view: AppView<'_>,
+    gamepad: bool,
 ) -> Result<Command> {
     let d = &session.descriptor;
     let mut spec = crate::launch_spec::LaunchSpec {
@@ -590,8 +600,41 @@ fn proot_command(
     ] {
         spec.environment.insert(key.into(), value.into());
     }
+    if gamepad && session.generation.is_some() {
+        bind_selkies_gamepad(&mut spec);
+    }
     spec.command(Some(30))
 }
+
+#[cfg(unix)]
+fn bind_selkies_gamepad(spec: &mut crate::launch_spec::LaunchSpec) {
+    use std::os::unix::fs::MetadataExt;
+
+    let libraries = Path::new("/opt/noland/sunshine-x11/lib/noland-gamepad");
+    let sockets = Path::new("/opt/noland/runtime/session/run/gamepads");
+    let protected_libraries = fs::symlink_metadata(libraries)
+        .is_ok_and(|info| info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0)
+        && ["selkies_input_interposer.so", "libudev.so.1"]
+            .iter()
+            .all(|name| {
+                fs::symlink_metadata(libraries.join(name))
+                    .is_ok_and(|info| info.is_file() && info.uid() == 0 && info.mode() & 0o022 == 0)
+            });
+    let private_sockets = fs::symlink_metadata(sockets)
+        .is_ok_and(|info| info.is_dir() && info.uid() == spec.uid && info.mode() & 0o077 == 0);
+    if protected_libraries && private_sockets {
+        spec.bind(libraries, "/opt/noland-gamepad", true);
+        spec.bind(sockets, "/run/noland/gamepads", false);
+        spec.argv.extend([
+            "/usr/bin/env".into(),
+            "LD_PRELOAD=/opt/noland-gamepad/selkies_input_interposer.so:/opt/noland-gamepad/libudev.so.1".into(),
+            "SELKIES_JS_SOCKET_PATH=/run/noland/gamepads".into(),
+        ]);
+    }
+}
+
+#[cfg(not(unix))]
+fn bind_selkies_gamepad(_: &mut crate::launch_spec::LaunchSpec) {}
 
 fn bind_application_paths(c: &mut Command, data: &Path, app_directory: &Path, view: AppView<'_>) {
     c.arg("--bind")
@@ -663,7 +706,8 @@ mod bwrap_layout_tests {
             directory: root.join("driver"),
         };
         for policy in [AppView::Writable, AppView::Selected(&app, &view)] {
-            let command = proot_command(&root, &session, &gpu, &data, &view, policy).unwrap();
+            let command =
+                proot_command(&root, &session, &gpu, &data, &view, policy, false).unwrap();
             let args: Vec<_> = command
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -1045,7 +1089,7 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
     } else {
         AppView::ReadOnly
     };
-    let c = bwrap_with_view(store, &session, &gpu, &data, &app_directory, view)?;
+    let c = bwrap_with_view(store, &session, &gpu, &data, &app_directory, view, true)?;
     let mut args = c.get_args().map(|s| s.to_os_string()).collect::<Vec<_>>();
     let backend = if session.engine == noland_runtime_contracts::session::ExecutionEngine::Proot {
         crate::launch_spec::PROOT

@@ -40,9 +40,9 @@ class ArtifactUploadTests(unittest.TestCase):
                                           'target=' + str(self.sunshine))
         self.script = self.script.replace('parents="/opt /opt/noland /opt/noland/sunshine-x11 /opt/noland/sunshine-x11/bin"',
                                           'parents="' + str(self.root) + '"')
-        self.script = self.script.replace('expected=e22d98cfd5c7a06634d238c8ee8245a89c38f31af2d0a16b148aa5658f5e597d',
+        self.script = self.script.replace('expected=591d0ef5c1a4333e5ebca13bda6200c983e96857979411abe9d2b4f3496066ea',
                                           'expected=' + self.digest)
-        self.script = self.script.replace('41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb', self.digest)
+        self.script = self.script.replace('768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39', self.digest)
         self.shim('id', "print('0')")
         self.shim('stat', """
 import os, sys

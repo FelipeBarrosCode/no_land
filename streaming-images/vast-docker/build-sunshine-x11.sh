@@ -9,7 +9,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 work=$(CDPATH= cd -- "$1" && pwd)
 output=$(realpath -m -- "$2")
 shift 2
-for tool in git cmake curl tar dpkg dpkg-deb dpkg-shlibdeps npm sha256sum; do
+for tool in git cmake curl tar dpkg dpkg-deb dpkg-shlibdeps npm sha256sum cc make; do
     command -v "$tool" >/dev/null || { printf 'Missing host build tool: %s\n' "$tool" >&2; exit 1; }
 done
 [ -z "$(ls -A -- "$work")" ] || { echo 'Build directory must be empty.' >&2; exit 2; }
@@ -39,7 +39,8 @@ tar -xzf "$archive" -C "$work"
 [ -f "$work/ffmpeg/lib/libcbs.a" ] || { echo 'Pinned FFmpeg archive lacks libcbs.a.' >&2; exit 1; }
 git -C "$src" apply --check "$here/sunshine-v2026.516.143833-x11.patch"
 git -C "$src" apply "$here/sunshine-v2026.516.143833-x11.patch"
-cp -- "$here/x11_input.c" "$here/x11_input.h" "$src/src/platform/linux/input/"
+cp -- "$here/x11_input.c" "$here/x11_input.h" "$here/x11_gamepad.h" \
+    "$here/x11_gamepad_driver.hpp" "$src/src/platform/linux/input/"
 cmake -S "$src" -B "$work/build" "$@" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/opt/noland/sunshine-x11 -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF \
     -DFFMPEG_PREPARED_BINARIES="$work/ffmpeg" \
@@ -47,6 +48,7 @@ cmake -S "$src" -B "$work/build" "$@" -DCMAKE_BUILD_TYPE=Release \
     -DSUNSHINE_ENABLE_X11=ON -DSUNSHINE_NOLAND_X11_INPUT=ON
 cmake --build "$work/build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
 DESTDIR="$work/stage" cmake --install "$work/build"
+sh "$here/build-selkies-gamepad.sh" "$work/selkies" "$work/stage/opt/noland/sunshine-x11"
 
 # Derive runtime dependencies from Debian metadata on the matching build host.
 mkdir -p "$work/metadata/debian"

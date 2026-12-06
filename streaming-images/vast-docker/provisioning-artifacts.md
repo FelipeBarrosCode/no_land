@@ -51,7 +51,7 @@ release provisioning is supported.
 ## Prepared Sunshine package
 
 The approved Sunshine snapshot is an `amd64` Debian package, version
-`2026.516.143833+noland.1` (12,485,170 bytes). It targets **Ubuntu 24.04-compatible
+`2026.516.143833+noland.2` (12,600,258 bytes). It targets **Ubuntu 24.04-compatible
 userspace**, not every x86-64 distribution: dependencies include `libc6 >= 2.38`,
 Ubuntu t64 library names, and `libicu74`. Stock Ubuntu 22.04 and 32-bit x86 are not
 supported by these bytes. Rental NVIDIA driver/runtime access is still required.
@@ -83,7 +83,7 @@ against a live rental. It is also usable as the desktop relay only on Linux x86-
 The project-owned snapshot pins are:
 
 ```text
-41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb  noland-sunshine-x11-fixed.deb
+768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39  noland-sunshine-x11-fixed.deb
 66ea89e10a7d1385e49aabca7833be711d32eb7ae0cf67a4c4a3f8f1e6d9143d  noland-docker-relay-diagnostics
 ```
 

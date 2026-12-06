@@ -7,6 +7,7 @@ mod cloud_catalog;
 mod collector;
 mod deletion;
 pub mod docker_upload;
+mod hosted;
 #[cfg(test)]
 mod index_test_support;
 pub mod observer;
@@ -258,6 +259,7 @@ impl StateAgent {
             }
             Metrics::inc(&self.metrics.apps_discovered_total);
         }
+        hosted::index(self)?;
         // Process observation sees paths inside the runtime's mount namespace.
         // Repair indexed identities without changing their IDs or prior backup history.
         for mut app in self.db.list_apps()? {

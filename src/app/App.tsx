@@ -540,6 +540,9 @@ export function App() {
   const bindEvents = useAppStore((state) => state.bindEvents);
   const loading = useAppStore((state) => state.loading);
   const error = useAppStore((state) => state.error);
+  const libraryRestores = useAppStore((state) => state.libraryRestores);
+  const dismissLibraryRestore = useAppStore((state) => state.dismissLibraryRestore);
+  const launchRestoredSoftware = useAppStore((state) => state.launchRestoredSoftware);
   const clearError = useAppStore((state) => state.clearError);
   const exportCrashReport = useAppStore((state) => state.exportCrashReport);
   const lastDiagnosticReport = useAppStore((state) => state.lastDiagnosticReport);
@@ -961,6 +964,22 @@ export function App() {
 
   return (
     <>
+      <div className="fixed bottom-4 right-4 z-[90] grid max-w-sm gap-2" aria-live="polite">
+        {Object.entries(libraryRestores)
+          .filter(([, restore]) => !restore.dismissed && restore.job?.finishedAt &&
+            sharedStorageProfiles.some((profile) => profile.active && profile.id === restore.profileId))
+          .map(([key, restore]) => (
+            <div key={key} className="border border-[#3f476c] bg-[#0d132b] p-4 text-white shadow-lg">
+              <p>{restore.error
+                ? `${restore.displayName}: ${restore.error}`
+                : `${restore.displayName} is restored and ready to launch.`}</p>
+              <div className="mt-2 flex gap-4 text-sm">
+                {!restore.error && <button type="button" className="text-neon-lime" onClick={() => void launchRestoredSoftware(key)}>Launch</button>}
+                <button type="button" className="text-[#a8bed6]" onClick={() => dismissLibraryRestore(key)}>Dismiss</button>
+              </div>
+            </div>
+          ))}
+      </div>
       {error && (
         <div className="fixed right-4 top-4 z-[100] max-w-md border-2 border-[#ff687d] bg-[#431a28] px-4 py-3 text-[1.2rem] text-[#ffd3dc] shadow-[0_0_0_2px_#090a17,inset_0_0_0_2px_#60243a]">
           <div className="flex items-start justify-between gap-3">

@@ -12,7 +12,7 @@ use crate::errors::{AppError, AppResult};
 use crate::services::remote_exec::RemoteExec;
 
 const AGENT_SOCKET: &str = "/run/noland/state-agent.sock";
-const REQUIRED_AGENT_API_VERSION: u64 = 22;
+const REQUIRED_AGENT_API_VERSION: u64 = 23;
 
 type AgentEndpoint = (String, u16);
 type AgentAccessRegistry = Mutex<std::collections::HashMap<AgentEndpoint, Weak<RwLock<()>>>>;

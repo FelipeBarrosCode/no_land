@@ -39,7 +39,7 @@ impl Kind {
             Self::Sunshine => Descriptor {
                 label: "patched Sunshine package (Linux x86-64)",
                 filename: "noland-sunshine-x11-fixed.deb",
-                sha256: "41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb",
+                sha256: "768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39",
                 path_var: "NOLAND_DOCKER_SUNSHINE_DEB",
                 pin_var: "NOLAND_DOCKER_SUNSHINE_SHA256",
                 directory: "linux-x86_64",

@@ -22,9 +22,9 @@ if [ "${6:-}" = check ]; then
     case $3 in
         sunshine)
             # This executable is extracted from the reviewed, pinned .deb.
-            [ "$5" = 41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb ] || current=no
+            [ "$5" = 768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39 ] || current=no
             target=/opt/noland/sunshine-x11/bin/sunshine
-            expected=e22d98cfd5c7a06634d238c8ee8245a89c38f31af2d0a16b148aa5658f5e597d
+            expected=591d0ef5c1a4333e5ebca13bda6200c983e96857979411abe9d2b4f3496066ea
             parents="/opt /opt/noland /opt/noland/sunshine-x11 /opt/noland/sunshine-x11/bin"
             [ "$(dpkg-query -W -f='${Status}' noland-sunshine-x11 2>/dev/null)" = "install ok installed" ] || current=no
             # Check the rest of the installed package, not just the executable.

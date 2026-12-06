@@ -171,6 +171,11 @@ pub(crate) fn prepare_local(agent: &StateAgent, params: &Value) -> Result<Deleti
             .iter()
             .find(|app| app.app_id.as_str() == id)
             .ok_or_else(|| StateError::NotFound(id.into()))?;
+        if crate::hosted::is_hosted(&app.app_id) {
+            return Err(StateError::Invalid(
+                "Remove managed Dolphin titles from their library; Shared Storage local deletion does not manage their files".into(),
+            ));
+        }
         apps.insert(app.app_id.clone());
         names.push(app.display_name.clone());
     }
@@ -191,6 +196,10 @@ pub(crate) fn prepare_local(agent: &StateAgent, params: &Value) -> Result<Deleti
             .collect::<Vec<_>>();
         for (record, association) in agent.db.associations_for_app(app)? {
             let path = PathBuf::from(&record.canonical_path);
+            if crate::hosted::is_managed_path(agent, &path) {
+                skipped += 1;
+                continue;
+            }
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -302,7 +311,7 @@ impl DeletionPlan {
             "names":full.targets.iter().map(|t|t.name.clone()).collect::<Vec<_>>(),
             "items":full.targets.len(),"bytes":full.logical_bytes(),"physicalBytes":full.physical_bytes(),
             "packCount":full.packs.len(),"dependentBundles":full.targets.len().saturating_sub(full.requested_count),
-            "skipped":0,"retainsSharedPacks":false,"samplePaths":[],"fullDeletion":true});
+            "skipped":0,"retainsSharedPacks":full.retains_hosted_parent_packs,"samplePaths":[],"fullDeletion":true});
         Self {
             id,
             target: "cloud".into(),

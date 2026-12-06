@@ -113,6 +113,13 @@ impl Drop for DestroyActionGuard {
 pub struct InstanceActionGuard {
     instance_id: u64,
 }
+
+impl InstanceActionGuard {
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+}
+
 impl Drop for InstanceActionGuard {
     fn drop(&mut self) {
         if let Ok(mut actions) = get_lifecycle_actions().lock() {

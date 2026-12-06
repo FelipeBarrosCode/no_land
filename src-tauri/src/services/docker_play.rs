@@ -4,7 +4,7 @@ use std::{future::Future, net::IpAddr, path::Path, sync::atomic::Ordering, time:
 use super::{
     app_context::AppContext,
     docker_stream_transport::{self, RelaySession},
-    instance_lifecycle::InstanceLifecycleService,
+    instance_lifecycle::{InstanceActionGuard, InstanceLifecycleService},
     remote_exec::RemoteExec,
     runtime_backend::require_docker_test_build,
     vast_api::VastApiClient,
@@ -248,6 +248,7 @@ pub async fn prepare_with_transport(
     instance_id: u64,
     api_key: &str,
     play_generation: uuid::Uuid,
+    action: Option<&InstanceActionGuard>,
 ) -> AppResult<PreparedDockerPlay> {
     require_docker_test_build()?;
     if *PLAY_ADMISSION
@@ -258,10 +259,19 @@ pub async fn prepare_with_transport(
         return Err(AppError::Cancelled);
     }
     check_scope(context, api_key, instance_id).await?;
-    // Docker command dispatch precedes the KVM action reservation. Acquire this
-    // before orchestration_guard because begin_action acquires that lock itself.
-    let _action =
-        InstanceLifecycleService::begin_action(context, instance_id, "docker-play").await?;
+    // A library launch already holds the rental through app startup. Standalone
+    // Play and reconnects acquire their own reservation before locking orchestration.
+    let _action = match action {
+        Some(action) if action.instance_id() == instance_id => None,
+        Some(_) => {
+            return Err(AppError::InvalidInput(
+                "Play reservation is for another rental".into(),
+            ))
+        }
+        None => {
+            Some(InstanceLifecycleService::begin_action(context, instance_id, "docker-play").await?)
+        }
+    };
     let orchestration = context
         .orchestration_guard
         .try_lock()
@@ -271,6 +281,7 @@ pub async fn prepare_with_transport(
             "Stop provisioning or streaming before Docker Play".into(),
         ));
     }
+    InstanceLifecycleService::ensure_not_destroying(instance_id)?;
     // The command's PlayAdmission excludes provisioning for the whole session;
     // these per-attempt guards additionally exclude machine mutations during prep.
     let snapshot = context.load_state().await;

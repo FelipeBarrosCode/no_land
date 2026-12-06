@@ -31,7 +31,7 @@ mod progress_tests;
 
 use retry::{overlay_retry_secrets, retry_descriptor_for, sanitize_retry_params};
 
-const AGENT_API_VERSION: u64 = 22;
+const AGENT_API_VERSION: u64 = 23;
 const DEFAULT_RECENT_OPERATION_LIMIT: usize = 50;
 const MAX_DIAGNOSTIC_OPERATION_LIMIT: usize = 1_000;
 
@@ -123,7 +123,25 @@ impl AgentRpc {
             "ListDockerUploadApps" if agent.config.docker_session.is_some() => {
                 agent.discover()?;
                 let session = agent.config.docker_session.as_ref().expect("Docker mode");
-                let scan = noland_discovery::discover_container(&agent.config.home, &session.data);
+                let mut scan =
+                    noland_discovery::discover_container(&agent.config.home, &session.data);
+                scan.apps.extend(
+                    crate::hosted::inventory(agent)
+                        .iter()
+                        .map(crate::hosted::Title::identity),
+                );
+                let restored = crate::docker_upload::restored_runtime_uploads(agent)?;
+                let aliases: HashSet<_> = restored.iter().map(|(_, alias)| alias).collect();
+                scan.apps.retain(|app| !aliases.contains(&app.app_id));
+                for (app, _) in &restored {
+                    if let Some(existing) =
+                        scan.apps.iter_mut().find(|row| row.app_id == app.app_id)
+                    {
+                        *existing = app.clone();
+                    } else {
+                        scan.apps.push(app.clone());
+                    }
+                }
                 let apps = scan
                     .apps
                     .into_iter()
@@ -175,7 +193,18 @@ impl AgentRpc {
                     .db
                     .get_app(&app_id)?
                     .ok_or_else(|| StateError::NotFound(app_id.to_string()))?;
-                serialize_app_identity(&app)
+                let mut value = serialize_app_identity(&app)?;
+                if crate::hosted::is_hosted(&app_id) {
+                    value["hosted_parent"] = "Dolphin".into();
+                    if let Ok(title) = crate::hosted::Title::load(agent, &app_id) {
+                        let ready = title.launch_ready();
+                        value["hosted_launch_ready"] = ready.into();
+                        if ready {
+                            value["hosted_launch"] = title.launch();
+                        }
+                    }
+                }
+                Ok(value)
             }
             "GetAppPaths" => {
                 let app_id = AppId(req_str(&request.params, "app_id")?);
@@ -898,6 +927,13 @@ impl AgentRpc {
             "SetManualPathBinding" => {
                 let app_id = AppId(req_str(&request.params, "app_id")?);
                 let path = req_str(&request.params, "path")?;
+                if crate::hosted::is_hosted(&app_id)
+                    || crate::hosted::is_managed_path(agent, std::path::Path::new(&path))
+                {
+                    return Err(StateError::Invalid(
+                        "Hosted files are scoped by their title registration".into(),
+                    ));
+                }
                 let engine = noland_attribution::AttributionEngine::new(
                     &agent.db,
                     agent.roots.lock().clone(),

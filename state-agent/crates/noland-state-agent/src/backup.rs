@@ -814,13 +814,14 @@ pub async fn run_backup(
     operation_id: Option<Uuid>,
 ) -> Result<BundleManifest> {
     let id = operation_id.unwrap_or_else(Uuid::new_v4);
-    let docker_snapshot = if agent.config.docker_session.is_some() {
-        Some(crate::docker_upload::prepare_upload(
-            agent, app_id, mode, id,
-        )?)
-    } else {
-        None
-    };
+    let scoped_snapshot =
+        if agent.config.docker_session.is_some() || crate::hosted::is_hosted(app_id) {
+            Some(crate::docker_upload::prepare_upload(
+                agent, app_id, mode, id,
+            )?)
+        } else {
+            None
+        };
     let before = provider.operation_metrics();
     let metadata_before = provider.metadata_read_metrics();
     let mut network = agent
@@ -831,7 +832,7 @@ pub async fn run_backup(
         .unwrap_or_default();
     let repository_guard = crate::repository::acquire(agent, provider, master, id).await?;
     let result = async {
-        if let Some(snapshot) = docker_snapshot {
+        if let Some(snapshot) = scoped_snapshot {
             return crate::docker_upload::run_backup(
                 agent, app_id, mode, provider, master, snapshot,
             )

@@ -37,6 +37,16 @@ pub struct RuntimeStatus {
     pub details: Option<serde_json::Value>,
 }
 
+impl RuntimeStatus {
+    pub fn registered_apps(self) -> AppResult<Vec<RuntimeApp>> {
+        let value = self
+            .details
+            .and_then(|mut details| details.get_mut("apps").map(serde_json::Value::take))
+            .unwrap_or_else(|| serde_json::json!([]));
+        serde_json::from_value(value).map_err(|error| AppError::Serialization(error.to_string()))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeApp {
@@ -148,12 +158,7 @@ pub async fn status(remote: &RemoteExec, user: &str) -> AppResult<RuntimeStatus>
 }
 
 pub async fn apps(remote: &RemoteExec, user: &str) -> AppResult<Vec<RuntimeApp>> {
-    let value = status(remote, user)
-        .await?
-        .details
-        .and_then(|d| d.get("apps").cloned())
-        .unwrap_or_else(|| serde_json::json!([]));
-    serde_json::from_value(value).map_err(|e| AppError::Serialization(e.to_string()))
+    status(remote, user).await?.registered_apps()
 }
 
 // Embed the exact locked sources in every client build. No resource-directory

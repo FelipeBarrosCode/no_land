@@ -94,7 +94,7 @@ use crate::{
             build_display_profile, DisplayModeSpec, DisplayProfile, DisplayProfileSource,
         },
         health_check::{run_system_health_report, SystemHealthReport},
-        instance_lifecycle::InstanceLifecycleService,
+        instance_lifecycle::{InstanceActionGuard, InstanceLifecycleService},
         location::LocationService,
         mic_passthrough::MicPassthroughService,
         moonlight::detect_client_display_for_provisioning,
@@ -2741,6 +2741,7 @@ pub async fn start_play_existing_instance(
                         instance_id,
                         context.inner(),
                         moonlight.inner(),
+                        None,
                     ))
                     .await
                 });
@@ -2770,6 +2771,7 @@ pub async fn start_play_existing_instance(
             instance_id,
             context.inner(),
             moonlight.inner(),
+            None,
         ))
         .await
     }
@@ -3032,6 +3034,7 @@ async fn start_docker_play(
     moonlight: &MoonlightManager,
     instance_id: u64,
     launch_input: Option<&MoonlightStartStreamInput>,
+    action: Option<&InstanceActionGuard>,
 ) -> Result<MoonlightStartStreamResponse, FrontendError> {
     if !cfg!(debug_assertions) {
         return Err(AppError::InvalidInput(
@@ -3099,6 +3102,7 @@ async fn start_docker_play(
                     instance_id,
                     &scope.api_key,
                     scope.generation,
+                    action,
                 ))
                 .await?;
                 let (host_id, profile) = scope.track_prepared_relay(prepared)?;
@@ -3209,6 +3213,7 @@ async fn reconnect_docker_play(
         scope.instance_id,
         &scope.api_key,
         scope.generation,
+        None,
     ))
     .await?;
     let (host_id, profile) = scope.track_prepared_relay(prepared)?;
@@ -3479,6 +3484,7 @@ pub(super) async fn start_launch_pc_for_instance(
     instance_id: u64,
     context: &AppContext,
     moonlight: &MoonlightManager,
+    action: Option<&InstanceActionGuard>,
 ) -> Result<String, FrontendError> {
     if docker_play_instance(context, instance_id).await? {
         Box::pin(start_docker_play(
@@ -3487,6 +3493,7 @@ pub(super) async fn start_launch_pc_for_instance(
             moonlight,
             instance_id,
             None,
+            action,
         ))
         .await?;
         return Ok("embedded".to_string());
@@ -6597,6 +6604,7 @@ pub async fn moonlight_start_stream(
                 moonlight.inner(),
                 instance_id,
                 Some(&input),
+                None,
             ))
             .await;
         }

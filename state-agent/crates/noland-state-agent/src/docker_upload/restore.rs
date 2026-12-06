@@ -141,7 +141,7 @@ pub(crate) fn restore_roots(
 /// A legacy complete runtime backup is an archive, not a grant to its source
 /// machine's runtime registry/workspaces. Keep its authenticated logical keys
 /// intact, but resolve them to an app-specific import tree on this machine.
-fn legacy_runtime_import_root(
+pub(super) fn legacy_runtime_import_root(
     session: &LogicalSessionPaths,
     manifest: &BundleManifest,
 ) -> Result<Option<PathBuf>> {
@@ -239,20 +239,30 @@ fn legacy_runtime_import_root(
     {
         return Err(invalid());
     }
-    let app_key = blake3::hash(manifest.app.app_id.as_str().as_bytes())
-        .to_hex()
-        .to_string();
-    Ok(Some(
-        session
-            .home
-            .join("Games")
-            .join(&manifest.app.display_name)
-            .join("runtime-import")
-            .join(app_key),
-    ))
+    Ok(Some(runtime_archive_path(
+        session,
+        &manifest.app.app_id,
+        &manifest.app.display_name,
+    )))
 }
 
-fn valid_app_directory(name: &str) -> bool {
+pub(super) fn runtime_archive_path(
+    session: &LogicalSessionPaths,
+    app_id: &AppId,
+    name: &str,
+) -> PathBuf {
+    let app_key = blake3::hash(app_id.as_str().as_bytes())
+        .to_hex()
+        .to_string();
+    session
+        .home
+        .join("Games")
+        .join(name)
+        .join("runtime-import")
+        .join(app_key)
+}
+
+pub(super) fn valid_app_directory(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."

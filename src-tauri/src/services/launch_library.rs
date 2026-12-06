@@ -16,7 +16,7 @@ use crate::{
         shared_storage::{
             agent_handoff::{AgentAppRecord, AgentCatalogAppRecord},
             docker_upload,
-            local_catalog::{self, CatalogReadRequest},
+            local_catalog::CatalogReadRequest,
             shared_storage_manager::SharedStorageManager,
         },
     },
@@ -60,24 +60,93 @@ pub(crate) async fn docker_launch_library(
     instance_id: u64,
     request: &CatalogReadRequest,
 ) -> AppResult<LaunchLibraryResponse> {
-    super::runtime_backend::require_docker_test_build()?;
-    let (catalog, inventory) = tokio::join!(
-        local_catalog::read_launch_catalog(context, instance_id, request),
-        async {
-            tokio::select! {
-                _ = request.cancelled() => Err(AppError::Cancelled),
-                result = tokio::time::timeout(Duration::from_secs(30), docker_inventory(context, instance_id)) =>
-                    result.map_err(|_| AppError::Timeout("Docker inventory timed out".into()))?,
-            }
-        },
-    );
-    let mut response = catalog?;
+    let (catalog, inventory) = tokio::select! {
+        _ = request.cancelled() => return Err(AppError::Cancelled),
+        result = async {
+            let target = DockerLaunchTarget::connect(context, instance_id).await?;
+            Ok::<_, AppError>(tokio::join!(
+                docker_upload::launch_catalog_records(context, &target.remote, instance_id),
+                tokio::time::timeout(Duration::from_secs(30), docker_inventory(context, instance_id, &target)),
+            ))
+        } => result?,
+    };
     request.check()?;
-    match inventory {
-        Ok(entries) => {
+    let mut restored_workspaces = Vec::new();
+    let (cloud_catalog_state, catalog_unavailable_reason, items) = match catalog {
+        Ok(None) => (
+            LaunchCloudCatalogState::NotChecked,
+            Some("Select an active Shared Storage profile to see its backups.".into()),
+            Vec::new(),
+        ),
+        Ok(Some(records)) => {
+            let state = if records.is_empty() {
+                LaunchCloudCatalogState::Empty
+            } else {
+                LaunchCloudCatalogState::Available
+            };
+            restored_workspaces.extend(records.iter().filter_map(|record| {
+                let workspace = DockerLegacyWorkspace::from_catalog(record)?;
+                Some((record.app_id.clone(), workspace))
+            }));
+            let items = merge_launch_library(Vec::new(), records)
+                .into_iter()
+                .map(|entry| LaunchLibraryItem {
+                    launch_method: "unavailable".into(),
+                    ..entry.item
+                })
+                .collect();
+            (state, None, items)
+        }
+        Err(error) => {
+            warn!(instance_id, %error, "Docker state-agent cloud catalog is unavailable");
+            (
+                LaunchCloudCatalogState::Failed,
+                Some("Shared Storage could not be read from this rental. Check the connection and try again.".into()),
+                Vec::new(),
+            )
+        }
+    };
+    let mut response = LaunchLibraryResponse {
+        instance_id,
+        launch_pc_available: true,
+        cloud_catalog_state,
+        catalog_read_only: true,
+        catalog_unavailable_reason,
+        inventory_unavailable_reason: None,
+        items,
+    };
+    match inventory
+        .map_err(|_| AppError::Timeout("Docker inventory timed out".into()))
+        .and_then(|result| result)
+    {
+        Ok(mut entries) => {
             response.catalog_read_only = false;
+            for (app_id, workspace) in restored_workspaces {
+                if entries.iter().any(|entry| {
+                    entry.item.app_id == app_id
+                        && entry.item.target_state == LaunchTargetState::Verified
+                }) {
+                    continue;
+                }
+                if let Some(runtime) = workspace.find_runtime(&entries) {
+                    if runtime.item.target_state == LaunchTargetState::Verified {
+                        let mut item = runtime.clone();
+                        let runtime_id = item.item.app_id.clone();
+                        item.item.app_id = app_id.clone();
+                        entries.retain(|entry| {
+                            entry.item.app_id != app_id && entry.item.app_id != runtime_id
+                        });
+                        entries.push(item);
+                    }
+                }
+            }
             response.items =
                 merge_catalog_items(entries.into_iter().map(|entry| entry.item), response.items);
+            for item in &mut response.items {
+                item.restore_required = item.in_shared_storage
+                    && item.latest_bundle_id.is_some()
+                    && item.target_state != LaunchTargetState::Verified;
+            }
         }
         Err(error) => {
             warn!(instance_id, %error, "Docker launch inventory is unavailable");
@@ -86,6 +155,97 @@ pub(crate) async fn docker_launch_library(
         }
     }
     Ok(response)
+}
+
+/// The legacy archive path is derived the same way as Docker's restore root.
+/// The archived registry is only a source of metadata; it is never copied
+/// into the destination runtime registry.
+pub(crate) struct DockerLegacyWorkspace {
+    name: String,
+    archive_id: String,
+    source_executable: String,
+}
+
+impl DockerLegacyWorkspace {
+    pub(crate) fn from_catalog(record: &AgentCatalogAppRecord) -> Option<Self> {
+        let path = record.canonical_executable.as_deref()?;
+        let (_, anchor) = path.rsplit_once("/noland-runtime/app-data/")?;
+        let (source_id, tail) = anchor.split_once('/')?;
+        let name = record.display_name.as_str();
+        if !path.starts_with('/')
+            || uuid::Uuid::parse_str(source_id).ok()?.to_string() != source_id
+            || noland_runtime_contracts::storage::validate_relative(tail).is_err()
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\\'])
+            || name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self {
+            name: name.into(),
+            archive_id: blake3::hash(record.app_id.as_bytes()).to_hex().to_string(),
+            source_executable: path.into(),
+        })
+    }
+
+    fn find_runtime<'a>(
+        &self,
+        entries: &'a [LaunchLibraryEntry],
+    ) -> Option<&'a LaunchLibraryEntry> {
+        let parent = Path::new("/opt/noland/runtime/session/Games")
+            .join(&self.name)
+            .join("runtime-import")
+            .join(&self.archive_id)
+            .join("noland-runtime/workspaces");
+        let mut matching = entries.iter().filter(|entry| {
+            if !entry.item.app_id.starts_with("noland:runtime:") {
+                return false;
+            }
+            let Some(relative) = entry
+                .canonical_executable
+                .as_deref()
+                .and_then(|path| Path::new(path).strip_prefix(&parent).ok())
+                .and_then(Path::to_str)
+            else {
+                return false;
+            };
+            let Some((id, relative)) = relative.split_once('/') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && relative.strip_prefix("view/").is_some_and(|entry| {
+                    noland_runtime_contracts::storage::validate_relative(entry).is_ok()
+                })
+        });
+        let entry = matching.next()?;
+        matching.next().is_none().then_some(entry)
+    }
+
+    pub(crate) async fn register(
+        &self,
+        context: &AppContext,
+        remote: &RemoteExec,
+        instance_id: u64,
+    ) -> AppResult<bool> {
+        let pin = runtime_manager::docker_pin(context, instance_id)?;
+        let result = runtime_manager::run_docker(
+            remote,
+            &pin,
+            instance_id,
+            &[
+                "library-import",
+                &self.name,
+                &self.archive_id,
+                &self.source_executable,
+            ],
+        )
+        .await?;
+        result["imported"]
+            .as_bool()
+            .ok_or_else(|| AppError::State("Missing runtime import confirmation".into()))
+    }
 }
 
 pub(crate) fn merge_catalog_items(
@@ -136,7 +296,17 @@ impl DockerLaunchTarget {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<Vec<LaunchLibraryEntry>> {
-        let records = docker_upload::launch_app_records(context, &self.remote, instance_id).await?;
+        let (records, runtime) = tokio::join!(
+            docker_upload::launch_app_records(context, &self.remote, instance_id),
+            runtime_manager::docker_status(&self.remote, &self.pin, instance_id),
+        );
+        let mut records = records?;
+        match runtime.and_then(runtime_manager::RuntimeStatus::registered_apps) {
+            Ok(apps) => records.extend(runtime_app_records(apps, "noland:runtime:")),
+            Err(error) => {
+                warn!(instance_id, %error, "Docker runtime applications could not be listed")
+            }
+        }
         Ok(merge_launch_library(records, Vec::new()))
     }
 }
@@ -203,8 +373,8 @@ async fn docker_verified_targets(
 async fn docker_inventory(
     context: &AppContext,
     instance_id: u64,
+    target: &DockerLaunchTarget,
 ) -> AppResult<Vec<LaunchLibraryEntry>> {
-    let target = DockerLaunchTarget::connect(context, instance_id).await?;
     let mut entries = target.inventory(context, instance_id).await?;
     docker_verified_targets(&target.remote, &target.pin, instance_id, &mut entries).await?;
     Ok(entries)
@@ -250,21 +420,35 @@ pub(crate) async fn prepare_docker_software_launch(
     app_id: &str,
 ) -> AppResult<DockerSoftwareLaunch> {
     let target = DockerLaunchTarget::connect(context, instance_id).await?;
-    let mut entries = target.inventory(context, instance_id).await?;
-    let entry = entries
-        .iter_mut()
-        .find(|entry| entry.item.app_id == app_id)
-        .ok_or_else(|| {
-            AppError::InvalidInput("This application is not installed on the Docker rental.".into())
-        })?;
+    let entries = target.inventory(context, instance_id).await?;
+    let mut entry = if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.item.app_id == app_id && docker_launch_route(entry).is_some())
+    {
+        entry.clone()
+    } else {
+        let catalog =
+            docker_upload::launch_catalog_records(context, &target.remote, instance_id).await?;
+        catalog
+            .as_ref()
+            .and_then(|records| records.iter().find(|record| record.app_id == app_id))
+            .and_then(DockerLegacyWorkspace::from_catalog)
+            .and_then(|workspace| workspace.find_runtime(&entries))
+            .cloned()
+            .ok_or_else(|| {
+                AppError::InvalidInput(
+                    "This application is not registered to launch on the Docker rental.".into(),
+                )
+            })?
+    };
     docker_verified_targets(
         &target.remote,
         &target.pin,
         instance_id,
-        std::slice::from_mut(entry),
+        std::slice::from_mut(&mut entry),
     )
     .await?;
-    let (route, id) = docker_launch_route(entry)
+    let (route, id) = docker_launch_route(&entry)
         .filter(|_| entry.item.target_state == LaunchTargetState::Verified)
         .ok_or_else(|| {
             AppError::InvalidInput(
@@ -341,26 +525,31 @@ pub(crate) async fn load_launch_entries(
     });
     // Optional companion failures must not make the normal library unavailable.
     match runtime {
-        Ok(apps) => local.extend(
-            apps.into_iter()
-                .filter(|a| a.profile == noland_runtime_contracts::PROFILE)
-                .map(|app| AgentAppRecord {
-                    app_id: format!("runtime:{}", app.id),
-                    display_name: app.name,
-                    canonical_executable: Some(app.file),
-                    desktop_entry_id: None,
-                    steam_app_id: None,
-                    launcher: Some("noland-runtime".into()),
-                    aliases: Vec::new(),
-                    icon_path: None,
-                }),
-        ),
+        Ok(apps) => local.extend(runtime_app_records(apps, "runtime:")),
         Err(error) => {
             warn!(%error, "Optional runtime library unavailable; keeping native/Steam routes")
         }
     }
     let (state, entries) = merge_with_cloud_catalog(instance_id, local, catalog);
     Ok((state, inventory_available, entries))
+}
+
+fn runtime_app_records(
+    apps: Vec<runtime_manager::RuntimeApp>,
+    prefix: &str,
+) -> impl Iterator<Item = AgentAppRecord> + '_ {
+    apps.into_iter()
+        .filter(|app| app.profile == noland_runtime_contracts::PROFILE)
+        .map(move |app| AgentAppRecord {
+            app_id: format!("{prefix}{}", app.id),
+            display_name: app.name,
+            canonical_executable: Some(app.file),
+            desktop_entry_id: None,
+            steam_app_id: None,
+            launcher: Some("noland-runtime".into()),
+            aliases: Vec::new(),
+            icon_path: None,
+        })
 }
 
 fn merge_with_cloud_catalog(
@@ -1487,6 +1676,35 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_workspace_recognizes_only_a_runtime_entry_in_the_apps_archive() {
+        let record: AgentCatalogAppRecord = serde_json::from_value(serde_json::json!({
+            "app_id": "exe:fixture:0-0",
+            "display_name": "Fixture",
+            "canonical_executable": "/home/user/.local/share/noland-runtime/app-data/92a039e1-ec55-4d1d-b214-cc70418b11d5/Games/Fixture/fixture"
+        })).unwrap();
+        let workspace = DockerLegacyWorkspace::from_catalog(&record).unwrap();
+        let file = format!(
+            "/opt/noland/runtime/session/Games/Fixture/runtime-import/{}/noland-runtime/workspaces/3796b5f2-e05f-4509-b12b-3424c4d9c324/view/fixture",
+            workspace.archive_id
+        );
+        let records = runtime_app_records(
+            vec![runtime_manager::RuntimeApp {
+                id: "178c934c-7783-4482-9903-03d3f5ac30e7".into(),
+                name: "Fixture".into(),
+                file,
+                profile: noland_runtime_contracts::PROFILE.into(),
+            }],
+            "noland:runtime:",
+        )
+        .collect();
+        let mut entries = merge_launch_library(records, Vec::new());
+        assert!(workspace.find_runtime(&entries).is_some());
+
+        entries[0].canonical_executable = Some("/tmp/Fixture/fixture".into());
+        assert!(workspace.find_runtime(&entries).is_none());
+    }
 
     #[test]
     fn profile_catalog_keeps_cloud_only_apps_without_enabling_docker_restore() {

@@ -1105,6 +1105,7 @@ export function DashboardScreen({
           instanceLabel={launchLibraryInstance.label}
           docker={launchLibraryInstance.executionBackend === "docker"}
           profileLabel={activeStorageProfiles.length === 1 ? activeStorageProfiles[0].displayName : undefined}
+          profileId={activeStorageProfiles.length === 1 ? activeStorageProfiles[0].id : undefined}
           profileScope={JSON.stringify(activeStorageProfiles
             .map(({ id, provider, bucket, prefix }) => [id, provider, bucket, prefix]))}
           launchPcAvailable={launchLibraryInstance.executionBackend === "kvm" ? undefined :

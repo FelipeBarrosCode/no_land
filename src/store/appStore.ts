@@ -87,6 +87,7 @@ import {
   getInstanceLaunchLibrary,
   cancelInstanceLaunchLibraryRead,
   launchInstanceSoftware as launchInstanceSoftwareCommand,
+  restoreInstanceSoftware,
   getLaunchInstanceSoftwareJob,
   getSoftwareArtwork,
   uploadPathsToInstance,
@@ -143,6 +144,8 @@ import type {
 
   SharedStorageTestResult,
   LaunchLibraryResponse,
+  LaunchLibraryRestore,
+  LaunchLibraryItem,
   LaunchSoftwareJob,
   SoftwareArtworkResult,
   SystemHealthReport,
@@ -198,6 +201,10 @@ interface AppStore {
   launchLibrary: LaunchLibraryResponse | null;
   launchLibraryLoading: boolean;
   launchSoftwareJob: LaunchSoftwareJob | null;
+  libraryRestores: Record<string, LaunchLibraryRestore>;
+  startLibraryRestore: (instanceId: number, item: LaunchLibraryItem) => Promise<void>;
+  dismissLibraryRestore: (key: string) => void;
+  launchRestoredSoftware: (key: string) => Promise<void>;
   launchingSoftwareAppId: string | null;
   softwareArtwork: Record<string, SoftwareArtworkResult>;
   softwareArtworkLoading: Record<string, boolean>;
@@ -965,6 +972,7 @@ function shouldClearBlockingAction(
 export const useAppStore = create<AppStore>((set, get) => {
   let provisioningEventQueue: Promise<void> = Promise.resolve();
   let launchLibraryGeneration = 0;
+  let launchLibraryInstanceId: number | null = null;
   let launchLibraryRequestId: string | null = null;
   let launchLibraryCancellation: Promise<void> = Promise.resolve();
 
@@ -1203,6 +1211,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     launchLibrary: null,
     launchLibraryLoading: false,
     launchSoftwareJob: null,
+    libraryRestores: {},
     launchingSoftwareAppId: null,
     softwareArtwork: {},
     softwareArtworkLoading: {},
@@ -1271,6 +1280,18 @@ export const useAppStore = create<AppStore>((set, get) => {
       });
       await subscribeSharedStorageProgress((event) => {
         applySharedStorageProgress(event, set);
+        if (event.kind === "restore" && event.state !== "COMPLETED") {
+          set((state) => {
+            const active = Object.entries(state.libraryRestores).find(([, restore]) =>
+              restore.instanceId === event.instanceId && !restore.error &&
+              (!restore.job || ["queued", "checking_target", "restoring_application", "applying_personal_state"]
+                .includes(restore.job.status)),
+            );
+            if (!active) return state;
+            const [key, restore] = active;
+            return { libraryRestores: { ...state.libraryRestores, [key]: { ...restore, progress: event } } };
+          });
+        }
       });
       await subscribeSharedStorageRestoreCompleted((event) => {
         void handleSharedStorageRestoreCompleted(event, get);
@@ -1495,6 +1516,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     loadInstanceLaunchLibrary: async (instanceId) => {
+      launchLibraryInstanceId = instanceId;
       const generation = ++launchLibraryGeneration;
       const previousCancellation = cancelLaunchLibraryRead();
       const requestId = crypto.randomUUID();
@@ -1562,6 +1584,76 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
     },
 
+    startLibraryRestore: async (instanceId, item) => {
+      const profiles = get().sharedStorageProfiles.filter((profile) => profile.active);
+      const profileId = profiles.length === 1 ? profiles[0].id : null;
+      const bundleId = item.latestBundleId;
+      if (!bundleId || !profileId) return;
+      const scope = getLaunchLibraryScope();
+      const key = JSON.stringify([instanceId, item.appId]);
+      const requestId = crypto.randomUUID();
+      if (Object.values(get().libraryRestores).some((restore) =>
+        restore.instanceId === instanceId && !restore.error && !restore.job?.finishedAt,
+      )) return;
+      const update = (patch: Partial<LaunchLibraryRestore>) => set((state) => {
+        const restore = state.libraryRestores[key];
+        if (restore?.requestId !== requestId) return state;
+        return { libraryRestores: { ...state.libraryRestores, [key]: { ...restore, ...patch } } };
+      });
+      set((state) => ({
+        libraryRestores: {
+          ...state.libraryRestores,
+          [key]: {
+            requestId, instanceId, appId: item.appId, displayName: item.displayName, bundleId, profileId,
+            job: null, progress: null, error: null, dismissed: false,
+          },
+        },
+      }));
+      try {
+        let job = await restoreInstanceSoftware(instanceId, item.appId, bundleId, profileId);
+        update({ job });
+        while (!job.finishedAt) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
+          job = await getLaunchInstanceSoftwareJob(job.jobId);
+          update({ job });
+        }
+        if (get().libraryRestores[key]?.requestId !== requestId) return;
+        if (scope !== getLaunchLibraryScope()) {
+          update({ dismissed: true });
+          return;
+        }
+        if (job.status !== "completed") {
+          update({ error: job.error ?? job.message });
+          return;
+        }
+        if (launchLibraryInstanceId === instanceId) {
+          void get().loadInstanceLaunchLibrary(instanceId);
+        }
+        await notifyStorageCompletion(`${item.displayName} is restored and ready to launch.`);
+      } catch (error) {
+        update({ error: mapError(error) });
+      }
+    },
+
+    dismissLibraryRestore: (key) => set((state) => {
+      const restore = state.libraryRestores[key];
+      if (!restore) return state;
+      return { libraryRestores: { ...state.libraryRestores, [key]: { ...restore, dismissed: true } } };
+    }),
+
+    launchRestoredSoftware: async (key) => {
+      const restore = get().libraryRestores[key];
+      if (!restore || restore.dismissed || restore.job?.status !== "completed" ||
+          !get().sharedStorageProfiles.some((profile) => profile.active && profile.id === restore.profileId)) return;
+      get().dismissLibraryRestore(key);
+      let job = await get().launchInstanceSoftware(restore.instanceId, restore.appId);
+      while (job && !job.finishedAt) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
+        job = await get().pollLaunchSoftwareJob(job.jobId);
+      }
+      if (job?.error) set({ error: job.error });
+    },
+
     pollLaunchSoftwareJob: async (jobId) => {
       try {
         const launchSoftwareJob = await getLaunchInstanceSoftwareJob(jobId);
@@ -1618,6 +1710,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     clearLaunchLibrary: () => {
+      launchLibraryInstanceId = null;
       ++launchLibraryGeneration;
       void cancelLaunchLibraryRead();
       set({
@@ -1671,6 +1764,9 @@ export const useAppStore = create<AppStore>((set, get) => {
           getVastWalletSummaryCommand().catch(() => null),
         ]);
         set({
+          ...(get().appState?.credentials.vastApiKey === appState.credentials.vastApiKey
+            ? {}
+            : { libraryRestores: {} }),
           appState,
           rentedInstances: await enrichRentedInstancesWithEmbeddedStatus(rentedInstances),
           vastWalletSummary,

@@ -125,6 +125,7 @@ impl SharedStorageManager {
                 &app_id,
                 &bundle_id,
                 restore_mode_for_catalog_selection(),
+                None,
             )
             .await?;
             if let Some(app) = catalog_by_app_id.get(&app_id) {

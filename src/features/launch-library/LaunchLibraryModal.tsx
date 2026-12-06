@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { Button } from "../../components/ui/Button";
 import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import { useLocalization, translate } from "../../lib/i18n";
+import { useAppStore } from "../../store/appStore";
 import type {
   LaunchLibraryResponse,
   LaunchSoftwareJob,
@@ -21,6 +22,7 @@ interface Props {
   instanceLabel: string;
   docker: boolean;
   profileLabel?: string;
+  profileId?: string;
   profileScope: string;
   launchPcAvailable?: boolean;
   library: LaunchLibraryResponse | null;
@@ -46,6 +48,7 @@ export function LaunchLibraryModal({
   instanceLabel,
   docker,
   profileLabel,
+  profileId,
   profileScope,
   launchPcAvailable,
   library,
@@ -66,6 +69,10 @@ export function LaunchLibraryModal({
   const [loadRequested, setLoadRequested] = useState(false);
   const [search, setSearch] = useState("");
   const navigate = useNavigate();
+  const restoreJobs = useAppStore((state) => state.libraryRestores);
+  const startRestore = useAppStore((state) => state.startLibraryRestore);
+  const instanceRestores = Object.values(restoreJobs).filter((restore) => restore.instanceId === instanceId);
+  const restoreInProgress = instanceRestores.some((restore) => !restore.error && !restore.job?.finishedAt);
   const instanceLibrary = library?.instanceId === instanceId ? library : null;
   const catalogNotChecked = instanceLibrary?.cloudCatalogState === "notChecked";
   const catalogReadOnly = instanceLibrary?.catalogReadOnly === true;
@@ -221,19 +228,28 @@ export function LaunchLibraryModal({
               {filteredItems.map((item) => {
                 const artworkName = item.artworkKey.trim() || item.displayName;
                 const itemJob = instanceJob?.appId === item.appId ? instanceJob : null;
+                const restore = instanceRestores.find((entry) =>
+                  entry.profileId === profileId && entry.appId === item.appId &&
+                  entry.bundleId === item.latestBundleId,
+                );
+                const canRestore = Boolean(profileId && item.latestBundleId &&
+                  (item.restoreRequired || restore?.error));
                 return (
                   <SoftwareLaunchCard
                     key={item.appId}
                     item={item}
                     catalogReadOnly={catalogReadOnly || item.launchMethod === "unavailable"}
-                    docker={docker}
+                    canRestore={canRestore}
+                    restore={restore}
                     artwork={artwork[artworkName]}
                     artworkLoading={Boolean(artworkLoading[artworkName])}
                     job={itemJob}
                     launching={launchingAppId === item.appId}
-                    disabled={launchInProgress || (docker && !pcAvailable)}
+                    disabled={launchInProgress || restoreInProgress || (!canRestore && docker && !pcAvailable)}
                     onLoadArtwork={onLoadArtwork}
-                    onLaunch={() => void onLaunchSoftware(instanceId, item.appId)}
+                    onLaunch={() => canRestore
+                      ? void startRestore(instanceId, item)
+                      : void onLaunchSoftware(instanceId, item.appId)}
                   />
                 );
               })}

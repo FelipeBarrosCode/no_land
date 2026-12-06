@@ -739,6 +739,19 @@ export interface LaunchLibraryResponse {
   items: LaunchLibraryItem[];
 }
 
+export interface LaunchLibraryRestore {
+  requestId: string;
+  instanceId: number;
+  appId: string;
+  displayName: string;
+  bundleId: string;
+  profileId: string;
+  job: LaunchSoftwareJob | null;
+  progress: SharedStorageProgressEvent | null;
+  error: string | null;
+  dismissed: boolean;
+}
+
 export interface LaunchSoftwareJob {
   jobId: string;
   instanceId: number;

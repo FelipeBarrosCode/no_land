@@ -27,11 +27,12 @@ use crate::{
         launch_library::{
             check_launch_target, docker_launch_library, launch_remote_software,
             load_launch_entries, load_launch_library, merge_catalog_items,
-            prepare_docker_software_launch, LaunchLibraryEntry,
+            prepare_docker_software_launch, DockerLegacyWorkspace, LaunchLibraryEntry,
         },
         remote_exec::RemoteExec,
         shared_storage::{
             agent_runtime::call_agent_raw,
+            docker_upload,
             local_catalog::{self, CatalogReadRequest},
             shared_storage_manager::SharedStorageManager,
         },
@@ -185,29 +186,16 @@ pub async fn launch_instance_software(
     let action =
         InstanceLifecycleService::begin_action(context.inner(), instance_id, "library launch")
             .await?;
-    let allow_restore = allow_restore.unwrap_or(true);
-    let job = LaunchSoftwareJob {
-        job_id: Uuid::new_v4().to_string(),
-        instance_id,
-        app_id,
-        status: "queued".to_string(),
-        restore_performed: false,
-        stream_started: false,
-        message: "Preparing software launch".to_string(),
-        error: None,
-        started_at: chrono::Utc::now().to_rfc3339(),
-        finished_at: None,
-    };
+    let job = software_job(instance_id, app_id, "Preparing software launch");
     publish_launch_job(&job).await;
 
-    // MCP passes false and already runs inside its own bounded job. Return the
-    // terminal result there so it retains its slot and can report launch errors.
-    if !allow_restore {
+    // The legacy flag still selects a synchronous result for MCP, which owns
+    // its own job slot. The launch command never restores software.
+    if allow_restore == Some(false) {
         return Ok(execute_launch_job(
             &app,
             context.inner(),
             moonlight.inner(),
-            false,
             action,
             job,
             epoch,
@@ -219,7 +207,90 @@ pub async fn launch_instance_software(
     let context = context.inner().clone();
     tauri::async_runtime::spawn(async move {
         let moonlight = app.state::<MoonlightManager>();
-        execute_launch_job(&app, &context, moonlight.inner(), true, action, job, epoch).await;
+        execute_launch_job(&app, &context, moonlight.inner(), action, job, epoch).await;
+    });
+    Ok(queued)
+}
+
+fn software_job(instance_id: u64, app_id: String, message: &str) -> LaunchSoftwareJob {
+    LaunchSoftwareJob {
+        job_id: Uuid::new_v4().to_string(),
+        instance_id,
+        app_id,
+        status: "queued".into(),
+        restore_performed: false,
+        stream_started: false,
+        message: message.into(),
+        error: None,
+        started_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: None,
+    }
+}
+
+#[tauri::command]
+pub async fn restore_instance_software(
+    instance_id: u64,
+    app_id: String,
+    bundle_id: Uuid,
+    profile_id: String,
+    context: State<'_, AppContext>,
+) -> Result<LaunchSoftwareJob, FrontendError> {
+    let app_id = app_id.trim().to_owned();
+    if app_id.is_empty() || bundle_id.is_nil() {
+        return Err(AppError::InvalidInput(
+            "Choose a complete application backup to restore.".into(),
+        )
+        .into());
+    }
+    let scope = {
+        let state = context.state.read().await;
+        let mut active = state
+            .shared_storage_profiles
+            .iter()
+            .filter(|profile| profile.active);
+        if !active
+            .next()
+            .is_some_and(|profile| profile.id == profile_id)
+            || active.next().is_some()
+        {
+            return Err(AppError::InvalidInput(
+                "The active Shared Storage profile changed. Reopen the library.".into(),
+            )
+            .into());
+        }
+        launch_profile(&state)
+    };
+    let action =
+        InstanceLifecycleService::begin_action(context.inner(), instance_id, "library restore")
+            .await?;
+    let mut job = software_job(instance_id, app_id, "Preparing restore from Shared Storage");
+    publish_launch_job(&job).await;
+    let queued = job.clone();
+    let context = context.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let result = AssertUnwindSafe(Box::pin(run_library_restore(
+            &context,
+            &mut job,
+            &profile_id,
+            &bundle_id.to_string(),
+            &scope,
+        )))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(
+                "The restore worker stopped unexpectedly. Check Shared Storage before retrying."
+                    .into(),
+            )
+        });
+        finish_software_job(
+            &mut job,
+            result,
+            "Restored and ready to launch",
+            "Software is not ready to launch",
+        );
+        drop(action);
+        publish_launch_job(&job).await;
     });
     Ok(queued)
 }
@@ -288,18 +359,12 @@ async fn execute_launch_job(
     app: &AppHandle,
     context: &AppContext,
     moonlight: &MoonlightManager,
-    allow_restore: bool,
     action: InstanceActionGuard,
     mut job: LaunchSoftwareJob,
     epoch: u64,
 ) -> LaunchSoftwareJob {
     let result = AssertUnwindSafe(Box::pin(run_launch(
-        app,
-        context,
-        moonlight,
-        allow_restore,
-        &mut job,
-        epoch,
+        app, context, moonlight, &mut job, epoch, &action,
     )))
     .catch_unwind()
     .await
@@ -307,30 +372,44 @@ async fn execute_launch_job(
         tracing::error!(job_id = %job.job_id, "Launch worker stopped unexpectedly");
         Err("The launch worker stopped unexpectedly. Check the instance before retrying.".into())
     });
+    finish_software_job(
+        &mut job,
+        result,
+        "Software launch requested successfully",
+        "Software could not be launched",
+    );
+    drop(action);
+    publish_launch_job(&job).await;
+    job
+}
+
+fn finish_software_job(
+    job: &mut LaunchSoftwareJob,
+    result: Result<(), String>,
+    success: &str,
+    failure: &str,
+) {
     job.finished_at = Some(chrono::Utc::now().to_rfc3339());
     match result {
         Ok(()) => {
             job.status = "completed".into();
-            job.message = "Software launch requested successfully".into();
+            job.message = success.into();
         }
         Err(error) => {
             job.status = "failed".into();
-            job.message = "Software could not be launched".into();
+            job.message = failure.into();
             job.error = Some(error);
         }
     }
-    drop(action);
-    publish_launch_job(&job).await;
-    job
 }
 
 async fn run_launch(
     app: &AppHandle,
     context: &AppContext,
     moonlight: &MoonlightManager,
-    allow_restore: bool,
     job: &mut LaunchSoftwareJob,
     epoch: u64,
+    action: &InstanceActionGuard,
 ) -> Result<(), String> {
     let scope_changed =
         "The account or Shared Storage profile changed; reopen the library and try again.";
@@ -344,18 +423,6 @@ async fn run_launch(
         }
     };
     check_scope()?;
-    let selected_profile = launch_profile(&context.load_state().await);
-    let check_profile = || async {
-        // Restoring can refresh the selected profile's OAuth token. That
-        // invalidates catalog reads but doesn't change the selected repository.
-        if context.quit_rental_cleanup.load(Ordering::SeqCst)
-            || launch_profile(&context.load_state().await) != selected_profile
-        {
-            Err(scope_changed.to_string())
-        } else {
-            Ok(())
-        }
-    };
     let instance_id = job.instance_id;
     let app_id = job.app_id.clone();
     set_launch_phase(
@@ -383,7 +450,7 @@ async fn run_launch(
             ));
         }
         check_scope()?;
-        start_library_stream(app, context, moonlight, job).await?;
+        start_library_stream(app, context, moonlight, job, action).await?;
         check_scope()?;
         return launch.launch().await.map_err(|error| error.to_string());
     }
@@ -414,71 +481,219 @@ async fn run_launch(
             }
         }
         LaunchTargetState::Missing => {
-            let bundle_id = entry.complete_bundle_for_restore().ok_or_else(|| {
-                if catalog == LaunchCloudCatalogState::Failed {
-                    format!("{display_name} is missing, but shared storage could not be checked. Try again before restoring.")
-                } else {
-                    format!("{display_name} is missing and has no complete application backup. Install it before launching.")
-                }
-            })?;
-            if !allow_restore {
-                return Err("This library entry needs a restore. Request storage_restore with human approval before launching it through MCP.".into());
-            }
-
-            set_launch_phase(job, "restoring_application", "Restoring the complete application").await;
-            // Shared runtime admission belongs here, before the first game restore.
-            crate::services::runtime_backend::require_streaming_backend(context, instance_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            check_scope()?;
-            let restored = SharedStorageManager::start_agent_restore(
-                context, &remote, instance_id, target_user, &app_id, bundle_id, "complete_application",
-            )
-            .await
-            .map_err(|error| format!("Could not restore {display_name}: {error}"))?;
-            require_completed_restore(&restored)?;
-            job.restore_performed = true;
-            check_profile().await?;
-
-            if let Some(overlay_bundle_id) = entry.personal_state_overlay_bundle_id.as_deref() {
-                set_launch_phase(job, "applying_personal_state", "Applying newer personal state").await;
-                check_profile().await?;
-                let overlay = SharedStorageManager::start_agent_restore(
-                    context, &remote, instance_id, target_user, &app_id, overlay_bundle_id, "personal_state",
-                )
-                .await
-                .map_err(|error| {
-                    format!("Restored {display_name}, but could not apply its latest personal state: {error}")
-                })?;
-                require_completed_restore(&overlay)?;
-            }
-
-            set_launch_phase(job, "verifying_restore", "Verifying the restored application").await;
-            let (_, _, refreshed) = load_launch_entries(context, &remote, target_user, instance_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            if let Some(refreshed_entry) = refreshed.into_iter().find(|entry| entry.item.app_id == app_id) {
-                entry = refreshed_entry;
-            }
-            check_launch_target(&remote, target_user, &mut entry).await;
-            match entry.item.target_state {
-                LaunchTargetState::Verified => {}
-                LaunchTargetState::Missing => return Err(format!(
-                    "The restore finished, but the launch target for {display_name} is still missing. Use Launch PC or shared storage recovery to inspect it."
-                )),
-                LaunchTargetState::Unknown => return Err(format!(
-                    "The restore finished, but {display_name} could not be verified. No further restore was started."
-                )),
-            }
+            return Err(format!("{display_name} is not installed. Restore it from Shared Storage before launching."));
         }
     }
 
-    check_profile().await?;
-    start_library_stream(app, context, moonlight, job).await?;
-    check_profile().await?;
+    check_scope()?;
+    start_library_stream(app, context, moonlight, job, action).await?;
+    check_scope()?;
     launch_remote_software(&remote, target_user, &entry)
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn require_restore_scope(context: &AppContext, scope: &Value) -> Result<(), String> {
+    let state = context.state.read().await;
+    if context.quit_rental_cleanup.load(Ordering::SeqCst) || launch_profile(&state) != *scope {
+        return Err("The account or Shared Storage profile changed. Reopen the library.".into());
+    }
+    Ok(())
+}
+
+async fn run_library_restore(
+    context: &AppContext,
+    job: &mut LaunchSoftwareJob,
+    profile_id: &str,
+    bundle_id: &str,
+    scope: &Value,
+) -> Result<(), String> {
+    let instance_id = job.instance_id;
+    let app_id = job.app_id.clone();
+    require_restore_scope(context, scope).await?;
+    set_launch_phase(job, "checking_target", "Checking the selected backup").await;
+    if super::docker_play_instance(context, instance_id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        let remote = docker_upload::remote(context, instance_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let catalog = docker_upload::launch_catalog_records(context, &remote, instance_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let record = catalog
+            .and_then(|records| {
+                records.into_iter().find(|record| {
+                    record.app_id == app_id
+                        && record.latest_complete_bundle_id.as_deref() == Some(bundle_id)
+                })
+            })
+            .ok_or("The selected complete backup changed. Reload the library.")?;
+        let workspace = DockerLegacyWorkspace::from_catalog(&record);
+        let recent =
+            docker_upload::launch_app_recent_operations(context, &remote, instance_id, &app_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        let latest_completed = completed_restore_for_bundle(&recent, bundle_id);
+        let restore_pending = !matches!(check_recent_restores(recent), Ok(None));
+        require_restore_scope(context, scope).await?;
+        let registered_restored_workspace = if let Some(workspace) = workspace
+            .as_ref()
+            .filter(|_| !restore_pending && latest_completed)
+        {
+            set_launch_phase(
+                job,
+                "registering_application",
+                "Registering the restored application",
+            )
+            .await;
+            require_restore_scope(context, scope).await?;
+            workspace
+                .register(context, &remote, instance_id)
+                .await
+                .map_err(|error| error.to_string())?
+        } else {
+            false
+        };
+        if !registered_restored_workspace
+            && (restore_pending
+                || prepare_docker_software_launch(context, instance_id, &app_id)
+                    .await
+                    .is_err())
+        {
+            set_launch_phase(
+                job,
+                "restoring_application",
+                "Restoring from Shared Storage",
+            )
+            .await;
+            require_restore_scope(context, scope).await?;
+            docker_upload::restore_bundles(
+                context,
+                &remote,
+                instance_id,
+                vec![(app_id.clone(), bundle_id.to_owned())],
+                Some(profile_id),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            job.restore_performed = true;
+            if let Some(workspace) = workspace {
+                set_launch_phase(
+                    job,
+                    "registering_application",
+                    "Registering the restored application",
+                )
+                .await;
+                require_restore_scope(context, scope).await?;
+                workspace
+                    .register(context, &remote, instance_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        set_launch_phase(
+            job,
+            "verifying_restore",
+            "Verifying the restored application",
+        )
+        .await;
+        require_restore_scope(context, scope).await?;
+        docker_upload::refresh_launch_inventory(context, &remote, instance_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        prepare_docker_software_launch(context, instance_id, &app_id).await
+            .map_err(|error| format!("The app is not ready to launch on this Docker rental ({error}). Open Launch PC to inspect the installation."))?;
+        return require_restore_scope(context, scope).await;
+    }
+
+    crate::services::runtime_backend::require_streaming_backend(context, instance_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let remote = super::build_remote_exec_for_instance(context, instance_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let target_user = &context.config.audio_target_user;
+    let (catalog, _, entries) = load_launch_entries(context, &remote, target_user, instance_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut entry = find_entry(entries, &app_id, catalog)?;
+    if entry.item.latest_bundle_id.as_deref() != Some(bundle_id) {
+        return Err("The selected complete backup changed. Reload the library.".into());
+    }
+    let overlay_id = entry.personal_state_overlay_bundle_id.clone();
+    let interrupted = interrupted_app_restore(&remote, &app_id).await?;
+    check_launch_target(&remote, target_user, &mut entry).await;
+    if entry.item.target_state == LaunchTargetState::Unknown {
+        return Err("The rental could not verify whether this app is installed. Try again.".into());
+    }
+    if entry.item.target_state == LaunchTargetState::Missing || interrupted.is_some() {
+        set_launch_phase(
+            job,
+            "restoring_application",
+            "Restoring from Shared Storage",
+        )
+        .await;
+        require_restore_scope(context, scope).await?;
+        let restored = SharedStorageManager::start_agent_restore(
+            context,
+            &remote,
+            instance_id,
+            target_user,
+            &app_id,
+            bundle_id,
+            "complete_application",
+            Some(profile_id),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        require_completed_restore(&restored)?;
+        job.restore_performed = true;
+    }
+    if let Some(overlay_id) = overlay_id {
+        set_launch_phase(
+            job,
+            "applying_personal_state",
+            "Applying newer personal state",
+        )
+        .await;
+        require_restore_scope(context, scope).await?;
+        let restored = SharedStorageManager::start_agent_restore(
+            context,
+            &remote,
+            instance_id,
+            target_user,
+            &app_id,
+            &overlay_id,
+            "personal_state",
+            Some(profile_id),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        require_completed_restore(&restored)?;
+    }
+    set_launch_phase(
+        job,
+        "verifying_restore",
+        "Verifying the restored application",
+    )
+    .await;
+    require_restore_scope(context, scope).await?;
+    let (_, _, refreshed) = load_launch_entries(context, &remote, target_user, instance_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(refreshed) = refreshed
+        .into_iter()
+        .find(|entry| entry.item.app_id == app_id)
+    {
+        entry = refreshed;
+    }
+    check_launch_target(&remote, target_user, &mut entry).await;
+    if entry.item.target_state != LaunchTargetState::Verified {
+        return Err("The backup was restored, but the app has no verified launcher on this rental. Open Launch PC to inspect it.".into());
+    }
+    require_restore_scope(context, scope).await
 }
 
 fn launch_profile(state: &PersistedAppState) -> Value {
@@ -495,6 +710,7 @@ async fn start_library_stream(
     context: &AppContext,
     moonlight: &MoonlightManager,
     job: &mut LaunchSoftwareJob,
+    action: &InstanceActionGuard,
 ) -> Result<(), String> {
     set_launch_phase(job, "starting_stream", "Starting the PC stream").await;
     Box::pin(super::start_launch_pc_for_instance(
@@ -502,6 +718,7 @@ async fn start_library_stream(
         job.instance_id,
         context,
         moonlight,
+        Some(action),
     ))
     .await
     .map_err(frontend_error_message)?;
@@ -589,6 +806,20 @@ fn check_recent_restores(status: Value) -> Result<Option<Uuid>, String> {
     Ok(interrupted)
 }
 
+fn completed_restore_for_bundle(status: &Value, bundle_id: &str) -> bool {
+    status["operations"]
+        .as_array()
+        .and_then(|operations| {
+            operations
+                .iter()
+                .find(|operation| operation["kind"] == "restore")
+        })
+        .is_some_and(|operation| {
+            operation["state"] == "COMPLETED"
+                && operation["detail_json"]["bundle_id"].as_str() == Some(bundle_id)
+        })
+}
+
 fn require_completed_restore(status: &Value) -> Result<(), String> {
     let state = status
         .get("state")
@@ -666,6 +897,27 @@ fn resolve_igdb_config(context: &AppContext, state: &PersistedAppState) -> IgdbC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_requires_the_most_recent_restore_to_complete_the_selected_bundle() {
+        let completed = json!({"kind": "restore", "state": "COMPLETED",
+            "detail_json": {"bundle_id": "wanted"}});
+        assert!(completed_restore_for_bundle(
+            &json!({"operations": [completed.clone()]}),
+            "wanted"
+        ));
+        assert!(!completed_restore_for_bundle(
+            &json!({"operations": [completed.clone()]}),
+            "other"
+        ));
+        assert!(!completed_restore_for_bundle(
+            &json!({"operations": [
+                {"kind": "restore", "state": "INTERRUPTED", "detail_json": {"bundle_id": "wanted"}},
+                completed,
+            ]}),
+            "wanted"
+        ));
+    }
 
     #[test]
     fn a_restore_must_finalize_before_launch_can_continue() {

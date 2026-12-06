@@ -1,0 +1,66 @@
+diff --git a/addons/input-interposer/input_interposer.c b/addons/input-interposer/input_interposer.c
+--- a/addons/input-interposer/input_interposer.c
++++ b/addons/input-interposer/input_interposer.c
+@@ -957,6 +957,8 @@ int fstat(int fd, struct stat *buf) {
+     return real_fstat(fd, buf);
+ }
+ 
++static inline int is_interposed_path(const char *pathname);
++
+ int stat(const char *pathname, struct stat *buf) {
+     if (!real_stat) {
+         if (load_real_func((void *)&real_stat, "stat") < 0) {
+@@ -965,17 +967,12 @@ int stat(const char *pathname, struct stat *buf) {
+         }
+     }
+ 
+-    if (pathname) {
+-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
+-            if (strcmp(pathname, interposers[i].open_dev_name) == 0) {
+-                memset(buf, 0, sizeof(struct stat));
+-                fill_fake_stat(pathname, buf);
+-                
+-                sji_log_debug("Intercepted stat for %s, returning fake rdev %d:%d", 
+-                    pathname, major(buf->st_rdev), minor(buf->st_rdev));
+-                return 0;
+-            }
+-        }
++    if (is_interposed_path(pathname)) {
++        memset(buf, 0, sizeof(struct stat));
++        fill_fake_stat(pathname, buf);
++        sji_log_debug("Intercepted stat for %s, returning fake rdev %d:%d",
++            pathname, major(buf->st_rdev), minor(buf->st_rdev));
++        return 0;
+     }
+     return real_stat(pathname, buf);
+ }
+@@ -988,23 +985,16 @@ int lstat(const char *pathname, struct stat *buf) {
+         }
+     }
+ 
+-    if (pathname) {
+-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
+-            if (strcmp(pathname, interposers[i].open_dev_name) == 0) {
+-                memset(buf, 0, sizeof(struct stat));
+-                fill_fake_stat(pathname, buf);
+-                
+-                sji_log_debug("Intercepted lstat for %s, returning fake rdev %d:%d", 
+-                    pathname, major(buf->st_rdev), minor(buf->st_rdev));
+-                return 0;
+-            }
+-        }
++    if (is_interposed_path(pathname)) {
++        memset(buf, 0, sizeof(struct stat));
++        fill_fake_stat(pathname, buf);
++        sji_log_debug("Intercepted lstat for %s, returning fake rdev %d:%d",
++            pathname, major(buf->st_rdev), minor(buf->st_rdev));
++        return 0;
+     }
+     return real_lstat(pathname, buf);
+ }
+ 
+-/* inline: only the glibc-specific wrappers below call it, so musl builds would
+- * otherwise warn about an unused static. */
+ static inline int is_interposed_path(const char *pathname) {
+     if (!pathname) return 0;
+     for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {

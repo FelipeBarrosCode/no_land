@@ -64,7 +64,7 @@ def health(user, binary):
 
 def ready(value, identity):
     return (value.get("instance_id") == identity
-            and value.get("agent_api_version") == 22
+            and value.get("agent_api_version") == 23
             and value.get("storage_mode") == "docker-on-demand"
             and value.get("pre_upload_sync_required") is True
             and value.get("scoped_restore_supported") is True)
