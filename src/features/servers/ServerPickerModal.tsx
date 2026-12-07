@@ -446,6 +446,11 @@ export function ServerPickerModal({
             </Button>
           </div>
         )}
+        {!dockerMarket && (
+          <p className="mb-3 text-sm text-[#ffd78a]">
+            {translateSource("KVM performance may be lower or vary because some hardware resources are shared with other renters on the same machine.")}
+          </p>
+        )}
         <div className="mb-3 rounded border border-[#3e4270] p-3">
           <label className="flex min-w-0 flex-col justify-end">
             <span className="block pb-1 text-[1.2rem] leading-none text-[#b4c8de]">
