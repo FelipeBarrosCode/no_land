@@ -19,7 +19,6 @@ import { useFeedbackStore } from "../feedback/feedbackStore";
 import { MIN_STORAGE_GB, storageAllocationLimit, isValidStorageAllocation } from "../../lib/storageAllocation";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 import { invokeSafe } from "../../lib/tauri";
-import { FeedbackProgramModal } from "../feedback/FeedbackProgramModal";
 import { dockerRentalError, useDockerStorageQuote, useDockerTestOffers } from "./useDockerTestOffers";
 
 interface Props {
@@ -200,12 +199,9 @@ export function ServerPickerModal({
   const submission = useRef(false);
   const [rentalError, setRentalError] = useState<string | null>(null);
   const [reviewOffer, setReviewOffer] = useState<OfferCandidate | null>(null);
-  const [reviewFeedback, setReviewFeedback] = useState(false);
   const retryFeedbackReads = useFeedbackStore((state) => state.retryReads);
-  const enrollment = useFeedbackStore((state) => state.status.rentalEnrollment);
   const docker = useDockerTestOffers(open && market === "docker", serverPreferences, !!selection || submitting || !!pendingCountry);
   const dockerMarket = docker.available && market === "docker";
-  const enrollmentBlocked = !dockerMarket && (enrollment === "required" || enrollment === "pending" || enrollment === "unavailable");
   const offers = useMemo(() => dockerMarket
     ? (docker.market?.offers ?? []).map(({ offer, hourlyMicrousd }) => ({ ...offer, hourlyPrice: hourlyMicrousd / 1_000_000 }))
     : kvmOffers, [docker.market, dockerMarket, kvmOffers]);
@@ -315,7 +311,7 @@ export function ServerPickerModal({
   const quoteReady = !dockerSelection || dockerQuote?.storageGb === Number(storageInput);
 
   async function confirmProvisioning() {
-    if (busy || countryUpdate.current || submission.current || reviewFeedback || enrollmentBlocked || !pendingOffer || !storageValid || !quoteReady) return;
+    if (busy || countryUpdate.current || submission.current || !pendingOffer || !storageValid || !quoteReady) return;
     const effectiveStorage = Number(storageInputRef.current);
     if (!isValidStorageAllocation(storageInputRef.current, maxStorageGb, minStorageGb)
       || (dockerSelection && dockerQuote?.storageGb !== effectiveStorage)) return;
@@ -346,7 +342,6 @@ export function ServerPickerModal({
   useEffect(() => {
     if (!open) {
       setReviewOffer(null);
-      setReviewFeedback(false);
       setSelection(null);
       setRentalError(null);
     }
@@ -354,7 +349,7 @@ export function ServerPickerModal({
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape" && open && !reviewOffer && !reviewFeedback && !submission.current) {
+      if (event.key === "Escape" && open && !reviewOffer && !submission.current) {
         if (selection) setSelection(null);
         else onClose();
       }
@@ -362,7 +357,7 @@ export function ServerPickerModal({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose, reviewOffer, reviewFeedback, selection]);
+  }, [open, onClose, reviewOffer, selection]);
 
 
   if (!open) {
@@ -446,9 +441,9 @@ export function ServerPickerModal({
             </Button>
           </div>
         )}
-        {!dockerMarket && (
+        {dockerMarket && (
           <p className="mb-3 text-sm text-[#ffd78a]">
-            {translateSource("KVM performance may be lower or vary because some hardware resources are shared with other renters on the same machine.")}
+            {translateSource("Docker performance may be lower or vary because some hardware resources are shared with other renters on the same machine.")}
           </p>
         )}
         <div className="mb-3 rounded border border-[#3e4270] p-3">
@@ -842,7 +837,6 @@ export function ServerPickerModal({
         {reviewOffer && feedbackMachineId(reviewOffer.machineId) && (
           <MachineReviewsModal machineId={feedbackMachineId(reviewOffer.machineId)!} offer={reviewOffer} onClose={() => setReviewOffer(null)} />
         )}
-        {reviewFeedback && <FeedbackProgramModal onClose={() => setReviewFeedback(false)} />}
         {selection && pendingOffer && (
           <ModalFrame
             panelClassName="glass-panel pixel-frame max-w-md"
@@ -900,10 +894,6 @@ export function ServerPickerModal({
               {dockerSelection && <p className="mt-2 text-sm text-[#b4c8de]">{translate("offers.rental.quotedStorage")}</p>}
               {dockerPricing.loading && <p role="status" className="mt-2 text-sm text-[#9ec4df]">{translate("offers.rental.repricing")}</p>}
               {dockerPricing.error && <p role="alert" className="mt-2 break-words text-sm text-[#ffd78a]">{dockerPricing.error}</p>}
-              {enrollmentBlocked && <div role="status" className="mt-4 space-y-2 text-[#ffd78a]">
-                <p>{enrollment === "unavailable" ? translate("feedback.program.unverified") : translate("feedback.program.rentalRequired")}</p>
-                <Button variant="ghost" onClick={() => setReviewFeedback(true)}>{translate("feedback.program.review")}</Button>
-              </div>}
               <div className="mt-5 flex justify-end gap-2">
                 <Button variant="ghost" disabled={submitting} onClick={() => setSelection(null)}>
                   {translate("generated.19766ed6ccb2f4a3")}
@@ -911,7 +901,7 @@ export function ServerPickerModal({
                 <Button
                   variant="secondary"
                   loading={submitting}
-                  disabled={busy || !!pendingCountry || !storageValid || !quoteReady || enrollmentBlocked || reviewFeedback}
+                  disabled={busy || !!pendingCountry || !storageValid || !quoteReady}
                   loadingText={translate("generated.091881c9b995c77e")}
                   onClick={() => void confirmProvisioning()}
                 >

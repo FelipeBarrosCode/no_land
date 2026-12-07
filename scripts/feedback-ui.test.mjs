@@ -451,7 +451,7 @@ test('after onboarding the reminder is nonmodal and stays dismissed across statu
     assert.equal(entry.text().includes('Review program'), onboardingComplete);
     props.onboardingComplete = true;
     entry.render();
-    assert.match(entry.text(), /Accept the current Feedback Program terms/);
+    assert.match(entry.text(), /Joining the Feedback Program is optional/);
     assert.ok(!entry.nodes().some((node) => node.type === ProgramDialog));
     entry.button('Not now').props.onClick();
     entry.render();
@@ -460,7 +460,7 @@ test('after onboarding the reminder is nonmodal and stays dismissed across statu
     state.status = status;
     entry.render();
     assert.doesNotMatch(entry.text(), /Review program/);
-    assert.match(entry.text(), /Required for new rentals/);
+    assert.doesNotMatch(entry.text(), /Required for new rentals/);
     entry.nodes().find((node) => node.props['aria-expanded'] === false).props.onClick();
     entry.render();
     assert.ok(entry.nodes().some((node) => node.type === ProgramDialog));

@@ -233,30 +233,6 @@ impl FeedbackProgramService {
         });
     }
 
-    /// Check at the new-rental side effect boundary, not on existing instance actions.
-    pub async fn require_rental_enrollment(
-        &self,
-        context: &AppContext,
-        execution_backend: ExecutionBackend,
-    ) -> AppResult<()> {
-        // Docker rentals are temporarily exempt; collection still requires consent.
-        if execution_backend == ExecutionBackend::Docker {
-            return Ok(());
-        }
-        match self.rental_enrollment(context).await {
-            RentalEnrollment::Ready => Ok(()),
-            RentalEnrollment::Required => Err(AppError::InvalidInput(
-                "Accept the current Feedback Program terms before starting a new rental. Open Feedback Program to review them.".into(),
-            )),
-            RentalEnrollment::Pending => Err(AppError::InvalidInput(
-                "A Feedback Program change is pending. Open Feedback Program before starting a new rental.".into(),
-            )),
-            RentalEnrollment::Unavailable => Err(AppError::InvalidInput(
-                "Feedback Program enrollment could not be verified. Check local app storage and unlock the system credential store before starting a new rental.".into(),
-            )),
-        }
-    }
-
     async fn rental_enrollment(&self, context: &AppContext) -> RentalEnrollment {
         self.check_rental_enrollment(context, rental_credentials_readable)
             .await
@@ -2978,7 +2954,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rental_gate_checks_durable_state_and_credentials_without_the_collector_or_api() {
+    async fn enrollment_checks_durable_state_and_credentials_without_the_collector_or_api() {
         use crate::services::{app_config::AppConfig, state_store::JsonStateStore};
         use std::sync::Arc;
 

@@ -555,10 +555,6 @@ pub(crate) async fn rent(
             state.ssh.key_name.clone(),
         )
     };
-    context
-        .feedback
-        .require_rental_enrollment(context, ExecutionBackend::Docker)
-        .await?;
     context.cancel_requested.store(false, Ordering::SeqCst);
     let vast = api(context, &key);
 

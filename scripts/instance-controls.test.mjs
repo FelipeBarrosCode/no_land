@@ -246,17 +246,14 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   await new Promise(setImmediate);
   assert.deepEqual(selectedCountries, ['IS']);
   button(render(), review).onClick();
-  assert.equal(button(render(), approve).disabled, true);
-  button(render(), approve).onClick();
-  assert.equal(calls.length, 0);
-  button(render(), 'feedback.program.review').onClick();
-  find(render(), (node) => node?.type === 'feedback-dialog').props.onClose();
-  enrollment = 'ready';
+  for (const status of ['required', 'pending', 'unavailable']) {
+    enrollment = status;
+    assert.equal(button(render(), approve).disabled, false, `KVM does not require feedback enrollment: ${status}`);
+  }
   button(render(), approve).onClick();
   await new Promise(setImmediate);
   assert.deepEqual(calls, [{ key: 'vast:kvm:42:on-demand', disk: 100 }]);
 
-  enrollment = 'required';
   button(render(), 'runtime.docker').onClick();
   assert.ok(badge(render(), 'runtime.docker'));
   assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'BR'));

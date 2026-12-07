@@ -13,8 +13,8 @@ export function FeedbackProgramEntry({ onboardingComplete }: { onboardingComplet
   const warning = useFeedbackStore((s) => s.warning);
   const setWarning = useFeedbackStore((s) => s.setWarning);
   const pending = status.pendingControlAction !== null || status.enrollmentStatus === "pending" || status.receiptStatus === "pending";
-  const required = status.rentalEnrollment === "required";
-  const showPrompt = onboardingComplete && (required || status.rentalEnrollment === "pending") && !dismissed;
+  const showPrompt = onboardingComplete && status.configured && status.supported &&
+    status.rentalEnrollment === "required" && !dismissed;
   const openProgram = () => {
     if (onboardingComplete) setDismissed(true);
     setOpen(true);
@@ -49,11 +49,10 @@ export function FeedbackProgramEntry({ onboardingComplete }: { onboardingComplet
       <div className="mx-auto max-w-7xl">
         <Button variant="ghost" className="max-w-full text-xs" aria-haspopup="dialog" aria-expanded={open} onClick={openProgram}>{translate("feedback.program")}
           <span className="ml-2 text-xs normal-case">{pending ? translate("feedback.pending") :
-            required && onboardingComplete ? translate("feedback.program.requiredBadge") :
             status.enabled ? translate("feedback.on") : translate("feedback.off")}</span>
         </Button>
         {showPrompt && <div className="mt-2 flex flex-wrap items-center gap-2 rounded border border-[#ffd78a] p-2 text-[#ffd78a]">
-          <p role="status" className="min-w-0 flex-1">{translate("feedback.program.rentalRequired")}</p>
+          <p role="status" className="min-w-0 flex-1">{translate("feedback.program.participationOptional")}</p>
           <Button variant="secondary" aria-haspopup="dialog" onClick={openProgram}>{translate("feedback.program.review")}</Button>
           <Button variant="ghost" onClick={() => setDismissed(true)}>{translate("feedback.program.notNow")}</Button>
         </div>}
