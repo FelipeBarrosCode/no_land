@@ -8,6 +8,7 @@ pub(crate) fn restore_roots(
     manifest: &BundleManifest,
 ) -> Result<LogicalRootMap> {
     let mut scope = Scope::known(agent, &manifest.app.app_id, manifest.mode)?;
+    scope.path_exclusions = agent.db.effective_path_exclusions(&manifest.app.app_id)?;
     let session = agent.config.docker_session.as_ref().expect("Docker scope");
     let runtime_import = legacy_runtime_import_root(session, manifest)?;
     if let Some(root) = &runtime_import {
@@ -85,9 +86,7 @@ pub(crate) fn restore_roots(
                 ))
             })?;
         validate_root(agent, session, &app_root)?;
-        if path == app_root
-            || (runtime_import.is_none() && !scope.include(agent, &manifest.app.app_id, &path)?)
-        {
+        if path == app_root || (runtime_import.is_none() && !scope.include(agent, &path, true)) {
             return Err(StateError::UnsafePath(format!(
                 "Invalid app-specific download destination: {}",
                 path.display(),

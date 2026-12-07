@@ -5,6 +5,7 @@ import { ModalFrame } from "./ModalFrame";
 import { translateSource, useLocalization, translate } from "../../lib/i18n";
 import { getProvisioningModalEstimate } from "../../lib/provisioningEstimates";
 import { secondsSinceDeletionProgress } from "../../lib/storageDeletionProgress";
+import type { StorageDeletionProgress } from "../../lib/types";
 
 export type BlockingLoaderMode = "indeterminate" | "determinate";
 
@@ -24,6 +25,7 @@ export interface BlockingActionState {
   storageOperationIds?: string[];
   stage?: string | null;
   deletionPlan?: { instanceId: number; planId: string; target: "cloud" | "remote_pc" };
+  deletionProgress?: StorageDeletionProgress;
   lastProgressAt?: string | null;
 }
 

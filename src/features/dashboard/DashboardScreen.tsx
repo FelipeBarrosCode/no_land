@@ -1149,7 +1149,6 @@ export function DashboardScreen({
         onClose={() => setSyncInstanceId(null)}
         onLoadObjects={onListSyncableStorageObjects}
         onConfirmSync={handleSyncSelection}
-        allowDeletion={rentedInstances.find((instance) => instance.instanceId === syncInstanceId)?.executionBackend !== "docker"}
       />
 
       <SharedStorageExportModal

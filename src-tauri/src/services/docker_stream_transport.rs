@@ -16,9 +16,10 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use noland_network_contracts::docker_stream::{
-    DockerRelaySnapshot, DockerRelayState, DOCKER_GAMESTREAM_PACKET_CEILING,
-    DOCKER_RELAY_DIAGNOSTICS_FILE, DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES,
-    DOCKER_RELAY_DIAGNOSTICS_VERSION, DOCKER_REQUIRED_DATAGRAM_CAPACITY,
+    DockerRelayFailure, DockerRelayRoute, DockerRelaySnapshot, DockerRelayState,
+    DOCKER_GAMESTREAM_PACKET_CEILING, DOCKER_RELAY_DIAGNOSTICS_FILE,
+    DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES, DOCKER_RELAY_DIAGNOSTICS_VERSION,
+    DOCKER_REQUIRED_DATAGRAM_CAPACITY,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
@@ -33,8 +34,12 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{app_context::AppContext, remote_exec::RemoteExec};
+use super::{
+    app_context::AppContext, cloudflare_turn::GeneratedTurnCredentials, remote_exec::RemoteExec,
+};
 use crate::errors::{AppError, AppResult};
+
+pub(crate) use super::docker_provisioning::artifacts::desktop_turn_supported;
 
 const HELPER: &str = include_str!("../../../streaming-images/vast-docker/start-relay.py");
 const START_TIMEOUT: Duration = Duration::from_secs(45);
@@ -142,6 +147,7 @@ pub struct RelaySession {
     pub instance_id: u64,
     /// Use this address with Sunshine's default GameStream ports (not 47990).
     pub loopback: Ipv4Addr,
+    pub route: DockerRelayRoute,
     control: Control,
 }
 impl RelaySession {
@@ -216,6 +222,27 @@ pub async fn start(
     endpoint_host: &str,
     mapped_udp_port: u16,
 ) -> AppResult<RelaySession> {
+    start_on_route(
+        context,
+        remote,
+        known_hosts,
+        instance_id,
+        endpoint_host,
+        mapped_udp_port,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn start_on_route(
+    context: &AppContext,
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    endpoint_host: &str,
+    mapped_udp_port: u16,
+    turn: Option<GeneratedTurnCredentials>,
+) -> AppResult<RelaySession> {
     if instance_id == 0 || endpoint_host.is_empty() || mapped_udp_port == 0 {
         return Err(failure(
             "An instance and explicit relay UDP endpoint are required",
@@ -261,6 +288,11 @@ pub async fn start(
     let cancelled = context.cancel_requested.clone();
     let context_alive = Arc::downgrade(&context.state);
     let generation = control.generation;
+    let route = if turn.is_some() {
+        DockerRelayRoute::CloudflareTurn
+    } else {
+        DockerRelayRoute::Direct
+    };
     let owner = slot.clone();
     tokio::spawn(async move {
         let mut resources = Resources {
@@ -286,8 +318,14 @@ pub async fn start(
         tokio::pin!(interrupted);
         let started = tokio::select! {
             _ = &mut interrupted => Err(AppError::Cancelled),
-            result = timeout(START_TIMEOUT, launch(&remote, &known_hosts, instance_id, &host, mapped_udp_port, &mut resources)) => {
-                result.unwrap_or_else(|_| Err(failure("Relay startup timed out; a compatible desktop helper with diagnostics v1 and a reachable pinned QUIC peer are required")))
+            result = timeout(START_TIMEOUT, launch(&remote, &known_hosts, instance_id, &host, mapped_udp_port, turn, &mut resources)) => {
+                result.unwrap_or_else(|_| {
+                    if resources.local.is_some() {
+                        Err(AppError::DockerRelayUnavailable("The Docker QUIC relay did not become reachable".into()))
+                    } else {
+                        Err(failure("The pinned Docker relay could not start over SSH before the deadline"))
+                    }
+                })
             }
         };
         let running = started.is_ok();
@@ -314,6 +352,7 @@ pub async fn start(
     Ok(RelaySession {
         instance_id,
         loopback,
+        route,
         control,
     })
 }
@@ -478,8 +517,13 @@ impl Resources {
             .as_ref()
             .and_then(|state| state.lock().issue);
         if let Some(mut local) = self.local.take() {
-            let _ = local.start_kill();
-            let _ = timeout(Duration::from_secs(1), local.wait()).await;
+            let graceful = local.stdin.is_some();
+            // Close the lease before waiting so the helper can deallocate TURN.
+            drop(local.stdin.take());
+            if !graceful || timeout(Duration::from_secs(3), local.wait()).await.is_err() {
+                let _ = local.start_kill();
+                let _ = timeout(Duration::from_secs(1), local.wait()).await;
+            }
         }
         if let Some(mut ssh) = self.ssh.take() {
             // EOF asks the remote supervisor to reap its child and unlink keys.
@@ -647,6 +691,7 @@ async fn launch(
     instance: u64,
     host: &str,
     port: u16,
+    turn: Option<GeneratedTurnCredentials>,
     resources: &mut Resources,
 ) -> AppResult<Ipv4Addr> {
     // The remote supervisor binds IPv4; avoid choosing an unusable AAAA mapping.
@@ -719,18 +764,78 @@ async fn launch(
         .arg(endpoint.to_string())
         .arg("--moonlight-loopback")
         .arg(ip.to_string())
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    let route = if turn.is_some() {
+        local.arg("--turn-stdin").stdin(Stdio::piped());
+        DockerRelayRoute::CloudflareTurn
+    } else {
+        local.stdin(Stdio::null());
+        DockerRelayRoute::Direct
+    };
     resources.local = Some(
         local
             .spawn()
             .map_err(|_| failure("Unable to execute native desktop relay artifact"))?,
     );
+    if let Some(turn) = turn {
+        let url = turn
+            .urls
+            .first()
+            .ok_or_else(|| failure("Cloudflare did not provide a UDP TURN endpoint"))?;
+        let mut credentials = serde_json::to_vec(&serde_json::json!({
+            "url": url, "username": turn.username, "credential": turn.credential, "expires_at": turn.expires_at
+        })).map_err(|_| failure("Unable to prepare the TURN credential handoff"))?;
+        credentials.push(b'\n');
+        if credentials.len() > 8192 {
+            return Err(failure(
+                "Cloudflare TURN credential handoff exceeded its size limit",
+            ));
+        }
+        if resources
+            .local
+            .as_mut()
+            .and_then(|child| child.stdin.as_mut())
+            .ok_or_else(|| failure("Desktop helper has no TURN credential input"))?
+            .write_all(&credentials)
+            .await
+            .is_err()
+        {
+            return Err(failure("Desktop helper rejected TURN setup; select a verified TURN-capable desktop artifact"));
+        }
+    }
     loop {
         resources.refresh_diagnostics().await?;
-        resources.children_alive()?;
+        if let Err(error) = resources.children_alive() {
+            let _ = resources.refresh_diagnostics().await;
+            let reason = resources.diagnostics.as_ref().and_then(|state| {
+                state
+                    .lock()
+                    .sample
+                    .as_ref()
+                    .and_then(|(snapshot, _)| snapshot.failure)
+            });
+            if route == DockerRelayRoute::Direct {
+                return match reason {
+                    Some(
+                        DockerRelayFailure::QuicSetupFailed
+                        | DockerRelayFailure::DatagramsUnavailable
+                        | DockerRelayFailure::CapacityBelowBudget,
+                    ) => Err(AppError::DockerRelayUnavailable(
+                        "Direct Docker QUIC could not establish a usable connection".into(),
+                    )),
+                    _ => Err(error),
+                };
+            }
+            return Err(AppError::DockerRelayUnavailable(match reason {
+                Some(DockerRelayFailure::TurnAllocationFailed) => "Cloudflare TURN allocation failed",
+                Some(DockerRelayFailure::TurnTransportFailed) => "Cloudflare TURN UDP forwarding failed",
+                Some(DockerRelayFailure::QuicSetupFailed) => "Docker QUIC authentication or handshake failed over TURN",
+                Some(DockerRelayFailure::DatagramsUnavailable | DockerRelayFailure::CapacityBelowBudget) => "Docker QUIC over TURN did not meet the required datagram capacity",
+                _ => "Docker relay exited during TURN startup; check the verified desktop artifact, TURN service and rental UDP mapping",
+            }.into()));
+        }
         resources.heartbeat().await?;
         let mut ready = resources.diagnostics.as_ref().is_some_and(|state| {
             state
@@ -739,6 +844,7 @@ async fn launch(
                 .as_ref()
                 .is_some_and(|(snapshot, received)| {
                     snapshot.state == DockerRelayState::Active
+                        && snapshot.route == route
                         && received.elapsed() < DIAGNOSTICS_STALE_AFTER
                 })
         });
@@ -827,6 +933,7 @@ mod tests {
         let instance = u64::MAX;
         *slot(instance).current.lock() = Some(current);
         let stale = RelaySession {
+            route: DockerRelayRoute::Direct,
             instance_id: instance,
             loopback: Ipv4Addr::LOCALHOST,
             control: old,

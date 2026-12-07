@@ -42,6 +42,26 @@ class LaunchLibraryBridgeTests(unittest.TestCase):
             self.request("RetryOperation")
         self.assertEqual(self.calls, ["GetHealth", "GetOperationStatus"])
 
+    def test_deletion_bridge_accepts_only_cloud_and_requires_confirmation_to_start(self):
+        def call(method, **params):
+            return dispatch(self.agent, {"id": "test", "method": method, "params": params}, "agent")
+
+        for method in ("PrepareDeletion", "StartDeletion"):
+            with self.subTest(method=method):
+                self.calls.clear()
+                with self.assertRaisesRegex(RuntimeError, "Only cloud backup deletion"):
+                    call(method, target="remote_pc", confirmed=True)
+                self.assertEqual(self.calls, ["GetHealth"])
+        self.calls.clear()
+        call("PrepareDeletion", target="cloud")
+        self.assertEqual(self.calls, ["GetHealth", "PrepareDeletion"])
+        self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "confirmed preview"):
+            call("StartDeletion", target="cloud")
+        self.assertEqual(self.calls, ["GetHealth"])
+        call("StartDeletion", target="cloud", confirmed=True)
+        self.assertEqual(self.calls[-2:], ["GetHealth", "StartDeletion"])
+
 
 if __name__ == "__main__":
     unittest.main()

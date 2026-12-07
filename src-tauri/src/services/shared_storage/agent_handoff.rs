@@ -708,6 +708,42 @@ pub(super) async fn wait_for_agent_operation(
     timeout: Duration,
     initial_status: Option<serde_json::Value>,
 ) -> AppResult<serde_json::Value> {
+    wait_for_agent_operation_with(
+        context,
+        instance_id,
+        operation_id,
+        kind,
+        app_id,
+        bundle_id,
+        timeout,
+        initial_status,
+        |id| async move {
+            call_agent_raw(
+                remote,
+                "GetOperationStatus",
+                json!({"operation_id": id, "projection": "progress"}),
+            )
+            .await
+        },
+    )
+    .await
+}
+
+pub(super) async fn wait_for_agent_operation_with<F, Fut>(
+    context: &AppContext,
+    instance_id: u64,
+    operation_id: &str,
+    kind: &str,
+    app_id: Option<&str>,
+    bundle_id: Option<&str>,
+    timeout: Duration,
+    initial_status: Option<serde_json::Value>,
+    fetch_status: F,
+) -> AppResult<serde_json::Value>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<serde_json::Value>>,
+{
     context
         .retain_agent_operation(ActiveAgentOperation {
             instance_id,
@@ -719,14 +755,7 @@ pub(super) async fn wait_for_agent_operation(
         operation_id,
         timeout,
         initial_status,
-        |id| async move {
-            call_agent_raw(
-                remote,
-                "GetOperationStatus",
-                json!({"operation_id": id, "projection": "progress"}),
-            )
-            .await
-        },
+        fetch_status,
         |status| emit_operation_progress(context, instance_id, kind, operation_id, status),
     )
     .await;

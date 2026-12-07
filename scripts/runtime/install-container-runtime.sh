@@ -10,6 +10,7 @@ source_sha=${2:?Source archive digest required}
 source_root=$(cd "$(dirname "$0")/../.." && pwd)
 runtime=/opt/noland/runtime
 proot=/opt/noland/tools/proot-next/proot
+proot_audit=/opt/noland/tools/proot-next/proot-audit
 
 python3 - "$instance" "$runtime" <<'PY'
 import json,os,pwd,stat,sys
@@ -48,9 +49,13 @@ export CARGO_HOME="$build_root/cargo" RUSTUP_HOME="$build_root/rustup"
 export CARGO_TARGET_DIR="$build_root/target"
 build_companion=true
 if [[ -f /usr/local/bin/noland-runtime && ! -L /usr/local/bin/noland-runtime &&
+      -f "$proot_audit" && ! -L "$proot_audit" &&
       $(stat -c '%u' /usr/local/bin/noland-runtime) = 0 &&
+      $(stat -c '%u' "$proot_audit") = 0 &&
       -z $(find /usr/local/bin/noland-runtime -maxdepth 0 -perm /022 -print) &&
+      -z $(find "$proot_audit" -maxdepth 0 -perm /022 -print) &&
       $(cat "$runtime/companion-source.sha256" 2>/dev/null || true) = "$source_sha" &&
+      $(sha256sum "$proot_audit" | cut -d' ' -f1) = "$(cat "$runtime/companion-proot-audit.sha256" 2>/dev/null || true)" &&
       $(sha256sum /usr/local/bin/noland-runtime | cut -d' ' -f1) = "$(cat "$runtime/companion-binary.sha256" 2>/dev/null || true)" ]]; then
   build_companion=false
 fi
@@ -74,7 +79,20 @@ if [[ ! -f "$toolchain/source.sha256" ]]; then
 fi
 export PATH="$toolchain/bin:$PATH"
 [[ $(rustc --version) == "rustc $rust_version "* ]]
+# The desktop emits deterministic archive timestamps. Cargo's cached dep-info
+# uses mtimes, so refresh the reviewed inputs before sharing the build cache.
+find "$source_root/runtime-agent" "$source_root/runtime-contracts" \
+  "$source_root/runtime-images" -type f -exec touch -- {} +
 nice -n 10 cargo build --locked --release --jobs 2 --manifest-path "$source_root/runtime-agent/Cargo.toml"
+proot_commit=1a771365622d8596bc74406b793572ee8eeaee88
+proot_src_sha=dfee23197c6e3a110a85ffe114d8b6a7e694241b282cfddf0a9ea460fa5bc99e
+curl --fail --location --proto '=https' --proto-redir '=https' --max-time 120 \
+  "https://codeload.github.com/selkies-project/proot-next/tar.gz/$proot_commit" -o "$work/proot-src.tar.gz"
+printf '%s  %s\n' "$proot_src_sha" "$work/proot-src.tar.gz" | sha256sum --check --status
+tar -xzf "$work/proot-src.tar.gz" --no-same-owner -C "$work"
+proot_source="$work/proot-next-$proot_commit"
+patch --batch --fuzz=0 -d "$proot_source" -p1 < "$source_root/scripts/runtime/proot-storage-journal.patch"
+nice -n 10 cargo build --locked --release --jobs 2 --manifest-path "$proot_source/Cargo.toml"
 fi
 
 # Development image built on this rental. Inventory records the resolved package
@@ -157,6 +175,14 @@ meta=json.loads(m.read_private(m.ROOT/'manifest.json'))
 m.ensure_runtime_session_descriptor(pwd.getpwnam('noland-stream'),meta)
 PY
 if [[ "$build_companion" = true ]]; then
+for dir in /opt/noland/tools /opt/noland/tools/proot-next; do
+  [[ -d "$dir" && ! -L "$dir" && $(stat -c '%u' "$dir") = 0 &&
+        -z $(find "$dir" -maxdepth 0 -perm /022 -print) ]]
+done
+audit_stage=$(mktemp "${proot_audit}.XXXXXXXX")
+install -o root -g root -m 555 "$CARGO_TARGET_DIR/release/proot" "$audit_stage"
+mv -fT "$audit_stage" "$proot_audit"
+sha256sum "$proot_audit" | cut -d' ' -f1 > "$runtime/companion-proot-audit.sha256"
 if [[ -e /usr/local/bin/noland-runtime ]]; then
   [[ -f /usr/local/bin/noland-runtime && ! -L /usr/local/bin/noland-runtime ]]
   [[ $(stat -c '%u' /usr/local/bin/noland-runtime) = 0 ]]

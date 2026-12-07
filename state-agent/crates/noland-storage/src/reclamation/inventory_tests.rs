@@ -326,7 +326,14 @@ async fn convergence_keeps_two_fresh_inventories_and_rejects_authenticated_repla
     *storage.rewrite_inventory.lock().unwrap() = Some((2, manifest_rewrite(&master, &changed)));
     let error = tokio::time::timeout(
         Duration::from_secs(5),
-        converge_application(&storage, &master, &replacement, operation, "fixture"),
+        converge_application(
+            &storage,
+            &master,
+            &replacement,
+            operation,
+            "fixture",
+            BackupRetention::ReplaceAncestors,
+        ),
     )
     .await
     .unwrap()

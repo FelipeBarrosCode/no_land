@@ -814,16 +814,25 @@ pub async fn run_backup(
     operation_id: Option<Uuid>,
 ) -> Result<BundleManifest> {
     let id = operation_id.unwrap_or_else(Uuid::new_v4);
+    let before = provider.operation_metrics();
+    let metadata_before = provider.metadata_read_metrics();
     let scoped_snapshot =
         if agent.config.docker_session.is_some() || crate::hosted::is_hosted(app_id) {
-            Some(crate::docker_upload::prepare_upload(
-                agent, app_id, mode, id,
-            )?)
+            Some(
+                crate::docker_upload::prepare_upload(
+                    agent,
+                    app_id,
+                    mode,
+                    performance,
+                    provider,
+                    master,
+                    id,
+                )
+                .await?,
+            )
         } else {
             None
         };
-    let before = provider.operation_metrics();
-    let metadata_before = provider.metadata_read_metrics();
     let mut network = agent
         .db
         .get_operation(id)?
@@ -892,6 +901,19 @@ pub async fn run_backup(
         crate::operation_diagnostics::complete_after_repository_release(agent, id)?;
     }
     result
+}
+
+pub(crate) fn docker_capture_workers(
+    agent: &StateAgent,
+    mode: BackupPerformanceMode,
+) -> Result<usize> {
+    let budget = preparation::Budget::detect(agent, mode)?;
+    let max = if agent.has_latency_sensitive_sessions()? {
+        2
+    } else {
+        8
+    };
+    Ok(budget.hashing.clamp(1, max))
 }
 
 async fn run_backup_inner(
@@ -1575,6 +1597,7 @@ async fn run_backup_inner(
                         &parent_manifest,
                         op_id,
                         &crate::repository::owner(agent, master)?,
+                        noland_storage::BackupRetention::ReplaceAncestors,
                     )
                     .await?;
                     report.finish();
@@ -2250,6 +2273,7 @@ async fn finish_prepared_backup(
             &manifest,
             op_id,
             &crate::repository::owner(agent, master)?,
+            noland_storage::BackupRetention::ReplaceAncestors,
         )
         .await;
         crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);

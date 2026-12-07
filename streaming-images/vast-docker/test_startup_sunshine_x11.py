@@ -29,6 +29,56 @@ class StartupTests(unittest.TestCase):
         self.patch.start()
         self.addCleanup(self.patch.stop)
 
+    def test_sunshine_overrides_round_trip_and_keep_provisioning_identity(self):
+        base = startup.shared_config(encoded('nvenc_preset = 3\nfec_percentage = 25'))
+        patch_values = startup.sunshine_settings_patch({'nvenc_preset': 5, 'fec_percentage': '0'})
+        changed = startup.render_sunshine_settings(base, patch_values)
+        self.assertEqual(startup.split_sunshine_settings(changed), (base, patch_values))
+        self.assertEqual(startup.render_sunshine_settings(base, {}), base)
+        self.assertEqual(startup.render_sunshine_settings(base, {'nvenc_preset': '3'}), base)
+        for forbidden in ({'bind_address': '0.0.0.0'}, {'nvenc_preset': True},
+                          {'nvenc_preset': '2\nbind_address = 0.0.0.0'},
+                          {'fec_percentage': 101}):
+            with self.assertRaisesRegex(startup.Failure, 'invalid_sunshine_settings'):
+                startup.sunshine_settings_patch(forbidden)
+        with self.assertRaisesRegex(startup.Failure, 'configuration_changed'):
+            startup.split_sunshine_settings(changed.replace('"3"', '"3","port":"47989"'))
+
+    def test_sunshine_settings_failed_verification_restores_original_config(self):
+        original = startup.shared_config(encoded('nvenc_preset = 3\nfec_percentage = 25'))
+        original += startup.fixed_config()
+        path = self.root / 'sunshine.conf'
+        path.write_text(original)
+        user = SimpleNamespace(pw_gid=4242)
+        with patch.object(startup, 'read_private', side_effect=lambda value: value.read_text()), \
+             patch.object(startup, 'replace_private', side_effect=lambda target, value, _: target.write_text(value)), \
+             patch.object(startup, 'control_supervisor', return_value=(['supervisorctl'], {}, {})), \
+             patch.object(startup, 'control_health', return_value=123), \
+             patch.object(startup, 'control_restore_selection'), \
+             patch.object(startup, 'control_idle'), \
+             patch.object(startup, 'command') as command, \
+             patch.object(startup, 'sunshine_api_settings', return_value={'nvenc_preset': '3', 'fec_percentage': '25'}):
+            with self.assertRaisesRegex(startup.Failure, 'sunshine_settings_rolled_back'):
+                startup.control_sunshine_settings('sunshine-save', {'settings': {'nvenc_preset': 5}}, user, {})
+        self.assertEqual(path.read_text(), original)
+        self.assertEqual(command.call_count, 2)
+
+    def test_sunshine_settings_api_reads_only_the_loopback_allowlist(self):
+        with patch('http.client.HTTPSConnection') as https:
+            connection = https.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"status":true,"nvenc_preset":"3","fec_percentage":"25","secret":"not returned"}'
+            actual = startup.sunshine_api_settings({'username': 'fixture', 'password': 'password'})
+            self.assertEqual(actual, {'nvenc_preset': '3', 'fec_percentage': '25'})
+            self.assertEqual(https.call_args.args, ('127.0.0.1', 47990))
+            self.assertEqual(connection.request.call_args.args, ('GET', '/api/config'))
+            self.assertEqual(connection.request.call_args.kwargs['headers']['Authorization'],
+                             'Basic ' + encoded('fixture:password'))
+            response.status = 401
+            with self.assertRaisesRegex(startup.Failure, 'sunshine_auth'):
+                startup.sunshine_api_settings({'username': 'fixture', 'password': 'wrong'})
+
     def nvidia_xfce_fixture(self):
         config = startup.shared_config(encoded('sunshine_name = Existing rental\nfec_percentage = 25'))
         hw = {'gpu_bus_id': 'PCI:1:0:0', 'driver_version': '580.1',

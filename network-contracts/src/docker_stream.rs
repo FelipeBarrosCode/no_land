@@ -48,6 +48,17 @@ pub enum DockerRelayFailure {
     DatagramsUnavailable,
     CapacityBelowBudget,
     LifetimeExpired,
+    TurnAllocationFailed,
+    TurnTransportFailed,
+    QuicSetupFailed,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerRelayRoute {
+    #[default]
+    Direct,
+    CloudflareTurn,
 }
 
 /// Cumulative observations on this relay, not end-to-end delivery accounting.
@@ -79,6 +90,8 @@ pub struct DockerRelaySnapshot {
     pub elapsed_ms: u64,
     pub state: DockerRelayState,
     pub failure: Option<DockerRelayFailure>,
+    #[serde(default)]
+    pub route: DockerRelayRoute,
     /// Quinn's smoothed path RTT; absent until the pinned session authenticates.
     pub rtt_us: Option<u64>,
     /// Absolute difference between successive sampled smoothed RTTs. NOT RTTVAR
@@ -118,6 +131,7 @@ impl Default for DockerRelaySnapshot {
             elapsed_ms: 0,
             state: DockerRelayState::Starting,
             failure: None,
+            route: DockerRelayRoute::Direct,
             rtt_us: None,
             sampled_rtt_change_us: None,
             max_datagram_bytes: None,

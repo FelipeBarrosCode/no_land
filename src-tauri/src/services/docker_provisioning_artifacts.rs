@@ -174,7 +174,7 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         descriptor.directory = "macos-aarch64";
         descriptor.filename = "noland-docker-relay";
-        descriptor.sha256 = "c2f6fb490e53399584f9c05862c4252e29a48ababe9c77c14c0720b6f2d6f08f";
+        descriptor.sha256 = "07a0115b928ec67883f9f9cf3d9d3f2ae53e1bd747059323edd6322a8189dd75";
     }
     let artifact = read_descriptor(
         descriptor,
@@ -184,6 +184,24 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
     .await?;
     validate_native_executable(&artifact.bytes)?;
     Ok(artifact)
+}
+
+pub(crate) fn desktop_turn_supported() -> bool {
+    // The Apple Silicon default includes the TURN adapter. Other desktops may
+    // select a built, digest-pinned TURN-capable client via the native override.
+    match (
+        env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT"),
+        env::var_os("NOLAND_DESKTOP_RELAY_SHA256"),
+    ) {
+        (Some(path), Some(pin)) => {
+            Path::new(&path).is_file()
+                && pin.to_str().is_some_and(|pin| {
+                    pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        }
+        (None, None) => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        _ => false,
+    }
 }
 
 fn validate_native_executable(bytes: &[u8]) -> AppResult<()> {

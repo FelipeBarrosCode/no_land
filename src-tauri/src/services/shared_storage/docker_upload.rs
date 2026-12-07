@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, sync::atomic::Ordering, time::Duration};
 use tokio::io::AsyncWriteExt;
 
-struct Agent {
+pub(super) struct Agent {
     remote: RemoteExec,
     pin: PathBuf,
     rental: u64,
@@ -113,7 +113,11 @@ pub(crate) async fn remote(context: &AppContext, rental: u64) -> AppResult<Remot
 }
 
 impl Agent {
-    async fn connect(context: &AppContext, remote: &RemoteExec, rental: u64) -> AppResult<Self> {
+    pub(super) async fn connect(
+        context: &AppContext,
+        remote: &RemoteExec,
+        rental: u64,
+    ) -> AppResult<Self> {
         crate::services::runtime_backend::require_docker_test_build()?;
         if !crate::services::docker_play::is_docker(context, rental).await? {
             return Err(AppError::InvalidInput("Rental backend changed".into()));
@@ -145,7 +149,7 @@ impl Agent {
         Ok(agent)
     }
 
-    async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
+    pub(super) async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
         let script = include_str!("../../../../scripts/runtime/call-container-storage.py");
         let line = format!(
@@ -170,7 +174,8 @@ impl Agent {
             "request": {"id": id, "method": method, "params": params},
         }))
         .map_err(|e| AppError::Serialization(e.to_string()))?;
-        let output = tokio::time::timeout(Duration::from_secs(90), async {
+        let timeout = Duration::from_secs(if method == "PrepareDeletion" { 315 } else { 90 });
+        let output = tokio::time::timeout(timeout, async {
             let mut child = command
                 .spawn()
                 .map_err(|e| AppError::Command(e.to_string()))?;
@@ -446,6 +451,22 @@ async fn verify_destination(context: &AppContext) -> AppResult<()> {
     verify_profile_destination(context, None).await
 }
 
+pub(super) async fn deletion_credentials(context: &AppContext) -> AppResult<Value> {
+    let active = SharedStorageManager::resolve_active_profile(context).await?;
+    if active.profile.provider != crate::models::application_bundle::StorageProvider::GoogleDrive {
+        return Err(AppError::InvalidInput(
+            "Docker cloud deletion requires the active Google Drive profile.".into(),
+        ));
+    }
+    let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
+    verify_profile_destination(context, Some(&active.profile.id)).await?;
+    let params = profile_credentials(context, Some(&active.profile.id)).await?;
+    if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+        return Err(AppError::Cancelled);
+    }
+    Ok(params)
+}
+
 async fn verify_profile_destination(
     context: &AppContext,
     profile_id: Option<&str>,
@@ -697,6 +718,21 @@ pub(crate) async fn cancel(
         .call("CancelOperation", json!({"operation_id": id}))
         .await?;
     Ok("Cancellation requested".into())
+}
+
+pub(crate) async fn operation_status(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    operation: &str,
+) -> AppResult<Value> {
+    Agent::connect(context, remote, rental)
+        .await?
+        .call(
+            "GetOperationStatus",
+            json!({"operation_id": operation, "projection": "progress"}),
+        )
+        .await
 }
 
 #[cfg(test)]

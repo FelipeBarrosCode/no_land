@@ -25,7 +25,10 @@ export function StorageDeleteAction({ instanceId, target, selectedPaths, disable
   const [error, setError] = useState<string | null>(null);
   const [acknowledgedDependents, setAcknowledgedDependents] = useState(false);
   const label = translate(target === "cloud" ? "storage.delete.cloud" : "storage.delete.pc");
-  const help = translate(target === "cloud" ? "storage.delete.cloudHelp" : "storage.delete.pcHelp");
+  const appSelection = selectedPaths.length > 0 && selectedPaths.every(path => /^\/catalog\/[^/]+$/.test(path));
+  const help = translate(target === "cloud"
+    ? appSelection ? "storage.delete.appCloudHelp" : "storage.delete.cloudHelp"
+    : "storage.delete.pcHelp");
   const run = async (action: () => Promise<void>) => {
     setWorking(true);
     onBusyChange(true);
@@ -34,9 +37,10 @@ export function StorageDeleteAction({ instanceId, target, selectedPaths, disable
     catch (reason) { setError(deletionErrorMessage(reason)); }
     finally { setWorking(false); onBusyChange(false); }
   };
-  const explicit = selectedPaths.length > 0 && selectedPaths.every(path => target === "cloud"
-    ? /^\/(catalog|retained-backups)\/[^/]+\/[^/]+$/.test(path) || (selectedPaths.length === 1 && /^\/pending-deletions\/[^/]+$/.test(path))
-    : /^\/apps\/[^/*]+$/.test(path));
+  const explicit = selectedPaths.length > 0 && (target === "cloud"
+    ? appSelection || selectedPaths.every(path => /^\/(catalog|retained-backups)\/[^/]+\/[^/]+$/.test(path))
+      || (selectedPaths.length === 1 && /^\/pending-deletions\/[^/]+$/.test(selectedPaths[0]))
+    : selectedPaths.every(path => /^\/apps\/[^/*]+$/.test(path)));
 
   return <>
     <Button variant="danger" disabled={disabled || working || !!storageAction || instanceId === null || !explicit}
@@ -59,6 +63,7 @@ export function StorageDeleteAction({ instanceId, target, selectedPaths, disable
             <p>{translate("storage.delete.items", { count: preview.items, bytes: preview.bytes.toLocaleString() })}</p>
             {target === "cloud" && <>
               <p>{translate("storage.delete.physical", { count: preview.packCount ?? 0, bytes: (preview.physicalBytes ?? 0).toLocaleString() })}</p>
+              {preview.retainsSharedPacks && <p>{translate("storage.delete.sharedPacksKept")}</p>}
               {(preview.dependentBundles ?? 0) > 0 && <>
                 <p role="alert" className="text-red-300">{translate("storage.delete.dependents", { count: preview.dependentBundles ?? 0 })}</p>
                 <label className="flex items-start gap-2"><input type="checkbox" checked={acknowledgedDependents}

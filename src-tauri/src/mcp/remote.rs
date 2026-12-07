@@ -261,6 +261,17 @@ async fn local_path(
     Ok(canonical)
 }
 
+pub(super) fn workspace_transfer(mode: &str, args: &Map<String, Value>) -> bool {
+    matches!(mode, "files_upload" | "files_download")
+        && args
+            .get("remote_path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| {
+                path.strip_prefix("~/Downloads/")
+                    .is_some_and(|relative| !relative.is_empty())
+            })
+}
+
 pub async fn transfer(
     context: &AppContext,
     directory: &Path,
@@ -284,6 +295,7 @@ pub async fn transfer(
     .await?;
     let mut request = Value::Object(args.clone());
     request["mode"] = json!(mode);
+    request["workspace_transfer"] = json!(workspace_transfer(mode, &args));
     const MAX: u64 = 1024 * 1024 * 1024;
     if !download {
         let path = local.clone();

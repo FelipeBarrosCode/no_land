@@ -273,6 +273,10 @@ pub(crate) fn docker_source_bundle() -> AppResult<Vec<u8>> {
             include_bytes!("../../../scripts/runtime/install-container-runtime.sh"),
         ),
         (
+            "scripts/runtime/proot-storage-journal.patch",
+            include_bytes!("../../../scripts/runtime/proot-storage-journal.patch"),
+        ),
+        (
             "streaming-images/vast-docker/startup-sunshine-x11.py",
             include_bytes!("../../../streaming-images/vast-docker/startup-sunshine-x11.py"),
         ),
@@ -395,6 +399,7 @@ mod tests {
             "runtime-images/ubuntu24/packages.txt",
             "runtime-images/ubuntu24/glibc-probe.c",
             "scripts/runtime/install-container-runtime.sh",
+            "scripts/runtime/proot-storage-journal.patch",
             "streaming-images/vast-docker/startup-sunshine-x11.py",
         ] {
             assert!(

@@ -78,6 +78,61 @@ SESSION_OVERRIDES = {
     'csrf_allowed_origins': 'https://localhost:47990,https://127.0.0.1:47990',
     'system_tray': 'disabled',
 }
+EDITABLE_SUNSHINE = {'nvenc_preset': (1, 7), 'fec_percentage': (0, 100)}
+SUNSHINE_BASE_TAG = '# noland-sunshine-base-v1 '
+
+
+def sunshine_settings_patch(values):
+    if not isinstance(values, dict) or not values.keys() <= EDITABLE_SUNSHINE.keys():
+        raise Failure('invalid_sunshine_settings')
+    result = {}
+    for key, value in values.items():
+        if type(value) is int:
+            value = str(value)
+        low, high = EDITABLE_SUNSHINE[key]
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,3}', value) or not low <= int(value) <= high:
+            raise Failure('invalid_sunshine_settings')
+        result[key] = str(int(value))
+    return result
+
+
+def sunshine_fields(config):
+    return dict(line.split(' = ', 1) for line in config.splitlines())
+
+
+def render_sunshine_settings(base, overrides):
+    fields = sunshine_fields(base)
+    overrides = {key: value for key, value in overrides.items() if fields.get(key) != value}
+    if not overrides:
+        return base
+    originals = {key: fields.get(key) for key in overrides}
+    fields.update(overrides)
+    comment = SUNSHINE_BASE_TAG + json.dumps(originals, sort_keys=True, separators=(',', ':')) + '\n'
+    return comment + ''.join(f'{key} = {value}\n' for key, value in sorted(fields.items()))
+
+
+def split_sunshine_settings(config):
+    """Verify the original provisioning config separately from the editable values."""
+    if not config.startswith(SUNSHINE_BASE_TAG):
+        return config, {}
+    comment, _, effective = config.partition('\n')
+    try:
+        originals = json.loads(comment[len(SUNSHINE_BASE_TAG):])
+        if not isinstance(originals, dict) or not originals.keys() <= EDITABLE_SUNSHINE.keys():
+            raise ValueError()
+        fields = sunshine_fields(effective)
+        overrides = sunshine_settings_patch({key: fields[key] for key in originals})
+        for key, value in originals.items():
+            if value is None:
+                del fields[key]
+            else:
+                fields[key] = value
+        base = ''.join(f'{key} = {value}\n' for key, value in sorted(fields.items()))
+        if render_sunshine_settings(base, overrides) != config:
+            raise ValueError()
+        return base, overrides
+    except (KeyError, ValueError, Failure):
+        raise Failure('configuration_changed') from None
 
 # Kept as a literal because the entry point is delivered via stdin, not a file.
 LEGACY_WORKER = r'''import http.client
@@ -927,6 +982,12 @@ def provision(config, hw, replacement=False, plasma_migration=False):
         user = pwd.getpwnam(USER)
         if user.pw_uid == 0 or user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or user.pw_dir != str(ROOT / 'session'):
             raise Failure('account_changed')
+        installed = read_private(ROOT / 'sunshine.conf')
+        if installed.endswith(fixed_config()):
+            base, overrides = split_sunshine_settings(installed[:-len(fixed_config())])
+        else:
+            base, overrides = None, {}
+        expected = render_sunshine_settings(config, overrides) if base == config else config
         if (meta.get('backend') == 'nvidia-xorg-nvfbc' and
                 meta.get('desktop') == 'plasma-x11' and meta.get('audio_backend') != 'pipewire'):
             migrate_pipewire(config, hw, user, meta)
@@ -946,7 +1007,7 @@ def provision(config, hw, replacement=False, plasma_migration=False):
                 replace_private(ROOT / name, content, user.pw_gid)
             replace_private(manifest, json.dumps(meta), user.pw_gid)
         elif (read_private(ROOT / 'sunshine.conf') not in
-              (config + fixed_config(), config + fixed_config(blank_audio=True)) or
+              (expected + fixed_config(), config + fixed_config(blank_audio=True)) or
               read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
               read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
               read_private(ROOT / 'xorg.conf') != xorg_config(hw) or
@@ -1701,7 +1762,8 @@ def start(config, phase='start', encoded_edid='', requested_gpu=''):
                 suffix = fixed_config()
                 if not previous.endswith(suffix):
                     raise Failure('configuration_changed')
-                config = shared_config(base64.b64encode(previous[:-len(suffix)].encode()).decode())
+                base, _ = split_sunshine_settings(previous[:-len(suffix)])
+                config = shared_config(base64.b64encode(base.encode()).decode())
         instance_id, proot_identity = proot_installation_identity()
         hw = hardware(encoded_edid, requested_gpu)
         user, meta = provision(config, hw, replacement=phase.startswith('replace-'),
@@ -1821,9 +1883,11 @@ def control_validate():
     suffix = fixed_config()
     if not previous.endswith(suffix):
         raise Failure('configuration_changed')
-    config = shared_config(base64.b64encode(previous[:-len(suffix)].encode()).decode())
+    base, overrides = split_sunshine_settings(previous[:-len(suffix)])
+    config = shared_config(base64.b64encode(base.encode()).decode())
     hw = hardware('', meta['gpu_bus_id'])
-    if (previous != config + suffix or meta['digest'] != runtime_digest(config, hw, WORKER) or
+    if (previous != render_sunshine_settings(config, overrides) + suffix or
+            meta['digest'] != runtime_digest(config, hw, WORKER) or
             read_private(ROOT / 'worker.py') != WORKER or
             read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
             read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
@@ -2160,11 +2224,93 @@ def control_recover(user, meta, restart=False):
     raise Failure('session_not_ready')
 
 
+def sunshine_api_settings(request):
+    import http.client
+    import ssl
+    username, password = request.get('username'), request.get('password')
+    if (not isinstance(username, str) or not username or ':' in username or len(username) > 1024 or
+            not isinstance(password, str) or not password or len(password) > 4096):
+        raise Failure('sunshine_auth')
+    auth = base64.b64encode(f'{username}:{password}'.encode()).decode()
+    # TLS is confined to the verified rental's loopback. SSH authenticates the
+    # rental; never follow redirects or return the API's raw response.
+    conn = http.client.HTTPSConnection('127.0.0.1', 47990, timeout=4,
+                                       context=ssl._create_unverified_context())
+    try:
+        conn.request('GET', '/api/config', headers={'Authorization': 'Basic ' + auth,
+                     'Origin': 'https://127.0.0.1:47990'})
+        response = conn.getresponse()
+        if response.status in (401, 403):
+            raise Failure('sunshine_auth')
+        data = response.read(65537)
+        if response.status != 200 or len(data) > 65536:
+            raise Failure('sunshine_api_unavailable')
+        payload = json.loads(data)
+        if not isinstance(payload, dict) or payload.get('status') in (False, 'false'):
+            raise Failure('sunshine_api_unavailable')
+        values = payload.get('config', payload)
+        if not isinstance(values, dict):
+            raise Failure('sunshine_api_unavailable')
+        return sunshine_settings_patch({key: values[key] for key in EDITABLE_SUNSHINE if key in values})
+    except (OSError, ValueError, http.client.HTTPException):
+        raise Failure('sunshine_api_unavailable') from None
+    finally:
+        conn.close()
+
+
+def control_sunshine_settings(action, request, user, meta):
+    path = ROOT / 'sunshine.conf'
+    previous = read_private(path)
+    suffix = fixed_config()
+    base, overrides = split_sunshine_settings(previous[:-len(suffix)])
+    ctl, options, processes = control_supervisor(user, meta)
+    if control_health(user, meta, processes) is None:
+        raise Failure('session_not_ready')
+    values = sunshine_api_settings(request)
+    if action == 'sunshine-read':
+        # Sunshine omits absent directives from its config response.
+        return {key: int(value) for key, value in values.items()}
+    control_idle(user, meta, processes)
+    changes = sunshine_settings_patch(request.get('settings'))
+    updated = {} if action == 'sunshine-reset' else {**overrides, **changes}
+    desired = render_sunshine_settings(base, updated) + suffix
+    if desired != previous:
+        original_values = values
+        def restart_and_read():
+            command(ctl + ['restart', 'desktop'], **options)
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                _, _, current = control_supervisor(user, meta)
+                if control_health(user, meta, current) is not None:
+                    control_restore_selection(user, meta)
+                    return sunshine_api_settings(request)
+                time.sleep(.5)
+            raise Failure('session_not_ready')
+
+        replace_private(path, desired, user.pw_gid)
+        try:
+            values = restart_and_read()
+            expected = {**sunshine_fields(base), **updated}
+            if any(values.get(key) != expected.get(key) for key in EDITABLE_SUNSHINE
+                   if key in expected or key in overrides):
+                raise Failure('sunshine_settings_unverified')
+        except Exception:
+            try:
+                replace_private(path, previous, user.pw_gid)
+                if restart_and_read() != original_values:
+                    raise Failure('sunshine_settings_unverified')
+            except Exception:
+                raise Failure('sunshine_settings_recovery_required') from None
+            raise Failure('sunshine_settings_rolled_back') from None
+    return {key: int(value) for key, value in values.items()}
+
+
 def control_run(action, instance_id, mode):
     if (os.geteuid() != 0 or not (Path('/.dockerenv').is_file() or Path('/run/.containerenv').is_file()) or
             (os.environ.get('CONTAINER_ID') and os.environ['CONTAINER_ID'] != instance_id)):
         raise Failure('invalid_scope')
-    if action not in ('status', 'apply', 'restart', 'recover'):
+    if action not in ('status', 'apply', 'restart', 'recover',
+                      'sunshine-read', 'sunshine-save', 'sunshine-reset'):
         raise Failure('invalid_arguments')
     # Validate the parent chain before opening even the existing lock file.
     for path in (ROOT.parent.parent, ROOT.parent, ROOT):
@@ -2183,6 +2329,8 @@ def control_run(action, instance_id, mode):
         user, meta, edid_hash = control_validate()
         if meta.get('instance_id') != instance_id:
             raise Failure('wrong_rental')
+        if action.startswith('sunshine-'):
+            return control_sunshine_settings(action, mode, user, meta)
         selected = control_selection(meta)
         if action in ('restart', 'recover'):
             control_recover(user, meta, restart=action == 'restart')
@@ -2236,8 +2384,14 @@ def control_main():
         nonce = sys.argv[2]
         if not re.fullmatch(r'[1-9][0-9]{0,19}', sys.argv[4]) or len(sys.argv[5]) > 512:
             raise Failure('invalid_arguments')
-        observation = control_run(sys.argv[3], sys.argv[4],
-                                  json.loads(base64.b64decode(sys.argv[5], validate=True)))
+        action = sys.argv[3]
+        if action.startswith('sunshine-'):
+            if sys.argv[5] or not isinstance(globals().get('SUNSHINE_REQUEST'), dict):
+                raise Failure('invalid_arguments')
+            payload = SUNSHINE_REQUEST
+        else:
+            payload = json.loads(base64.b64decode(sys.argv[5], validate=True))
+        observation = control_run(action, sys.argv[4], payload)
         result = 'ok'
     except Failure as exc:
         result = str(exc)

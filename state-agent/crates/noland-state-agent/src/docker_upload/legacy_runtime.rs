@@ -17,6 +17,13 @@ pub(super) struct LegacyRuntime {
 
 impl LegacyRuntime {
     #[cfg(target_os = "linux")]
+    pub(super) fn required_for_validation(&self) -> impl Iterator<Item = &PathBuf> {
+        self.executables
+            .iter()
+            .chain(self.archived_controls.iter().map(|(control, _)| control))
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn logical_path(&self, path: &Path) -> Option<LogicalPath> {
         let (home, prefix) = self.private_home.as_ref()?;
         let relative = path.strip_prefix(home).ok()?.to_str()?;
@@ -46,14 +53,25 @@ impl LegacyRuntime {
                 })
         };
         for (path, hash) in &self.archived_controls {
-            if blake3::hash(&fs::read(&captured(path)?.staged)?) != *hash {
+            let file = captured(path)?;
+            let CapturedContent::Chunked { summary, .. } = &file.content else {
+                return Err(invalid());
+            };
+            if summary.file_hash != format!("blake3:{}", hash.to_hex()) {
                 return Err(invalid());
             }
         }
         for entry in &self.executables {
             let file = captured(entry)?;
             verify_native_mode(&file.metadata)?;
-            verify_native_header(fs::File::open(&file.staged)?)?;
+            let CapturedContent::Chunked {
+                header: Some(header),
+                ..
+            } = &file.content
+            else {
+                return Err(invalid());
+            };
+            validate_native_header(header)?;
         }
         Ok(())
     }
@@ -185,6 +203,10 @@ fn verify_native_mode(metadata: &fs::Metadata) -> Result<()> {
 fn verify_native_header(mut file: fs::File) -> Result<()> {
     let mut header = [0; 20];
     file.read_exact(&mut header)?;
+    validate_native_header(&header)
+}
+
+fn validate_native_header(header: &[u8; 20]) -> Result<()> {
     if &header[..6] != b"\x7fELF\x02\x01"
         || header[18..20] != [62, 0]
         || &header[8..11] == b"AI\x02"
@@ -392,6 +414,7 @@ pub(super) fn scope(
             ..LogicalRootMap::default()
         },
         hosted: None,
+        path_exclusions: BTreeSet::new(),
         legacy_runtime: Some(LegacyRuntime {
             registration_id,
             private_home,

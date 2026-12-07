@@ -56,13 +56,70 @@ impl StateDb {
     /// previous_path)` is the pending-event coalescing key. Once processed, a
     /// later event may create a new row because it represents new work.
     pub fn append_app_mutation(&self, mutation: &AppMutationRecord) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let inserted = Self::append_mutation(&tx, mutation)?;
+        tx.commit().map_err(db_err)?;
+        Ok(inserted)
+    }
+
+    /// Record one Docker watcher flush atomically, including dirty paths.
+    pub fn record_docker_mutations(
+        &self,
+        app_id: &AppId,
+        mutations: &[AppMutationRecord],
+    ) -> Result<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        {
+            let mut ensure_path = tx.prepare(
+                "INSERT INTO paths (canonical_path) VALUES (?1) ON CONFLICT(canonical_path) DO NOTHING",
+            ).map_err(db_err)?;
+            let mut dirty_path = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO dirty_paths (app_id, path_id)
+                 SELECT ?1, path_id FROM paths WHERE canonical_path=?2",
+                )
+                .map_err(db_err)?;
+            let mut new_paths = false;
+            for mutation in mutations {
+                if &mutation.app_id != app_id {
+                    return Err(StateError::Invalid(
+                        "Docker mutation belongs to another app".into(),
+                    ));
+                }
+                if Self::append_mutation(&tx, mutation)? {
+                    ensure_path.execute([&mutation.path]).map_err(db_err)?;
+                    dirty_path
+                        .execute(params![app_id.as_str(), mutation.path])
+                        .map_err(db_err)?;
+                    new_paths = true;
+                }
+            }
+            if new_paths {
+                tx.execute(
+                    "INSERT INTO dirty_apps (app_id, first_dirty_at, last_dirty_at, requires_reconciliation)
+                     VALUES (?1,?2,?2,0)
+                     ON CONFLICT(app_id) DO UPDATE SET last_dirty_at=excluded.last_dirty_at",
+                    params![app_id.as_str(), Utc::now().timestamp()],
+                ).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    fn append_mutation(
+        tx: &rusqlite::Transaction<'_>,
+        mutation: &AppMutationRecord,
+    ) -> Result<bool> {
         let provenance_json = mutation
             .provenance
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(db_err)?;
         let existing_id: Option<String> = tx
             .query_row(
                 r#"SELECT mutation_id FROM app_mutation_journal
@@ -81,7 +138,7 @@ impl StateDb {
             .map_err(db_err)?;
 
         if let Some(mutation_id) = existing_id {
-            bump_capture_generation(&tx, &mutation.app_id)?;
+            bump_capture_generation(tx, &mutation.app_id)?;
             tx.execute(
                 r#"UPDATE app_mutation_journal
                    SET observed_at_ms=MAX(observed_at_ms + 1, ?2), session_id=?3, provenance_json=?4
@@ -94,7 +151,6 @@ impl StateDb {
                 ],
             )
             .map_err(db_err)?;
-            tx.commit().map_err(db_err)?;
             return Ok(false);
         }
 
@@ -119,9 +175,8 @@ impl StateDb {
         .map_err(db_err)?;
         let inserted = tx.changes() != 0;
         if inserted {
-            bump_capture_generation(&tx, &mutation.app_id)?;
+            bump_capture_generation(tx, &mutation.app_id)?;
         }
-        tx.commit().map_err(db_err)?;
         Ok(inserted)
     }
 
@@ -135,6 +190,28 @@ impl StateDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        self.read_pending_app_mutations(app_id, bounded_limit(limit))
+    }
+
+    pub fn pending_app_mutation_batch(
+        &self,
+        app_id: &AppId,
+        limit: usize,
+    ) -> Result<(Vec<AppMutationRecord>, bool)> {
+        let limit = bounded_limit(limit);
+        let mut rows = self.read_pending_app_mutations(app_id, limit + 1)?;
+        let overflow = rows.len() > limit as usize;
+        if overflow {
+            rows.pop();
+        }
+        Ok((rows, overflow))
+    }
+
+    fn read_pending_app_mutations(
+        &self,
+        app_id: &AppId,
+        limit: i64,
+    ) -> Result<Vec<AppMutationRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -146,10 +223,7 @@ impl StateDb {
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(
-                params![app_id.as_str(), bounded_limit(limit)],
-                row_to_app_mutation,
-            )
+            .query_map(params![app_id.as_str(), limit], row_to_app_mutation)
             .map_err(db_err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
@@ -216,7 +290,7 @@ impl StateDb {
             tx.execute("UPDATE app_mutation_journal SET processed_at_ms=?3 WHERE mutation_id=?1 AND observed_at_ms=?2 AND processed_at_ms IS NULL",
                 params![mutation.mutation_id.to_string(), mutation.observed_at.timestamp_millis(), Utc::now().timestamp_millis()]).map_err(db_err)?;
         }
-        let pending: i64 = tx.query_row("SELECT COUNT(*) FROM app_mutation_journal WHERE app_id=?1 AND processed_at_ms IS NULL", [app_id.as_str()], |row| row.get(0)).map_err(db_err)?;
+        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM app_mutation_journal WHERE app_id=?1 AND processed_at_ms IS NULL)", [app_id.as_str()], |row| row.get(0)).map_err(db_err)?;
         let generation: i64 = tx
             .query_row(
                 "SELECT generation FROM capture_generations WHERE app_id=?1",
@@ -233,7 +307,7 @@ impl StateDb {
             )
             .map_err(db_err)?;
         }
-        if pending == 0 && generation == captured_generation {
+        if !pending && generation == captured_generation {
             tx.execute("DELETE FROM dirty_roots WHERE app_id=?1", [app_id.as_str()])
                 .map_err(db_err)?;
             tx.execute("DELETE FROM dirty_paths WHERE app_id=?1", [app_id.as_str()])

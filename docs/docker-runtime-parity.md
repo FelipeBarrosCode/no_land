@@ -160,7 +160,7 @@ runtime bundle/provisioning Rust tests passed. A broader service run passed
 failed in `vast_api` and Shared Storage `browse`, outside this change.
 
 ### VM-only operation guards
-Connection repair, manual TURN switching, portable-runtime installation and storage actions cannot install KVM agents into Docker. Docker status does not present stale WireGuard endpoints or claim TURN/automatic selection support. Global TURN setting changes do not enable or stop VM agents for Docker. These are capability boundaries, not a substitute for implementing the container adapters.
+Connection repair, portable-runtime installation and storage actions cannot install KVM agents into Docker. Docker status does not present stale WireGuard endpoints. Global TURN setting changes do not enable or stop VM agents for Docker.
 
 ## Feature matrix
 
@@ -174,7 +174,7 @@ Connection repair, manual TURN switching, portable-runtime installation and stor
 | Video/audio optimizations | Shared native media pipeline | Measure and correct remaining decoder/render backlog; no performance-parity claim |
 | Basic packet size safety | Explicit QUIC profile, conservative ceiling and capacity telemetry | Live payload probes and path-specific cache; not measured interface-MTU tuning |
 | Automatic reconnect | One bounded fresh-relay retry per Play; generation-scoped teardown/admission | Live disconnect, Stop, close, account-switch and replacement validation |
-| Cloudflare TURN | Not implemented for Docker QUIC | Authenticated socket-only TURN adapter, renewal/expiry, peer permissions, generation cleanup, UDP/TCP/TLS support policy |
+| Cloudflare TURN | Per-rental Docker route selection and automatic fallback, desktop-side UDP allocation | Live Cloudflare validation, comparison with direct QUIC, and release artifact qualification |
 | Shared Storage catalog | Local read-only Unix adapter wired; metadata-only UI and request cancellation; checksum-verified rclone prepared on this development host | Configure an active connection/existing repository key for live read validation; release rclone packaging, Windows/SFTP support, bounded history recovery |
 | Shared Storage backup/restore | Not implemented | Container service, session/root mapping, approved credential handoff, observer confinement and transactional restore |
 | Automatic game launch | Not implemented | Dynamic session/target verification and single lifecycle reservation |
@@ -232,9 +232,38 @@ Official documentation: https://developers.cloudflare.com/realtime/turn/ (review
 
 Cloudflare offers UDP, TCP and TLS client transports. Outside use with its SFU, documented pricing is $0.05 per realtime GB outbound to the TURN client. Allocation limits include packet and data rates; packet drops occur at limits. A successful credential API check is not a transport reachability test.
 
-Existing No Land TURN bridges traffic to WireGuard, and the current implementation selects UDP URLs. It cannot carry Docker QUIC simply by changing a UI flag. Reuse credential generation, not the WireGuard destination/control assumptions. A new QUIC adapter must preserve mTLS peer pins and service allowlists, manage allocations/permissions/renewal per session, and explicitly define fallback under blocked UDP. Cloudflare documents no specific service MTU limit; actual path and encapsulation limits still apply.
+The Docker prototype uses the existing Cloudflare credential generator and creates
+a desktop-side UDP allocation in `noland-docker-relay`. QUIC still authenticates
+both peers, with the same GameStream service allowlist and mapped rental UDP
+port. The TURN adapter uses an exact rental peer tuple and a 1200-byte QUIC UDP
+payload budget. Provisioning and pairing continue to use direct QUIC. KVM keeps
+its existing WireGuard TURN bridge.
 
-No Cloudflare credentials, allocations, deployments or paid resources were created or modified in this pass.
+Connection Settings saves **Automatic**, **Direct QUIC**, or **Cloudflare TURN**
+per Docker rental. Automatic tries Direct QUIC first and tries TURN if the
+direct route cannot connect and TURN is enabled. After an unexpected disconnect,
+the automatic reconnect can try the other route first. Changing the preference
+preserves the active stream and applies on the next connection. The active route
+is displayed separately from the saved preference. Live route migration is not
+implemented.
+
+Enable and validate Cloudflare TURN in Connection Settings before selecting it.
+The Apple Silicon desktop artifact includes the TURN adapter. Other development
+desktops can build the `noland-docker-relay` binary with the `docker-relay`
+feature and use the `NOLAND_DESKTOP_RELAY_ARTIFACT` /
+`NOLAND_DESKTOP_RELAY_SHA256` override pair. The rental relay does not need an
+update. TCP/TLS TURN remains outside this UDP implementation.
+
+## Docker Sunshine settings
+
+Settings → Server reads the selected rental's Sunshine configuration via the
+existing pinned SSH control path. Inside the container, it makes an authenticated
+loopback `GET /api/config`; no management port is proxied by QUIC. Credentials
+travel on stdin and only the NVENC preset and FEC percentage leave the rental.
+Save and reset are explicit restart actions and are refused during an active
+stream. The managed controller atomically replaces the config, preserves the
+digest-verified provisioning settings and pairing state, and verifies the change
+after restart, rolling it back on verification failure.
 
 ## Validation boundary
 

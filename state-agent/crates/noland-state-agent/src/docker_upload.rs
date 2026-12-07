@@ -1,15 +1,16 @@
-//! Docker's explicit Upload path. Each upload starts from a fresh, app-scoped
-//! copy. Chunk hashes can reuse committed packs in the active repository;
-//! event evidence and the incremental "clean" fast path are never used.
+//! Docker's explicit Upload path. Capture stays within the selected app and
+//! reuses committed content only after local and repository verification.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
-use noland_cas::{ChunkFileReader, LocalCas};
+use noland_cas::{CasLease, ChunkFileReader, ChunkSource, ChunkStreamResult, LocalCas};
 use noland_crypto::MasterKey;
 use noland_pack::PackIndexEntry;
 use noland_state_core::*;
-use noland_storage::{load_catalog, read_committed_manifest, RemoteKey, SharedStorageProvider};
+use noland_storage::{
+    load_catalog, read_committed_manifest, BackupRetention, RemoteKey, SharedStorageProvider,
+};
 use uuid::Uuid;
 
 use crate::hosted::{self, Title};
@@ -17,6 +18,8 @@ use crate::StateAgent;
 
 mod legacy_runtime;
 mod restore;
+#[cfg(target_os = "linux")]
+pub(crate) mod tracking;
 pub(crate) use restore::restore_roots;
 
 #[cfg(target_os = "linux")]
@@ -41,7 +44,12 @@ pub(crate) mod filesystem {
         Ok(false)
     }
 
-    pub(super) fn capture(_: &StateAgent, _: &AppId, _: &Scope, _: Uuid) -> Result<Snapshot> {
+    pub(super) fn capture(
+        _: &StateAgent,
+        _: &Scope,
+        _: Uuid,
+        _: CaptureOptions<'_>,
+    ) -> Result<Snapshot> {
         Err(StateError::Invalid("Docker upload requires Linux".into()))
     }
 
@@ -75,6 +83,7 @@ struct Scope {
     logical: LogicalRootMap,
     hosted: Option<Title>,
     legacy_runtime: Option<legacy_runtime::LegacyRuntime>,
+    path_exclusions: BTreeSet<String>,
 }
 
 pub(crate) fn restored_runtime_uploads(agent: &StateAgent) -> Result<Vec<(AppIdentity, AppId)>> {
@@ -112,6 +121,12 @@ pub(crate) fn preparation(
 
 impl Scope {
     fn load(agent: &StateAgent, app_id: &AppId, mode: BackupMode) -> Result<Self> {
+        let mut scope = Self::select(agent, app_id, mode)?;
+        scope.path_exclusions = agent.db.effective_path_exclusions(app_id)?;
+        Ok(scope)
+    }
+
+    fn select(agent: &StateAgent, app_id: &AppId, mode: BackupMode) -> Result<Self> {
         if hosted::is_hosted(app_id) {
             return Self::hosted(agent, app_id, mode);
         }
@@ -176,6 +191,7 @@ impl Scope {
             logical: title.logical(),
             hosted: Some(title),
             legacy_runtime: None,
+            path_exclusions: BTreeSet::new(),
         })
     }
 
@@ -211,6 +227,7 @@ impl Scope {
             logical: agent.roots.lock().clone(),
             hosted: None,
             legacy_runtime: None,
+            path_exclusions: BTreeSet::new(),
         })
     }
 
@@ -221,7 +238,7 @@ impl Scope {
             .or_else(|| self.logical.resolve(root).map(|base| base.join(relative)))
     }
 
-    fn include(&self, agent: &StateAgent, app_id: &AppId, path: &Path) -> Result<bool> {
+    fn include(&self, agent: &StateAgent, path: &Path, check_ancestors: bool) -> bool {
         if agent
             .config
             .docker_session
@@ -232,24 +249,15 @@ impl Scope {
                     looks_like_cache(relative) || looks_like_lock_or_socket(relative)
                 }))
         {
-            return Ok(false);
+            return false;
         }
-        // Honor exclusions on both a file and any containing directory.
-        for ancestor in path
+        // When descending an already selected directory, its policy and all
+        // ancestors have been checked; only the child's exact rule can exclude it.
+        !path
             .ancestors()
+            .take(if check_ancestors { usize::MAX } else { 1 })
             .take_while(|p| p.starts_with(&agent.config.home))
-        {
-            if matches!(
-                agent
-                    .db
-                    .path_policy(&ancestor.to_string_lossy(), Some(app_id))?
-                    .as_deref(),
-                Some("exclude" | "cache")
-            ) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            .any(|p| self.path_exclusions.contains(p.to_string_lossy().as_ref()))
     }
 }
 
@@ -334,9 +342,19 @@ fn excluded(agent: &StateAgent, session: &LogicalSessionPaths, path: &Path) -> b
         || looks_like_lock_or_socket(path)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum CapturedContent {
+    Staged(PathBuf),
+    Chunked {
+        summary: ChunkStreamResult,
+        header: Option<[u8; 20]>,
+    },
+    Reused(String),
+}
+
 struct CapturedFile {
     source: PathBuf,
-    staged: PathBuf,
+    content: CapturedContent,
     logical: LogicalPath,
     metadata: std::fs::Metadata,
     install: bool,
@@ -345,10 +363,16 @@ struct CapturedFile {
 struct Snapshot {
     root: PathBuf,
     files: Vec<CapturedFile>,
+    chunks: BTreeMap<String, ChunkSource>,
+    lease: Option<CasLease>,
+    retained_bytes: u64,
+    enumeration_ms: u64,
+    capture_ms: u64,
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
+        drop(self.lease.take());
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -405,15 +429,137 @@ pub(crate) struct PreparedUpload {
     scope: Scope,
     operation: OperationRecord,
     metrics: OperationMetrics,
+    remote_hint: Option<CaptureParent>,
+    workers: usize,
     hosted_generation: Option<(i64, Vec<AppMutationRecord>)>,
+    #[cfg(target_os = "linux")]
+    tracked: Option<tracking::Capture>,
+}
+
+type RemoteChunks = HashMap<String, PackIndexEntry>;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct CaptureOptions<'a> {
+    workers: usize,
+    remote_chunks: &'a RemoteChunks,
+}
+
+struct CaptureParent {
+    selection: Option<(Uuid, Option<Uuid>)>,
+    manifest: Option<BundleManifest>,
+    chunks: RemoteChunks,
+}
+
+fn parent_selection(catalog: &CatalogDocument, app: &AppId) -> Option<(Uuid, Option<Uuid>)> {
+    let entry = catalog.apps.iter().find(|entry| &entry.app_id == app)?;
+    let latest = entry.latest_bundle_id;
+    Some((
+        latest,
+        entry.latest_complete_bundle_id.filter(|id| *id != latest),
+    ))
+}
+
+async fn read_capture_parent(
+    agent: &StateAgent,
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    app: &AppId,
+    operation: Uuid,
+    selection: Option<(Uuid, Option<Uuid>)>,
+) -> Result<CaptureParent> {
+    let mut chunks = RemoteChunks::new();
+    let mut manifest = None;
+    if let Some((latest, complete)) = selection {
+        let (head, index, _) =
+            crate::backup::read_restore_metadata(agent, provider, master, app, latest, operation)
+                .await?;
+        chunks.extend(
+            index
+                .into_iter()
+                .map(|entry| (entry.chunk_hash.clone(), entry)),
+        );
+        if let Some(complete) = complete {
+            // A newer personal-state backup does not contain the installation.
+            let (_, index, _) = crate::backup::read_restore_metadata(
+                agent, provider, master, app, complete, operation,
+            )
+            .await?;
+            for entry in index {
+                chunks.entry(entry.chunk_hash.clone()).or_insert(entry);
+            }
+        }
+        manifest = Some(head);
+    }
+    Ok(CaptureParent {
+        selection,
+        manifest,
+        chunks,
+    })
+}
+
+fn check_path_policies(agent: &StateAgent, app_id: &AppId, scope: &Scope) -> Result<()> {
+    if agent.db.effective_path_exclusions(app_id)? != scope.path_exclusions {
+        return Err(StateError::Conflict(
+            "App path policies changed during backup; retry the upload".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn capture_metrics(
+    snapshot: &Snapshot,
+    metrics: &mut OperationMetrics,
+    op: &mut OperationRecord,
+    workers: usize,
+) {
+    metrics.num_files_scanned = snapshot.files.len() as u64;
+    metrics.num_candidate_paths = metrics.num_files_scanned;
+    metrics.bytes_scanned = snapshot
+        .files
+        .iter()
+        .filter(|file| !matches!(file.content, CapturedContent::Reused(_)))
+        .map(|file| file.metadata.len())
+        .sum();
+    metrics.reconciliation_duration_ms = snapshot.enumeration_ms;
+    op.detail_json["local_capture"] = serde_json::json!({
+        "workers": workers,
+        "enumeration_ms": snapshot.enumeration_ms,
+        "capture_ms": snapshot.capture_ms,
+        "files_checked": metrics.num_files_scanned,
+        "bytes_read": metrics.bytes_scanned,
+        "bytes_retained": snapshot.retained_bytes,
+    });
+}
+
+fn validate_runtime_capture(
+    agent: &StateAgent,
+    app_id: &AppId,
+    mode: BackupMode,
+    scope: &Scope,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    if let Some(runtime) = &scope.legacy_runtime {
+        let current = Scope::load(agent, app_id, mode)?;
+        if current.roots != scope.roots || current.legacy_runtime.as_ref() != Some(runtime) {
+            return Err(StateError::Conflict(
+                "Restored runtime upload scope changed during capture; retry the upload".into(),
+            ));
+        }
+        runtime.validate_capture(snapshot)?;
+    }
+    Ok(())
 }
 
 /// Finish the local, no-follow snapshot before acquiring any remote repository
 /// claim. Invalid/missing app paths must not create cloud metadata.
-pub(crate) fn prepare_upload(
+pub(crate) async fn prepare_upload(
     agent: &StateAgent,
     app_id: &AppId,
     mode: BackupMode,
+    performance: BackupPerformanceMode,
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
     id: Uuid,
 ) -> Result<PreparedUpload> {
     let now = Utc::now();
@@ -430,7 +576,7 @@ pub(crate) fn prepare_upload(
     if !op.detail_json.is_object() {
         op.detail_json = serde_json::json!({});
     }
-    let result = (|| {
+    let result = async {
         let started = std::time::Instant::now();
         let mut metrics = OperationMetrics::default();
         phase(
@@ -473,23 +619,65 @@ pub(crate) fn prepare_upload(
                 .ok_or_else(|| StateError::NotFound(app_id.to_string()))?;
             None
         };
-        let snapshot = filesystem::capture(agent, app_id, &scope, id)?;
-        if let Some(runtime) = &scope.legacy_runtime {
-            let current = Scope::load(agent, app_id, mode)?;
-            if current.roots != scope.roots || current.legacy_runtime.as_ref() != Some(runtime) {
-                return Err(StateError::Conflict(
-                    "Restored runtime upload scope changed during capture; retry the upload".into(),
-                ));
+        let remote_hint = if scope.hosted.is_none() {
+            let catalog = load_catalog(provider, master).await?;
+            let selection = parent_selection(&catalog, app_id);
+            Some(read_capture_parent(agent, provider, master, app_id, id, selection).await?)
+        } else {
+            None
+        };
+        let workers = crate::backup::docker_capture_workers(agent, performance)?;
+        #[cfg(target_os = "linux")]
+        let mut tracked = tracking::prepare(agent, app_id, &scope)?;
+        #[cfg(target_os = "linux")]
+        let workers = if scope.legacy_runtime.is_some() && tracked.is_none() {
+            workers.min(2)
+        } else {
+            workers
+        };
+        let no_chunks = RemoteChunks::new();
+        let options = CaptureOptions {
+            workers,
+            remote_chunks: remote_hint.as_ref().map_or(&no_chunks, |hint| &hint.chunks),
+        };
+        #[cfg(target_os = "linux")]
+        if let (Some(tracked), Some(hint)) = (tracked.as_mut(), &remote_hint) {
+            if tracked.reused()
+                && tracked.baseline_bundle() != hint.selection.map(|(latest, _)| latest)
+            {
+                tracked.disable_reuse();
             }
-            runtime.validate_capture(&snapshot)?;
         }
+        #[allow(unused_mut)]
+        let mut snapshot = filesystem::capture(
+            agent,
+            &scope,
+            id,
+            #[cfg(target_os = "linux")]
+            tracked.as_ref(),
+            options,
+        )?;
+        #[cfg(target_os = "linux")]
+        if let Some(tracked) = tracked.as_mut() {
+            if !tracking::verify_capture(agent, tracked, &snapshot)? {
+                op.detail_json["tracking_fallback"] =
+                    "Filesystem inventory differed from tracked changes".into();
+                tracked.disable_reuse();
+                drop(snapshot);
+                snapshot = filesystem::capture(agent, &scope, id, None, options)?;
+            }
+        }
+        validate_runtime_capture(agent, app_id, mode, &scope, &snapshot)?;
         if let Some(title) = &scope.hosted {
             let required = |path: PathBuf| {
                 snapshot
                     .files
                     .iter()
                     .find(|file| file.source == path)
-                    .map(|file| file.staged.as_path())
+                    .and_then(|file| match &file.content {
+                        CapturedContent::Staged(path) => Some(path.as_path()),
+                        _ => None,
+                    })
                     .ok_or_else(|| {
                         StateError::Invalid("Required hosted file was excluded from capture".into())
                     })
@@ -500,24 +688,27 @@ pub(crate) fn prepare_upload(
                 title.validate_disc(required(title.disc())?)?;
             }
         }
-        metrics.num_files_scanned = snapshot.files.len() as u64;
-        metrics.num_candidate_paths = metrics.num_files_scanned;
-        metrics.bytes_scanned = snapshot.files.iter().map(|file| file.metadata.len()).sum();
-        metrics.reconciliation_duration_ms = started.elapsed().as_millis() as u64;
-        metrics.snapshot_duration_ms = metrics.reconciliation_duration_ms;
-        Ok((snapshot, metrics, scope, hosted_generation))
-    })();
+        check_path_policies(agent, app_id, &scope)?;
+        capture_metrics(&snapshot, &mut metrics, &mut op, workers);
+        metrics.snapshot_duration_ms = started.elapsed().as_millis() as u64;
+        agent.db.upsert_operation(&op)?;
+        Ok(PreparedUpload {
+            snapshot,
+            scope,
+            operation: op.clone(),
+            metrics,
+            remote_hint,
+            workers,
+            hosted_generation,
+            #[cfg(target_os = "linux")]
+            tracked,
+        })
+    }
+    .await;
     if let Err(error) = &result {
         fail_upload(agent, &mut op, error)?;
     }
-    let (snapshot, metrics, scope, hosted_generation) = result?;
-    Ok(PreparedUpload {
-        snapshot,
-        scope,
-        operation: op,
-        metrics,
-        hosted_generation,
-    })
+    result
 }
 
 fn fail_upload(agent: &StateAgent, op: &mut OperationRecord, error: &StateError) -> Result<()> {
@@ -600,7 +791,11 @@ async fn upload(
         scope,
         operation: op,
         metrics,
+        remote_hint,
+        workers,
         hosted_generation,
+        #[cfg(target_os = "linux")]
+        tracked,
     } = prepared;
     let started = std::time::Instant::now();
     cancelled(agent, op.operation_id)?;
@@ -609,63 +804,43 @@ async fn upload(
         .get_app(app_id)?
         .ok_or_else(|| StateError::NotFound(app_id.to_string()))?;
     let catalog = load_catalog(provider, master).await?;
-    let mut remote_chunks = HashMap::new();
-    let parent = if let Some(history) = catalog.apps.iter().find(|app| &app.app_id == app_id) {
-        let bundle_id = history.latest_bundle_id;
-        if scope.hosted.is_some()
-            && agent
+    let selection = parent_selection(&catalog, app_id);
+    let (parent, mut remote_chunks) = if scope.hosted.is_some() {
+        let parent = if let Some((bundle, _)) = selection {
+            if agent
                 .db
                 .latest_commit(app_id)?
-                .is_none_or(|(_, local, _)| local != bundle_id)
-        {
-            return Err(StateError::Conflict(
-                "This hosted app has a newer cloud backup; restore it before replacing it".into(),
-            ));
-        }
-        // Select history from this repository; a previous upload to a different
-        // profile must neither supply deletions nor prevent a first upload here.
-        if scope.hosted.is_some() {
-            Some(read_committed_manifest(provider, master, app_id, bundle_id).await?)
-        } else {
-            let (manifest, index, _) = crate::backup::read_restore_metadata(
-                agent,
-                provider,
-                master,
-                app_id,
-                bundle_id,
-                op.operation_id,
-            )
-            .await?;
-            remote_chunks.extend(
-                index
-                    .into_iter()
-                    .map(|entry| (entry.chunk_hash.clone(), entry)),
-            );
-            // A recent personal-state backup does not contain the installation.
-            // Keep the latest bundle as the parent and also reuse its complete base.
-            if let Some(complete) = history
-                .latest_complete_bundle_id
-                .filter(|id| *id != bundle_id)
+                .is_none_or(|(_, local, _)| local != bundle)
             {
-                let (_, index, _) = crate::backup::read_restore_metadata(
-                    agent,
-                    provider,
-                    master,
-                    app_id,
-                    complete,
-                    op.operation_id,
-                )
-                .await?;
-                for entry in index {
-                    remote_chunks
-                        .entry(entry.chunk_hash.clone())
-                        .or_insert(entry);
+                return Err(StateError::Conflict(
+                    "This hosted app has a newer cloud backup; restore it before replacing it"
+                        .into(),
+                ));
+            }
+            Some(read_committed_manifest(provider, master, app_id, bundle).await?)
+        } else {
+            None
+        };
+        (parent, RemoteChunks::new())
+    } else {
+        let hint = remote_hint
+            .take()
+            .expect("Docker capture has a repository hint");
+        let current = if hint.selection == selection {
+            if let Some((latest, complete)) = selection {
+                for bundle in std::iter::once(latest).chain(complete) {
+                    if noland_storage::bundle_is_deleted(provider, master, bundle).await? {
+                        return Err(StateError::Conflict(
+                            "Backup parent was deleted during capture".into(),
+                        ));
+                    }
                 }
             }
-            Some(manifest)
-        }
-    } else {
-        None
+            hint
+        } else {
+            read_capture_parent(agent, provider, master, app_id, op.operation_id, selection).await?
+        };
+        (current.manifest, current.chunks)
     };
     let mut manifest = BundleManifest::new(
         ManifestApp::from(&identity),
@@ -695,15 +870,75 @@ async fn upload(
         });
     }
     manifest.parent_bundle_id = parent.as_ref().map(|p| p.bundle_id);
-    let cas = LocalCas::new(agent.config.paths.cache.join("cas/chunks"))?;
-    let mut chunks = BTreeMap::new();
+    #[cfg(target_os = "linux")]
+    {
+        let incompatible_baseline = tracked.as_ref().is_some_and(|capture| {
+            capture.reused() && capture.baseline_bundle() != manifest.parent_bundle_id
+        });
+        let missing_chunks = snapshot.files.iter().any(|file| match &file.content {
+            CapturedContent::Chunked { summary, .. } => summary.chunks.iter().any(|chunk| {
+                !snapshot.chunks.contains_key(&chunk.hash)
+                    && !remote_chunks.contains_key(&chunk.hash)
+            }),
+            _ => false,
+        });
+        if incompatible_baseline || missing_chunks {
+            // Only a concurrent cloud-head change can invalidate the preflight
+            // hint here. Capture a complete new snapshot before using any of it.
+            let options = CaptureOptions {
+                workers: *workers,
+                remote_chunks: &remote_chunks,
+            };
+            phase(
+                agent,
+                op,
+                BackupState::Reconciling,
+                "syncing",
+                "Repository changed; capturing app files again",
+                0,
+                metrics,
+            )?;
+            let recapture_started = std::time::Instant::now();
+            drop(snapshot.lease.take());
+            *snapshot = filesystem::capture(agent, scope, op.operation_id, None, options)?;
+            validate_runtime_capture(agent, app_id, mode, scope, snapshot)?;
+            capture_metrics(snapshot, metrics, op, *workers);
+            metrics.snapshot_duration_ms += recapture_started.elapsed().as_millis() as u64;
+            if let Some(tracked) = tracked.as_mut() {
+                tracked.disable_reuse();
+            }
+        }
+        if let Some(tracked) = tracked {
+            tracked.release_launch_lock();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = workers;
+    let previous_files = parent.as_ref().map(|parent| {
+        parent
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    (file.logical_root.as_str(), file.relative_path.as_str()),
+                    file,
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    let cas = scope
+        .hosted
+        .as_ref()
+        .map(|_| LocalCas::new(agent.config.paths.cache.join("cas/chunks")))
+        .transpose()?;
+    let mut chunks = std::mem::take(&mut snapshot.chunks);
     let mut reused_chunks = BTreeSet::new();
     phase(
         agent,
         op,
         BackupState::Hashing,
         "hashing",
-        "Hashing synchronized app snapshot",
+        "Preparing verified app file and chunk inventory",
         0,
         &metrics,
     )?;
@@ -712,24 +947,73 @@ async fn upload(
     let mut chunker = ChunkFileReader::default();
     for file in &snapshot.files {
         cancelled(agent, op.operation_id)?;
-        let summary = chunker.chunk_file(&file.staged, |chunk, payload| {
-            cancelled(agent, op.operation_id)?;
-            if let Some(remote) = remote_chunks.get(&chunk.hash) {
-                if u64::from(remote.plaintext_len) != chunk.size {
+        let root_token = file.logical.logical_root.as_token();
+        if let CapturedContent::Reused(hash) = &file.content {
+            let inherited = previous_files
+                .as_ref()
+                .and_then(|files| {
+                    files.get(&(root_token.as_str(), file.logical.relative_path.as_str()))
+                })
+                .filter(|old| {
+                    old.file_type == "file"
+                        && old.size == file.metadata.len()
+                        && &old.file_hash == hash
+                })
+                .ok_or_else(|| {
+                    StateError::Integrity("Tracked file is absent from the committed backup".into())
+                })?;
+            for chunk in &inherited.chunks {
+                if remote_chunks
+                    .get(&chunk.hash)
+                    .is_none_or(|entry| u64::from(entry.plaintext_len) != chunk.size)
+                {
                     return Err(StateError::Integrity(
-                        "Reused chunk length differs from its backup index".into(),
+                        "Tracked file is missing an authenticated chunk location".into(),
                     ));
                 }
                 reused_chunks.insert(chunk.hash.clone());
-                return Ok(());
             }
-            if chunks.contains_key(&chunk.hash) {
-                return Ok(());
+            manifest.files.push((*inherited).clone());
+            metrics.num_files_skipped_fast_identity += 1;
+            continue;
+        }
+        let staged_summary;
+        let summary = match &file.content {
+            CapturedContent::Chunked { summary, .. } => {
+                for chunk in &summary.chunks {
+                    if let Some(remote) = remote_chunks.get(&chunk.hash) {
+                        if u64::from(remote.plaintext_len) != chunk.size {
+                            return Err(StateError::Integrity(
+                                "Reused chunk length differs from its backup index".into(),
+                            ));
+                        }
+                        reused_chunks.insert(chunk.hash.clone());
+                        chunks.remove(&chunk.hash);
+                    } else if !chunks.contains_key(&chunk.hash) {
+                        return Err(StateError::Integrity(
+                            "Captured app chunk is missing".into(),
+                        ));
+                    }
+                }
+                summary
             }
-            let stored = cas.put_prehashed(&chunk.hash, payload)?;
-            chunks.insert(chunk.hash.clone(), stored.path);
-            Ok(())
-        })?;
+            CapturedContent::Staged(staged) => {
+                staged_summary = chunker.chunk_file(staged, |chunk, payload| {
+                    cancelled(agent, op.operation_id)?;
+                    if chunks.contains_key(&chunk.hash) {
+                        return Ok(());
+                    }
+                    let stored = cas
+                        .as_ref()
+                        .expect("hosted capture CAS")
+                        .put_prehashed(&chunk.hash, payload)?;
+                    chunks.insert(chunk.hash.clone(), stored.path.into());
+                    Ok(())
+                })?;
+                &staged_summary
+            }
+            CapturedContent::Reused(_) => unreachable!("inherited file handled above"),
+        };
         metrics.bytes_hashed += summary.size;
         metrics.num_files_rehashed += 1;
         let parent_payload = scope
@@ -754,13 +1038,13 @@ async fn upload(
         let (file_mode, uid, gid) = (None, None, None);
         let hosted = scope.hosted.is_some();
         manifest.files.push(ManifestFile {
-            logical_root: file.logical.logical_root.as_token(),
+            logical_root: root_token,
             relative_path: file.logical.relative_path.clone(),
             source_path_hint: None,
             file_type: "file".into(),
             size: summary.size,
-            file_hash: summary.file_hash,
-            chunks: summary.chunks,
+            file_hash: summary.file_hash.clone(),
+            chunks: summary.chunks.clone(),
             mode: if hosted {
                 Some(if parent_payload.is_some() {
                     0o700
@@ -814,7 +1098,7 @@ async fn upload(
                 .and_then(|root| scope.previous_path(&root, &file.relative_path));
             let still_selected = if let Some(path) = previous_path.as_ref() {
                 scope.roots.iter().any(|root| path.starts_with(&root.path))
-                    && scope.include(agent, app_id, path)?
+                    && scope.include(agent, path, true)
             } else {
                 false
             };
@@ -955,6 +1239,7 @@ async fn upload(
     } else {
         pack_files.as_slice()
     };
+    check_path_policies(agent, app_id, scope)?;
     noland_storage::commit_bundle_with_pack_index_for_operation(
         provider,
         master,
@@ -979,20 +1264,38 @@ async fn upload(
         &metrics,
     )?;
     let commit_started = std::time::Instant::now();
-    noland_storage::update_catalog_with_bundle(provider, master, &manifest, bytes).await?;
-    if scope.hosted.is_some() {
+    let publication =
+        noland_storage::update_catalog_with_bundle(provider, master, &manifest, bytes).await;
+    crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);
+    publication?;
+    if mode == BackupMode::CompleteApplication {
+        phase(
+            agent,
+            op,
+            BackupState::Committing,
+            "replacing_previous_backups",
+            "Replacing previous cloud backups for this app",
+            manifest.files.len() as u64,
+            &metrics,
+        )?;
+        // Each complete Docker bundle has its own file list and pack index.
+        // An old branch may be reclaimed too; packs used by survivors are kept.
+        let retention = if scope.hosted.is_some() {
+            BackupRetention::ReplaceAncestors
+        } else {
+            BackupRetention::ReplaceAll
+        };
+        let cleanup = noland_storage::converge_application(
+            provider,
+            master,
+            &manifest,
+            op.operation_id,
+            &crate::repository::owner(agent, master)?,
+            retention,
+        )
+        .await;
         crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);
-        if mode == BackupMode::CompleteApplication {
-            noland_storage::converge_application(
-                provider,
-                master,
-                &manifest,
-                op.operation_id,
-                &crate::repository::owner(agent, master)?,
-            )
-            .await?;
-            crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);
-        }
+        cleanup?;
     }
     metrics.commit_duration_ms = commit_started.elapsed().as_millis() as u64;
     // UI/index evidence is refreshed only after the immutable bundle is visible.
@@ -1009,6 +1312,14 @@ async fn upload(
             )
         })
         .collect::<BTreeMap<_, _>>();
+    let mut file_states = Vec::new();
+    let mut associations = Vec::new();
+    let now = Utc::now();
+    let evidence_kind = if scope.hosted.is_some() {
+        EvidenceKind::KnownAppRoot
+    } else {
+        EvidenceKind::ExplicitUserBinding
+    };
     for file in &manifest.files {
         if manifest.is_hosted_parent_file(file) {
             continue;
@@ -1016,54 +1327,76 @@ async fn upload(
         let captured = captured_by_key
             .get(&(file.logical_root.clone(), file.relative_path.clone()))
             .expect("manifest came from snapshot");
-        let path_id = agent.db.upsert_path(&captured.source.to_string_lossy())?;
-        agent.db.upsert_association(&PathAssociation {
-            app_id: app_id.clone(),
-            path_id,
-            confidence: CONF_EXPLICIT,
-            evidence: vec![Evidence::new(if scope.hosted.is_some() {
-                EvidenceKind::KnownAppRoot
-            } else {
-                EvidenceKind::ExplicitUserBinding
-            })],
+        // Fast-identity reuse required a trusted index entry. Don't rewrite its
+        // association or pretend that its contents were hashed again.
+        if matches!(captured.content, CapturedContent::Reused(_)) {
+            continue;
+        }
+        let canonical_path = captured.source.to_string_lossy().into_owned();
+        associations.push(noland_state_db::RestoredPathAssociationInput {
+            canonical_path: canonical_path.clone(),
             persistence_class: file.persistence_class,
             semantic_role: file.semantic_role,
-            first_seen_at: Utc::now(),
-            last_seen_at: Utc::now(),
-        })?;
-        agent.db.upsert_file_state(&FileStateRecord {
+        });
+        #[cfg(target_os = "linux")]
+        let identity = tracked
+            .as_ref()
+            .and_then(|capture| capture.identity(&captured.metadata));
+        #[cfg(not(target_os = "linux"))]
+        let identity: Option<(u64, u64)> = None;
+        file_states.push(FileStateRecord {
             app_id: app_id.clone(),
             logical_root: file.logical_root.clone(),
             relative_path: file.relative_path.clone(),
-            canonical_path: Some(captured.source.to_string_lossy().into_owned()),
+            canonical_path: Some(canonical_path),
             file_type: FileType::File,
             size: file.size,
             mtime_ns: file.mtime_ns.unwrap_or(0),
-            inode: None,
-            mount_id: None,
+            inode: identity.map(|value| value.0),
+            mount_id: identity.map(|value| value.1),
             mode: file.mode,
             content_hash: Some(file.file_hash.clone()),
-            trust: FileStateTrust::VerifyRequired,
-            last_seen_at: Utc::now(),
-            last_hashed_at: Some(Utc::now()),
-        })?;
+            trust: if identity.is_some() {
+                FileStateTrust::Trusted
+            } else {
+                FileStateTrust::VerifyRequired
+            },
+            last_seen_at: now,
+            last_hashed_at: Some(now),
+        });
     }
+    for batch in associations.chunks(4096) {
+        agent
+            .db
+            .upsert_explicit_path_associations(app_id, batch, evidence_kind)?;
+    }
+    agent.db.upsert_file_states(&file_states)?;
     for tombstone in &manifest.tombstones {
         agent
             .db
             .remove_file_state(app_id, &tombstone.logical_root, &tombstone.relative_path)?;
     }
-    if let Some((generation, mutations)) = hosted_generation {
+    let generation = hosted_generation
+        .as_ref()
+        .map(|(generation, mutations)| (*generation, mutations.as_slice()));
+    #[cfg(target_os = "linux")]
+    let generation = generation.or_else(|| tracked.as_ref().map(tracking::Capture::mutations));
+    if let Some((generation, mutations)) = generation {
         agent
             .db
-            .finish_backup_mutations(app_id, mutations, *generation)?;
+            .finish_backup_mutations(app_id, mutations, generation)?;
     } else {
         agent.db.clear_dirty(app_id)?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(tracked) = tracked {
+        tracking::remember(agent, tracked, snapshot, manifest.bundle_id);
     }
     metrics.total_duration_ms =
         (started.elapsed().as_millis() as u64).saturating_add(metrics.snapshot_duration_ms);
     op.detail_json["bundle_id"] = manifest.bundle_id.to_string().into();
     op.detail_json["commit_id"] = manifest.commit_id.to_string().into();
+    op.detail_json["capture_retained_bytes"] = snapshot.retained_bytes.into();
     phase(
         agent,
         op,
@@ -1158,6 +1491,8 @@ mod tests {
     #[tokio::test]
     async fn reuploads_an_adopted_runtime_workspace_under_the_original_identity() {
         use std::fs;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
 
         let f = Fixture::new();
@@ -1167,6 +1502,12 @@ mod tests {
         let workspace_id = Uuid::new_v4();
         let registration_id = Uuid::new_v4();
         let alias = AppId(format!("noland:runtime:{registration_id}"));
+        let lock = session
+            .home
+            .join(".local/state/noland-runtime")
+            .join(format!("app-{registration_id}.lock"));
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::File::create(&lock).unwrap();
         let prefix = format!("noland-runtime/app-data/{workspace_id}");
         let source_key = format!("noland-runtime/app-data/{source_id}/Games/fixture/game");
         let original = Path::new("/home/previous/.local/share").join(&source_key);
@@ -1191,6 +1532,8 @@ mod tests {
             fs::write(&path, b"\x7fELF\x02\x01\0\0\0\0\0\0\0\0\0\0\0\0\x3e\0").unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        fs::write(view.join("old-content.bin"), b"before").unwrap();
+        fs::write(view.join("stable-content.bin"), b"unchanged game asset").unwrap();
         let registration = |id: Uuid, file: &Path| {
             serde_json::json!({
                 "id": id, "file": file, "profile": "ubuntu24-x86_64",
@@ -1241,6 +1584,10 @@ mod tests {
             .files
             .iter()
             .any(|file| file.relative_path == format!("{prefix}/old-save")));
+        let storage = LocalStorage::new(f.root.join("repository"));
+        let original_index = read_pack_index(&storage, &master, &f.app, first.bundle_id)
+            .await
+            .unwrap();
 
         fs::write(live.join("new-save"), b"updated locally").unwrap();
         let second = f
@@ -1249,14 +1596,13 @@ mod tests {
             .unwrap();
         assert_eq!(second.app.app_id, f.app);
         assert_eq!(second.parent_bundle_id, Some(first.bundle_id));
-        assert_eq!(second.files.len(), 5);
+        assert_eq!(second.files.len(), 7);
         assert_eq!(
             second.tombstones[0].relative_path,
             format!("{prefix}/old-save")
         );
         let destination = Fixture::new();
         let roots = restore_roots(&destination.agent, &second).unwrap();
-        let storage = LocalStorage::new(f.root.join("repository"));
         let plan = noland_restore::prepare_restore(
             &storage,
             &master,
@@ -1268,9 +1614,6 @@ mod tests {
         .await
         .unwrap();
         let index = read_pack_index(&storage, &master, &f.app, second.bundle_id)
-            .await
-            .unwrap();
-        let original_index = read_pack_index(&storage, &master, &f.app, first.bundle_id)
             .await
             .unwrap();
         let original_packs = original_index
@@ -1299,6 +1642,92 @@ mod tests {
             b"updated locally"
         );
         assert!(restored.join(workspace_key).join("view/bin/game").is_file());
+
+        // Simulate the supervisor journal with a real shared mapping, which
+        // changes bytes without producing the usual inotify write event.
+        let runtime_lock = fs::File::options().write(true).open(&lock).unwrap();
+        let edited = view.join("old-content.bin");
+        let mut journal = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(lock.with_extension("writes"))
+            .unwrap();
+        write!(journal, "S\0W{}\0", edited.display()).unwrap();
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&edited)
+            .unwrap();
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                6,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"AFTER!".as_ptr(), page.cast(), 6);
+            assert_eq!(libc::msync(page, 6, libc::MS_SYNC), 0);
+            assert_eq!(libc::munmap(page, 6), 0);
+        }
+        drop(file);
+        journal.write_all(b"E\0").unwrap();
+        journal.sync_all().unwrap();
+        drop(journal);
+        drop(runtime_lock);
+        let tracked_operation = Uuid::new_v4();
+        let third = crate::backup::run_backup(
+            &f.agent,
+            &f.app,
+            BackupMode::CompleteApplication,
+            BackupPerformanceMode::Fast,
+            &storage,
+            &master,
+            Some(tracked_operation),
+        )
+        .await
+        .unwrap();
+        assert_eq!(third.parent_bundle_id, Some(second.bundle_id));
+        let uploaded = third
+            .files
+            .iter()
+            .find(|file| file.relative_path.ends_with("old-content.bin"))
+            .unwrap();
+        assert_eq!(uploaded.file_hash, noland_cas::blake3_hex(b"AFTER!"));
+        let metrics = f
+            .agent
+            .db
+            .get_operation_metrics(tracked_operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(metrics.num_files_skipped_fast_identity, 1);
+
+        // A launch through an older companion still opens the same lock, but
+        // cannot provide a corresponding complete journal. Use a full scan.
+        drop(fs::File::options().write(true).open(&lock).unwrap());
+        let untracked_operation = Uuid::new_v4();
+        crate::backup::run_backup(
+            &f.agent,
+            &f.app,
+            BackupMode::CompleteApplication,
+            BackupPerformanceMode::Fast,
+            &storage,
+            &master,
+            Some(untracked_operation),
+        )
+        .await
+        .unwrap();
+        let metrics = f
+            .agent
+            .db
+            .get_operation_metrics(untracked_operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(metrics.num_files_skipped_fast_identity, 0);
     }
 
     #[tokio::test]
@@ -1353,6 +1782,10 @@ mod tests {
             .unwrap();
         assert_eq!(first.files.len(), 3);
         assert!(f.agent.db.list_dirty_apps().unwrap().is_empty());
+        let storage = LocalStorage::new(f.root.join("repository"));
+        let original_index = read_pack_index(&storage, &master, &f.app, first.bundle_id)
+            .await
+            .unwrap();
 
         // Same size and mtime, no write events or dirty flags: a metadata-only
         // shortcut would miss this change. Docker must read the new bytes.
@@ -1385,7 +1818,11 @@ mod tests {
             .iter()
             .all(|file| !file.relative_path.contains("another-app")));
 
-        let storage = LocalStorage::new(f.root.join("repository"));
+        assert!(
+            noland_storage::bundle_is_deleted(&storage, &master, first.bundle_id)
+                .await
+                .unwrap()
+        );
         let verified = read_committed_manifest(&storage, &master, &f.app, second.bundle_id)
             .await
             .unwrap();
@@ -1401,9 +1838,6 @@ mod tests {
         .await
         .unwrap();
         let index = read_pack_index(&storage, &master, &f.app, second.bundle_id)
-            .await
-            .unwrap();
-        let original_index = read_pack_index(&storage, &master, &f.app, first.bundle_id)
             .await
             .unwrap();
         let renamed = second
@@ -1475,11 +1909,10 @@ mod tests {
         );
         assert!(unchanged.tombstones.is_empty());
         let catalog = load_catalog(&storage, &master).await.unwrap();
-        let latest = catalog.apps[0]
-            .bundles
-            .iter()
-            .find(|bundle| bundle.bundle_id == unchanged.bundle_id)
-            .unwrap();
+        let [latest] = catalog.apps[0].bundles.as_slice() else {
+            panic!("a complete Docker upload must leave exactly one cloud bundle");
+        };
+        assert_eq!(latest.bundle_id, unchanged.bundle_id);
         assert_eq!(latest.stored_incremental_size, 0);
         assert!(latest.logical_size > 0);
         // Even an unchanged upload is based on a new scan, never a clean-event shortcut.
@@ -1510,6 +1943,7 @@ mod tests {
         assert_eq!(next_complete.parent_bundle_id, Some(personal.bundle_id));
         let storage = LocalStorage::new(f.root.join("repository"));
         let catalog = load_catalog(&storage, &master).await.unwrap();
+        assert_eq!(catalog.apps[0].bundles.len(), 1);
         let bundle = catalog.apps[0]
             .bundles
             .iter()

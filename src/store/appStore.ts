@@ -170,6 +170,7 @@ interface AppStore {
   busy: boolean;
   blockingAction: BlockingActionState | null;
   backgroundStorageAction: BlockingActionState | null;
+  recentStorageDeletion: BlockingActionState | null;
   isBlocking: boolean;
   provisioningModalDismissed: boolean;
   provisioningStopRequested: boolean;
@@ -815,8 +816,25 @@ function applySharedStorageProgress(
     if (action?.key === "instance.storage.delete") {
       if (!action.deletionPlan || !deletionProgressFor(action.deletionPlan, event)) return {};
       const deletion = event.deletion!;
-      const percent = deletion.total_objects > 0
-        ? Math.min(100, deletion.completed_objects / deletion.total_objects * 100) : null;
+      const validating = deletion.phase === "validating";
+      const verifying = deletion.phase === "verifying" && deletion.verified_objects != null;
+      const preparing = ["inventory", "preparing", "publishing_deletions"].includes(deletion.phase);
+      const units = validating ? deletion.validated_packs
+        : verifying ? deletion.verified_objects! : deletion.completed_objects;
+      const total = validating ? deletion.total_packs : deletion.total_objects;
+      const percent = !preparing && total > 0 ? Math.min(100, units / total * 100) : null;
+      const detail = validating
+        ? translate("storage.delete.validationProgress", { packs: units, totalPacks: total })
+        : verifying ? translate("storage.delete.verificationProgress", { objects: units, total })
+        : preparing ? null
+        : [
+            translate("storage.delete.progress", {
+              objects: units, total,
+              packs: deletion.completed_packs, totalPacks: deletion.total_packs,
+              bytes: deletion.verified_absent_bytes.toLocaleString(),
+            }),
+            translate("storage.delete.quotaNote"),
+          ].join(" · ");
       return {
         backgroundStorageAction: {
           ...action,
@@ -824,11 +842,8 @@ function applySharedStorageProgress(
           label: event.state === "MONITORING_PAUSED" ? translate("storage.monitoringPaused")
             : event.state === "RECONNECTING" ? event.message || translate(`storage.delete.phase.${deletion.phase}`)
               : translate(`storage.delete.phase.${deletion.phase}`),
-          detail: [translate("storage.delete.progress", {
-            objects: deletion.completed_objects, total: deletion.total_objects,
-            packs: deletion.completed_packs, totalPacks: deletion.total_packs,
-            bytes: deletion.verified_absent_bytes.toLocaleString(),
-          }), translate("storage.delete.quotaNote")].join(" · "),
+          detail,
+          deletionProgress: deletion,
           lastProgressAt: deletion.last_success_at,
           mode: percent == null ? "indeterminate" : "determinate",
           progress: percent,
@@ -1115,7 +1130,13 @@ export const useAppStore = create<AppStore>((set, get) => {
             if (action.key === "instance.storage.delete" && action.stage === "FAILED") {
               return { backgroundStorageAction: { ...action, pendingStorageRequest: false } };
             }
-            return { backgroundStorageAction: settleBackgroundRequest(action, requestId) };
+            const next = settleBackgroundRequest(action, requestId);
+            return {
+              backgroundStorageAction: next,
+              ...(!next && action.key === "instance.storage.delete" && action.deletionProgress ? {
+                recentStorageDeletion: { ...action, stage: "COMPLETED", label: translate("storage.delete.completed") },
+              } : {}),
+            };
           });
         });
       return fallback;
@@ -1185,6 +1206,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     busy: false,
     blockingAction: null,
     backgroundStorageAction: null,
+    recentStorageDeletion: null,
     isBlocking: false,
     provisioningModalDismissed: false,
     provisioningStopRequested: false,
@@ -2473,9 +2495,10 @@ export const useAppStore = create<AppStore>((set, get) => {
     clearBackgroundStorageAction: (operationId) => {
       set((state) => {
         const action = state.backgroundStorageAction;
-        return canClearStorageCompletion(action, operationId)
-          ? { backgroundStorageAction: null }
-          : {};
+        return {
+          ...(canClearStorageCompletion(action, operationId) ? { backgroundStorageAction: null } : {}),
+          ...(state.recentStorageDeletion?.operationId === operationId ? { recentStorageDeletion: null } : {}),
+        };
       });
     },
 

@@ -1112,7 +1112,27 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
             }
         }
     }
-    let mut command = clean_command(backend);
+    let audited_proot = "/opt/noland/tools/proot-next/proot-audit";
+    let audit = backend == crate::launch_spec::PROOT
+        && binding.is_some()
+        && writable
+        && fs::symlink_metadata(audited_proot).is_ok_and(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            meta.is_file() && meta.uid() == 0 && meta.mode() & 0o7022 == 0
+        });
+    let mut command = if audit {
+        let mut command = clean_command(audited_proot);
+        command
+            .env(
+                "PROOT_NOLAND_STORAGE_LOG",
+                store.state.join(format!("app-{id}.writes")),
+            )
+            .env("PROOT_NOLAND_STORAGE_INSTALL", &app_directory)
+            .env("PROOT_NOLAND_STORAGE_HOME", &data);
+        command
+    } else {
+        clean_command(backend)
+    };
     command.envs(
         c.get_envs()
             .filter_map(|(key, value)| value.map(|value| (key, value))),

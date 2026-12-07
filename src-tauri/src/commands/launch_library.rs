@@ -23,7 +23,7 @@ use crate::{
     services::{
         app_config::IgdbConfig,
         app_context::AppContext,
-        instance_lifecycle::{InstanceActionGuard, InstanceLifecycleService},
+        instance_lifecycle::{ActionAccess, InstanceActionGuard, InstanceLifecycleService},
         launch_library::{
             check_launch_target, docker_launch_library, launch_remote_software,
             load_launch_entries, load_launch_library, merge_catalog_items,
@@ -183,9 +183,13 @@ pub async fn launch_instance_software(
         crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
             .await?;
     }
-    let action =
-        InstanceLifecycleService::begin_action(context.inner(), instance_id, "library launch")
-            .await?;
+    let action = InstanceLifecycleService::begin_compatible_action(
+        context.inner(),
+        instance_id,
+        "library launch",
+        ActionAccess::Stream,
+    )
+    .await?;
     let job = software_job(instance_id, app_id, "Preparing software launch");
     publish_launch_job(&job).await;
 
@@ -260,9 +264,13 @@ pub async fn restore_instance_software(
         }
         launch_profile(&state)
     };
-    let action =
-        InstanceLifecycleService::begin_action(context.inner(), instance_id, "library restore")
-            .await?;
+    let action = InstanceLifecycleService::begin_compatible_action(
+        context.inner(),
+        instance_id,
+        "library restore",
+        ActionAccess::StorageTransfer,
+    )
+    .await?;
     let mut job = software_job(instance_id, app_id, "Preparing restore from Shared Storage");
     publish_launch_job(&job).await;
     let queued = job.clone();

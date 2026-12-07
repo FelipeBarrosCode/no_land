@@ -162,7 +162,7 @@ async fn hosted_titles_share_pinned_parent_and_restore_after_sibling_deletion() 
     .await
     .unwrap();
     assert_eq!(plan.targets.len(), 1);
-    assert!(plan.retains_hosted_parent_packs);
+    assert!(plan.retains_shared_packs);
     assert!(!plan.packs.contains_key(parent_pack));
     let guard = crate::repository::acquire(&source, &storage, &master, plan.operation_id)
         .await

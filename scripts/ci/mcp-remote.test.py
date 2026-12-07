@@ -2,10 +2,12 @@
 import base64
 import hashlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[2] / "src-tauri/src/mcp/remote.py"
 SPEC = importlib.util.spec_from_file_location("mcp_remote", SOURCE)
@@ -77,6 +79,26 @@ class RemoteFiles(unittest.TestCase):
         for value in ["../../file", "not-a-uuid", "0" * 200]:
             with self.assertRaises(ValueError):
                 REMOTE.job_paths(value)
+
+    def test_workspace_transfer_keeps_writes_inside_downloads(self):
+        downloads = self.root / "Downloads"
+        downloads.mkdir()
+        (downloads / "escape").symlink_to(self.root)
+        source = b"workspace file"
+        request = {
+            "mode": "files_upload", "workspace_transfer": True,
+            "remote_path": "~/Downloads/report", "size": len(source),
+            "sha256": hashlib.sha256(source).hexdigest(),
+        }
+        with patch.object(REMOTE.Path, "home", return_value=self.root):
+            for path in ("~/Downloads/../report", "~/Downloads/escape/report"):
+                with self.assertRaises((ValueError, OSError)):
+                    REMOTE.run({**request, "remote_path": path})
+            with patch.object(REMOTE.sys, "stdin", io.TextIOWrapper(io.BytesIO(source))):
+                REMOTE.run(request)
+        self.assertEqual((downloads / "report").read_bytes(), source)
+        self.assertFalse((self.root / "report").exists())
+        self.assertEqual(sorted(path.name for path in downloads.iterdir()), ["escape", "report"])
 
 
 if __name__ == "__main__":

@@ -265,6 +265,10 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     fn operation_metrics(&self) -> StorageOperationMetrics {
         self.inner.operation_metrics()
     }
+
+    fn deletion_command_metrics(&self) -> noland_storage::DeletionCommandMetrics {
+        self.inner.deletion_command_metrics()
+    }
     fn metadata_read_metrics(&self) -> MetadataReadMetrics {
         self.inner.metadata_read_metrics()
     }

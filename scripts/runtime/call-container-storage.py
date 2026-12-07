@@ -20,7 +20,8 @@ def dispatch(call, request, expected):
     allowed = {"GetHealth", "ListApps", "RefreshIndex", "ListRecentOperations",
                "ListDockerUploadApps", "GetUploadPreparation",
                "StartBackup", "ListCloudCatalog", "StartRestore",
-               "GetOperationStatus", "CancelOperation", "RetryOperation"}
+               "GetOperationStatus", "CancelOperation", "RetryOperation",
+               "PrepareDeletion", "StartDeletion"}
     method = request["method"]
     if method not in allowed:
         raise RuntimeError("Unsupported container storage operation")
@@ -35,6 +36,12 @@ def dispatch(call, request, expected):
         return {"id": request["id"], "result": health}
     if not expected:
         raise RuntimeError("Storage agent identity is required")
+    if method in ("PrepareDeletion", "StartDeletion"):
+        params = request.get("params", {})
+        if params.get("target") != "cloud":
+            raise RuntimeError("Only cloud backup deletion is supported by the Docker bridge")
+        if method == "StartDeletion" and params.get("confirmed") is not True:
+            raise RuntimeError("Cloud backup deletion requires an explicitly confirmed preview")
     if method == "RetryOperation":
         operation_id = request["params"]["operation_id"]
         status = call({"id": "retry-check", "method": "GetOperationStatus",
@@ -76,7 +83,7 @@ def main():
 
     def call(value):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(60)
+            connection.settimeout(300 if value["method"] == "PrepareDeletion" else 60)
             connection.connect("/run/noland/state-agent.sock")
             pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if uid != user.pw_uid or Path(f"/proc/{pid}/exe").resolve() != binary:
