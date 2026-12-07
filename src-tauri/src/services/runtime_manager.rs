@@ -266,8 +266,8 @@ fn source_bundle() -> AppResult<Vec<u8>> {
     bundle_sources(&[])
 }
 
-pub(crate) fn docker_source_bundle() -> AppResult<Vec<u8>> {
-    bundle_sources(&[
+pub(crate) fn docker_source_bundle(binaries: Option<(&[u8], &[u8])>) -> AppResult<Vec<u8>> {
+    let mut files: Vec<(&str, &[u8])> = vec![
         (
             "scripts/runtime/install-container-runtime.sh",
             include_bytes!("../../../scripts/runtime/install-container-runtime.sh"),
@@ -280,7 +280,14 @@ pub(crate) fn docker_source_bundle() -> AppResult<Vec<u8>> {
             "streaming-images/vast-docker/startup-sunshine-x11.py",
             include_bytes!("../../../streaming-images/vast-docker/startup-sunshine-x11.py"),
         ),
-    ])
+    ];
+    if let Some((companion, audit)) = binaries {
+        files.extend([
+            ("prebuilt/noland-runtime", companion),
+            ("prebuilt/proot-audit", audit),
+        ]);
+    }
+    bundle_sources(&files)
 }
 
 fn bundle_sources(extra: &[(&str, &[u8])]) -> AppResult<Vec<u8>> {
@@ -386,7 +393,7 @@ mod tests {
 
     #[test]
     fn docker_bundle_contains_container_installer_and_managed_descriptor_helper() {
-        let bytes = super::docker_source_bundle().unwrap();
+        let bytes = super::docker_source_bundle(None).unwrap();
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
         let paths = archive
             .entries()

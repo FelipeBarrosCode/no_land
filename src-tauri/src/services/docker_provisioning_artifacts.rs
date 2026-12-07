@@ -32,7 +32,7 @@ struct Descriptor {
 }
 
 impl Kind {
-    fn descriptor(self) -> Descriptor {
+    fn descriptor(&self) -> Descriptor {
         // These pins identify the existing local snapshots, not arbitrary future
         // builder output. Updating a snapshot requires an explicit pin review.
         match self {
@@ -64,13 +64,112 @@ impl Kind {
     }
 }
 
-pub(super) async fn read(kind: Kind) -> AppResult<Artifact> {
-    read_descriptor(kind.descriptor(), true).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum RentalArch {
+    #[serde(rename = "x86_64")]
+    X86_64,
+    #[serde(rename = "aarch64")]
+    Aarch64,
+}
+
+impl RentalArch {
+    pub(super) fn detect(kernel: &str, userspace: &str) -> AppResult<Self> {
+        match (kernel, userspace) {
+            ("x86_64", "amd64") => Ok(Self::X86_64),
+            ("aarch64", "arm64") => Ok(Self::Aarch64),
+            _ => Err(failure(format!(
+                "Unsupported or mismatched Docker rental architecture ({kernel}, {userspace}). Expected x86_64/amd64 or aarch64/arm64."
+            ))),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
+pub(super) async fn read(kind: Kind, arch: RentalArch) -> AppResult<Artifact> {
+    let descriptor = kind.descriptor();
+    let artifact = match (env::var_os(descriptor.path_var), env::var_os(descriptor.pin_var)) {
+        (None, None) => match read_built_artifact(arch, descriptor.filename).await? {
+            Some(artifact) => artifact,
+            None if arch == RentalArch::X86_64 && cfg!(debug_assertions) => {
+                read_descriptor(descriptor, true).await?
+            }
+            None => return Err(failure(format!(
+                "The bundled Linux {} {} is missing. Build and package the Docker rental artifacts.",
+                arch.name(), descriptor.filename,
+            ))),
+        },
+        _ => read_descriptor(descriptor, false).await?,
+    };
+    if matches!(kind, Kind::Relay)
+        && !native_executable_matches(&artifact.bytes, "linux", arch.name())
+    {
+        return Err(failure(format!(
+            "The rental relay is not a Linux {} executable.",
+            arch.name()
+        )));
+    }
+    Ok(artifact)
+}
+
+pub(super) async fn read_built_artifact(
+    arch: RentalArch,
+    filename: &str,
+) -> AppResult<Option<Artifact>> {
+    let checksums = match arch {
+        RentalArch::X86_64 => option_env!("NOLAND_DOCKER_X86_64_CHECKSUMS"),
+        RentalArch::Aarch64 => option_env!("NOLAND_DOCKER_AARCH64_CHECKSUMS"),
+    };
+    let Some(checksums) = checksums else {
+        return Ok(None);
+    };
+    let pin = checksums
+        .split(';')
+        .find_map(|entry| {
+            let (pin, name) = entry.split_once("  ")?;
+            (name == filename).then_some(pin)
+        })
+        .ok_or_else(|| {
+            failure(format!(
+                "The Linux {} build manifest lacks {filename}.",
+                arch.name()
+            ))
+        })?;
+    let directory = PathBuf::from(format!("linux-{}", arch.name()));
+    if let Some(root) = env::var_os("NOLAND_TAURI_RESOURCE_DIR") {
+        let path = PathBuf::from(root)
+            .join("_up_/streaming-images/vast-docker/bundled")
+            .join(&directory)
+            .join(filename);
+        match tokio::fs::metadata(&path).await {
+            Ok(_) => return read_verified(&path, pin, filename).await.map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(file_error("inspect", &path, filename, error)),
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../streaming-images/vast-docker/bundled")
+            .join(directory)
+            .join(filename);
+        return read_verified(&path, pin, filename).await.map(Some);
+    }
+    #[cfg(not(debug_assertions))]
+    Err(failure(format!(
+        "The packaged Linux {} artifact {filename} is missing.",
+        arch.name()
+    )))
 }
 
 /// Use the same release-built agent bundle shipped for VM installations.
 /// Development builds may explicitly select a tested Linux binary and its pin.
-pub(super) async fn read_state_agent() -> AppResult<Artifact> {
+pub(super) async fn read_state_agent(arch: RentalArch) -> AppResult<Artifact> {
     let path_var = "NOLAND_DOCKER_STATE_AGENT_BINARY";
     let pin_var = "NOLAND_DOCKER_STATE_AGENT_SHA256";
     let artifact = match (env::var_os(path_var), env::var_os(pin_var)) {
@@ -82,10 +181,17 @@ pub(super) async fn read_state_agent() -> AppResult<Artifact> {
             read_verified(&PathBuf::from(path), pin, "Shared Storage agent").await?
         }
         (None, None) => {
-            let root =
-                super::super::shared_storage::agent_runtime::locate_state_agent_source_dir()?;
-            let path = root.join("prebuilt/x86_64/agents.tar.gz");
-            if cfg!(debug_assertions) && !path.exists() {
+            let archive = Path::new("prebuilt")
+                .join(arch.name())
+                .join("agents.tar.gz");
+            let bundled = env::var_os("NOLAND_TAURI_RESOURCE_DIR")
+                .map(|root| PathBuf::from(root).join("_up_/state-agent").join(&archive));
+            let path = match bundled {
+                Some(path) if !cfg!(debug_assertions) || path.exists() => path,
+                _ => super::super::shared_storage::agent_runtime::locate_state_agent_source_dir()?
+                    .join(archive),
+            };
+            if cfg!(debug_assertions) && arch == RentalArch::X86_64 && !path.exists() {
                 // Same pinned development-artifact resolver as Sunshine/relay.
                 // Release installations always use their full agent bundle.
                 read_descriptor(Kind::StateAgent.descriptor(), true).await?
@@ -101,10 +207,11 @@ pub(super) async fn read_state_agent() -> AppResult<Artifact> {
             )))
         }
     };
-    if !native_executable_matches(&artifact.bytes, "linux", "x86_64") {
-        return Err(failure(
-            "Shared Storage requires a Linux x86-64 agent binary.".into(),
-        ));
+    if !native_executable_matches(&artifact.bytes, "linux", arch.name()) {
+        return Err(failure(format!(
+            "Shared Storage requires a Linux {} agent binary.",
+            arch.name()
+        )));
     }
     Ok(artifact)
 }
@@ -166,6 +273,21 @@ fn read_agent_bundle(path: &Path) -> AppResult<Artifact> {
 }
 
 pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
+    if cfg!(target_os = "linux")
+        && env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT").is_none()
+        && env::var_os("NOLAND_DESKTOP_RELAY_SHA256").is_none()
+    {
+        let arch = if cfg!(target_arch = "aarch64") {
+            RentalArch::Aarch64
+        } else {
+            RentalArch::X86_64
+        };
+        if let Some(artifact) = read_built_artifact(arch, Kind::Relay.descriptor().filename).await?
+        {
+            validate_native_executable(&artifact.bytes)?;
+            return Ok(artifact);
+        }
+    }
     let mut descriptor = Kind::Relay.descriptor();
     descriptor.label = "native desktop relay binary";
     // Never share a native override with Linux rental uploads.
@@ -187,8 +309,7 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
 }
 
 pub(crate) fn desktop_turn_supported() -> bool {
-    // The Apple Silicon default includes the TURN adapter. Other desktops may
-    // select a built, digest-pinned TURN-capable client via the native override.
+    // The CI Linux builds and Apple Silicon snapshot include the TURN adapter.
     match (
         env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT"),
         env::var_os("NOLAND_DESKTOP_RELAY_SHA256"),
@@ -199,7 +320,13 @@ pub(crate) fn desktop_turn_supported() -> bool {
                     pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
         }
-        (None, None) => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        (None, None) => {
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                || (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                    && option_env!("NOLAND_DOCKER_X86_64_CHECKSUMS").is_some())
+                || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                    && option_env!("NOLAND_DOCKER_AARCH64_CHECKSUMS").is_some())
+        }
         _ => false,
     }
 }
@@ -414,6 +541,25 @@ fn failure(message: String) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rental_artifacts_match_the_kernel_and_package_architecture() {
+        assert_eq!(
+            RentalArch::detect("x86_64", "amd64").unwrap(),
+            RentalArch::X86_64
+        );
+        assert_eq!(
+            RentalArch::detect("aarch64", "arm64").unwrap(),
+            RentalArch::Aarch64
+        );
+        for (kernel, userspace) in [
+            ("x86_64", "arm64"),
+            ("aarch64", "amd64"),
+            ("riscv64", "riscv64"),
+        ] {
+            assert!(RentalArch::detect(kernel, userspace).is_err());
+        }
+    }
 
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),

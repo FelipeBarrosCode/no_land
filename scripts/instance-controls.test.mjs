@@ -521,7 +521,7 @@ test('Docker export shows unmapped apps and submits only available apps through 
 
 test('Docker provisioning shows allocation and job progress in a dismissible spinner modal', () => {
   const source = read('src/features/provisioning/DockerProvisioningStatus.tsx');
-  const names = ['verifyRental', 'waitForSsh', 'prepareContainer', 'installCompatibilityRuntime', 'prepareNvidia', 'uploadSunshine', 'installSunshine', 'uploadRelay', 'installRelay',
+  const names = ['verifyRental', 'waitForSsh', 'selectRentalArtifacts', 'prepareContainer', 'installCompatibilityRuntime', 'prepareNvidia', 'uploadSunshine', 'installSunshine', 'uploadRelay', 'installRelay',
     'configureDesktop', 'installSharedStorage', 'startSunshine', 'installAppRuntime', 'installDefaultApps', 'startRelay', 'pairMoonlight', 'complete'];
   function render({ allocation = null, job, error, dismissed = false } = {}) {
     let stateIndex = 0;
@@ -559,10 +559,14 @@ test('Docker provisioning shows allocation and job progress in a dismissible spi
       if (!failed) assert.equal(loader.props.action.stage, name);
     }
   }
-  const success = render({ job: { status: 'succeeded', stage: 'complete', completedStages: names, updatedAt: new Date().toISOString() } });
+  const success = render({ job: { status: 'succeeded', stage: 'complete', completedStages: names, rentalArchitecture: 'x86_64', updatedAt: new Date().toISOString() } });
   assert.ok(success.filter((node) => node.type === 'li').every((row) => row.props['data-status'] === 'completed'));
   assert.ok(success.some((node) => node.props.children === 'provisioning.docker.installComplete'));
   assert.equal(success.some((node) => node.type === 'modal'), false);
+  const armStages = names.filter((stage) => !['installAppRuntime', 'installDefaultApps'].includes(stage));
+  const arm = render({ job: { status: 'succeeded', stage: 'complete', completedStages: armStages, rentalArchitecture: 'aarch64', updatedAt: new Date().toISOString() } });
+  assert.deepEqual(arm.filter((node) => node.type === 'li').map((node) => node.props['data-stage']), armStages);
+  assert.equal(arm.find((node) => node.props.role === 'progressbar').props['aria-valuenow'], 100);
   const allocation = render({ allocation: { phase: 'allocating' } });
   assert.equal(allocation.find((node) => node.type === 'loader').props.action.mode, 'indeterminate');
   assert.equal(render({ allocation: { phase: 'allocating' }, dismissed: true }).some((node) => node.type === 'modal'), false);

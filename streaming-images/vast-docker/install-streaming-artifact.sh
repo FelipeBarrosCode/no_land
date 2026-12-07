@@ -23,6 +23,7 @@ if [ "${6:-}" = check ]; then
         sunshine)
             # This executable is extracted from the reviewed, pinned .deb.
             [ "$5" = 768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39 ] || current=no
+            [ "$(dpkg --print-architecture)" = amd64 ] || current=no
             target=/opt/noland/sunshine-x11/bin/sunshine
             expected=591d0ef5c1a4333e5ebca13bda6200c983e96857979411abe9d2b4f3496066ea
             parents="/opt /opt/noland /opt/noland/sunshine-x11 /opt/noland/sunshine-x11/bin"

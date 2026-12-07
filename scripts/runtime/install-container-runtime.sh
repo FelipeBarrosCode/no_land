@@ -60,8 +60,10 @@ if [[ -f /usr/local/bin/noland-runtime && ! -L /usr/local/bin/noland-runtime &&
   build_companion=false
 fi
 
-# Compile exactly the uploaded lockfile, with a pinned compiler in private staging.
-if [[ "$build_companion" = true ]]; then
+companion_binary="$source_root/prebuilt/noland-runtime"
+audit_binary="$source_root/prebuilt/proot-audit"
+# Source-only development checkouts use the pinned compiler in private staging.
+if [[ "$build_companion" = true && ! -d "$source_root/prebuilt" ]]; then
 rust_version=1.94.1
 rust_archive="rust-$rust_version-x86_64-unknown-linux-gnu.tar.xz"
 toolchain="$build_root/toolchain-$rust_version"
@@ -92,7 +94,9 @@ printf '%s  %s\n' "$proot_src_sha" "$work/proot-src.tar.gz" | sha256sum --check 
 tar -xzf "$work/proot-src.tar.gz" --no-same-owner -C "$work"
 proot_source="$work/proot-next-$proot_commit"
 patch --batch --fuzz=0 -d "$proot_source" -p1 < "$source_root/scripts/runtime/proot-storage-journal.patch"
-nice -n 10 cargo build --locked --release --jobs 2 --manifest-path "$proot_source/Cargo.toml"
+ nice -n 10 cargo build --locked --release --jobs 2 --manifest-path "$proot_source/Cargo.toml"
+ companion_binary="$CARGO_TARGET_DIR/release/noland-runtime"
+ audit_binary="$CARGO_TARGET_DIR/release/proot"
 fi
 
 # Development image built on this rental. Inventory records the resolved package
@@ -180,7 +184,7 @@ for dir in /opt/noland/tools /opt/noland/tools/proot-next; do
         -z $(find "$dir" -maxdepth 0 -perm /022 -print) ]]
 done
 audit_stage=$(mktemp "${proot_audit}.XXXXXXXX")
-install -o root -g root -m 555 "$CARGO_TARGET_DIR/release/proot" "$audit_stage"
+install -o root -g root -m 555 "$audit_binary" "$audit_stage"
 mv -fT "$audit_stage" "$proot_audit"
 sha256sum "$proot_audit" | cut -d' ' -f1 > "$runtime/companion-proot-audit.sha256"
 if [[ -e /usr/local/bin/noland-runtime ]]; then
@@ -189,7 +193,7 @@ if [[ -e /usr/local/bin/noland-runtime ]]; then
   [[ -z $(find /usr/local/bin/noland-runtime -maxdepth 0 -perm /022 -print) ]]
   cp -p /usr/local/bin/noland-runtime "$runtime/noland-runtime.previous"
 fi
-install -o root -g root -m 755 "$CARGO_TARGET_DIR/release/noland-runtime" /usr/local/bin/noland-runtime.new
+install -o root -g root -m 755 "$companion_binary" /usr/local/bin/noland-runtime.new
 mv /usr/local/bin/noland-runtime.new /usr/local/bin/noland-runtime
 printf '%s\n' "$source_sha" > "$runtime/companion-source.sha256"
 sha256sum /usr/local/bin/noland-runtime | cut -d' ' -f1 > "$runtime/companion-binary.sha256"

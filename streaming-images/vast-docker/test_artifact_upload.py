@@ -68,8 +68,9 @@ print('not-the-approved-package')
 """)
         self.shim('dpkg-query', "print('install ok installed', end='')")
         self.shim('dpkg', """
-import os
-if os.environ.get('PACKAGE_MODIFIED'): print('package content differs')
+import os, sys
+if '--print-architecture' in sys.argv: print(os.environ.get('DEB_ARCH', 'amd64'))
+elif os.environ.get('PACKAGE_MODIFIED'): print('package content differs')
 """)
         self.env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
                     'TRACE': str(self.trace), 'CONTAINER_ID': '42'}
@@ -183,6 +184,9 @@ if os.environ.get('PACKAGE_MODIFIED'): print('package content differs')
         self.sunshine.write_bytes(self.data)
         self.sunshine.chmod(0o755)
         self.assertIn(' current\n', self.phase('check'))
+        self.env['DEB_ARCH'] = 'arm64'
+        self.assertIn(' needs_install\n', self.phase('check'))
+        self.env.pop('DEB_ARCH')
         self.env['PACKAGE_MODIFIED'] = '1'
         self.assertIn(' needs_install\n', self.phase('check'))
         self.env.pop('PACKAGE_MODIFIED')

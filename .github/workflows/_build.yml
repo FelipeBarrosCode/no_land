@@ -75,10 +75,37 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+  docker-artifacts:
+    name: docker-artifacts-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
+        with:
+          workspaces: |
+            runtime-agent
+      - name: Build and verify native Docker provisioning artifacts
+        run: bash scripts/ci/build-docker-artifacts.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: docker-artifacts-${{ matrix.arch }}
+          path: streaming-images/vast-docker/bundled/linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 2
+
   build-unix:
-    needs: remote-agents
+    needs: [remote-agents, docker-artifacts]
     if: >-
-      !cancelled() && (needs.remote-agents.result == 'success' ||
+      !cancelled() && needs.docker-artifacts.result == 'success' && (needs.remote-agents.result == 'success' ||
       (needs.remote-agents.result == 'skipped' && inputs.linux-retry-run-id != ''))
     name: build-${{ matrix.platform }}-${{ matrix.arch }}
     environment: Secrets
@@ -213,6 +240,15 @@ jobs:
           run-id: ${{ inputs.linux-retry-run-id || github.run_id }}
           github-token: ${{ inputs.linux-retry-run-id != '' && github.token || '' }}
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: docker-artifacts-x86_64
+          path: streaming-images/vast-docker/bundled/linux-x86_64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: docker-artifacts-aarch64
+          path: streaming-images/vast-docker/bundled/linux-aarch64
+
       - name: Prepare and verify immutable Linux remote-agent resources
         run: node scripts/prepare-remote-agent-resources.mjs
 
@@ -321,7 +357,7 @@ jobs:
 
   build-windows:
     if: inputs.linux-retry-run-id == ''
-    needs: remote-agents
+    needs: [remote-agents, docker-artifacts]
     name: build-windows-${{ matrix.arch }}
     environment: Secrets
     permissions:
@@ -379,6 +415,15 @@ jobs:
         with:
           name: remote-agents-aarch64
           path: state-agent/prebuilt/aarch64
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: docker-artifacts-x86_64
+          path: streaming-images/vast-docker/bundled/linux-x86_64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: docker-artifacts-aarch64
+          path: streaming-images/vast-docker/bundled/linux-aarch64
 
       - name: Prepare and verify immutable Linux remote-agent resources
         run: node scripts/prepare-remote-agent-resources.mjs
