@@ -62,11 +62,13 @@ jobs:
             vm-cloud-mic-agent
             runtime-agent
       - name: Install agent build dependencies
+        timeout-minutes: 15
         run: |
-          sudo apt-get update
           # Explicitly select Ubuntu's libunwind-dev instead of the conflicting
           # LLVM development variant preinstalled on Ubuntu 22.04 runners.
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+          bash scripts/ci/install-release-apt-deps.sh \
+            clang llvm libelf-dev zlib1g-dev pkg-config libunwind-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - name: Build and verify native remote agents
         run: bash scripts/ci/build-remote-agents.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -187,19 +189,7 @@ jobs:
             gstreamer1.0-vaapi gstreamer1.0-x gstreamer1.0-pipewire rpm2cpio libssl-dev libopus-dev
             libpulse-dev patchelf lintian
           )
-          # Mirrors can drop a package version between refreshing the index and downloading it.
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=2 -o Acquire::http::No-Cache=true \
-                -o APT::Update::Error-Mode=any update &&
-              sudo apt-get -o Acquire::Retries=2 install -y "${packages[@]}"; then
-              exit 0
-            fi
-            if (( attempt < 3 )); then
-              echo "APT attempt $attempt failed; refreshing package indexes before retry."
-              sleep "$((attempt * 10))"
-            fi
-          done
-          exit 1
+          bash scripts/ci/install-release-apt-deps.sh "${packages[@]}"
 
       - name: Require Apple production credentials
         if: matrix.platform == 'macos'
