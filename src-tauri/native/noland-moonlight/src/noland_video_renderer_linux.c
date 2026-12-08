@@ -20,6 +20,13 @@
 #define NL_X11_SINK_COUNT 3
 #define NL_WAYLAND_SINK_COUNT 1
 #define NL_SINK_READY_TIMEOUT (2 * GST_SECOND)
+#define NL_IDR_RETRY_US (2U * 1000U * 1000U)
+#define NL_RECOVERY_HEALTHY_US (10U * 1000U * 1000U)
+#define NL_RECOVERY_MAX_ATTEMPTS 3U
+/* Like Moonlight's internal DR_CLEANUP: free the DU without acknowledging an
+ * unsubmitted IDR or requesting another refresh. LiCompleteVideoFrame only
+ * acts on DR_OK and DR_NEED_IDR in the bundled moonlight-common-c. */
+#define NL_FRAME_DISCARDED (-1000)
 
 typedef enum nl_linux_codec {
   NL_LINUX_CODEC_UNKNOWN = 0,
@@ -46,6 +53,8 @@ typedef struct nl_linux_video_context {
   GstElement* pipeline;
   GstAppSrc* appsrc;
   GstBus* bus;
+  GstMessage* pending_error;
+  bool accept_runtime_errors;
   GstElement* decoder;
   GstElement* render_queue;
   GstElement* sink;
@@ -62,12 +71,23 @@ typedef struct nl_linux_video_context {
   int redraw_rate;
   pthread_t frame_thread;
   pthread_mutex_t mutex;
+  /* Serializes geometry changes and sink publication/removal, not streaming probes. */
+  pthread_mutex_t surface_mutex;
   bool mutex_initialized;
   bool frame_thread_started;
   bool running;
   bool using_software_decoder;
+  uint32_t decoder_policy;
   bool fallback_attempted;
+  bool surface_visible;
+  bool visibility_reset_pending;
+  bool visibility_suspended;
+  bool visibility_idr_pending;
   bool awaiting_idr;
+  bool idr_request_pending;
+  unsigned int recovery_attempts;
+  uint64_t idr_requested_us;
+  uint64_t healthy_since_us;
   bool fatal_error;
   int sink_index;
   uint32_t disabled_sinks;
@@ -135,8 +155,14 @@ static nl_linux_video_context_t* nl_linux_ensure_context(nl_video_renderer_t* re
     free(context);
     return NULL;
   }
+  if (pthread_mutex_init(&context->surface_mutex, NULL) != 0) {
+    pthread_mutex_destroy(&context->mutex);
+    free(context);
+    return NULL;
+  }
   context->mutex_initialized = true;
   context->sink_index = NL_SINK_INDEX_NONE;
+  context->surface_visible = true;
   context->renderer = renderer;
   renderer->platform_context = context;
   return context;
@@ -461,6 +487,17 @@ static void nl_linux_apply_wayland_display_context(GstElement* element,
   gst_context_unref(context);
 }
 
+static void nl_linux_set_render_area(GstElement* element, uint32_t width, uint32_t height) {
+  GstElementFactory* factory = gst_element_get_factory(element);
+  const gchar* name = factory != NULL ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : NULL;
+  // X11 sinks cache the initial window geometry when input/event handling is
+  // disabled. Full-window mode plus expose refreshes that geometry after resize.
+  bool x11 = name != NULL && (strcmp(name, "xvimagesink") == 0 || strcmp(name, "ximagesink") == 0);
+  gst_video_overlay_set_render_rectangle(GST_VIDEO_OVERLAY(element), 0, 0,
+                                         x11 ? -1 : (gint)width,
+                                         x11 ? -1 : (gint)height);
+}
+
 static void nl_linux_set_overlay_handle(GstElement* element,
                                         uintptr_t handle,
                                         uint32_t width,
@@ -469,11 +506,7 @@ static void nl_linux_set_overlay_handle(GstElement* element,
   gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(element), (guintptr)handle);
   gst_video_overlay_handle_events(GST_VIDEO_OVERLAY(element), FALSE);
   if (width > 0 && height > 0) {
-    gst_video_overlay_set_render_rectangle(GST_VIDEO_OVERLAY(element),
-                                           0,
-                                           0,
-                                           (gint)width,
-                                           (gint)height);
+    nl_linux_set_render_area(element, width, height);
   }
 }
 
@@ -483,6 +516,23 @@ static GstBusSyncReply nl_linux_bus_sync(GstBus* bus,
   nl_linux_video_context_t* context = (nl_linux_video_context_t*)data;
   (void)bus;
   if (context == NULL) return GST_BUS_PASS;
+
+  if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+    bool deferred;
+    pthread_mutex_lock(&context->mutex);
+    deferred = context->running && context->accept_runtime_errors;
+    if (deferred && context->pending_error == NULL) {
+      context->pending_error = gst_message_ref(message);
+    }
+    pthread_mutex_unlock(&context->mutex);
+    if (deferred) {
+      /* Publish before waking: waking before GStreamer queues the message races
+       * a pull thread with no incoming frames. Never rebuild on this callback. */
+      gst_message_unref(message);
+      LiWakeWaitForVideoFrame();
+      return GST_BUS_DROP;
+    }
+  }
 
   if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_NEED_CONTEXT) {
     const gchar* context_type = NULL;
@@ -506,6 +556,7 @@ static GstBusSyncReply nl_linux_bus_sync(GstBus* bus,
     uintptr_t window_handle;
     uint32_t width;
     uint32_t height;
+    pthread_mutex_lock(&context->surface_mutex);
     pthread_mutex_lock(&context->mutex);
     window_handle = context->window_handle;
     width = context->surface_width;
@@ -515,6 +566,7 @@ static GstBusSyncReply nl_linux_bus_sync(GstBus* bus,
                                 window_handle,
                                 width,
                                 height);
+    pthread_mutex_unlock(&context->surface_mutex);
     gst_message_unref(message);
     return GST_BUS_DROP;
   }
@@ -522,7 +574,17 @@ static GstBusSyncReply nl_linux_bus_sync(GstBus* bus,
 }
 
 static void nl_linux_destroy_pipeline(nl_linux_video_context_t* context) {
+  GstMessage* pending_error;
   if (context == NULL) return;
+  pthread_mutex_lock(&context->mutex);
+  context->accept_runtime_errors = false;
+  pending_error = context->pending_error;
+  context->pending_error = NULL;
+  pthread_mutex_unlock(&context->mutex);
+  if (pending_error != NULL) gst_message_unref(pending_error);
+  pthread_mutex_lock(&context->surface_mutex);
+  context->sink = NULL;
+  pthread_mutex_unlock(&context->surface_mutex);
   if (context->pipeline != NULL) {
     gst_element_set_state(context->pipeline, GST_STATE_NULL);
   }
@@ -541,7 +603,6 @@ static void nl_linux_destroy_pipeline(nl_linux_video_context_t* context) {
   }
   context->decoder = NULL;
   context->render_queue = NULL;
-  context->sink = NULL;
   context->overlay = NULL;
   context->decoder_name[0] = '\0';
   context->sink_name[0] = '\0';
@@ -615,6 +676,9 @@ static int nl_linux_build_pipeline(nl_linux_video_context_t* context,
       !nl_linux_get_sink_description(context, sink_index, &sink_description)) {
     return -1;
   }
+  /* Enforce at the construction boundary too, including sink rebuilds. */
+  if ((software_decoder && context->decoder_policy == NL_DECODER_POLICY_HARDWARE) ||
+      (!software_decoder && context->decoder_policy == NL_DECODER_POLICY_SOFTWARE)) return -1;
   if (!nl_linux_factory_exists(sink_description.name)) return -1;
 
   nl_linux_destroy_pipeline(context);
@@ -667,10 +731,11 @@ static int nl_linux_build_pipeline(nl_linux_video_context_t* context,
                "halignment", 0,
                "valignment", 1,
                "line-alignment", 0,
-               "xpos", 16,
-               "ypos", 16,
+               "xpad", 8,
+               "ypad", 8,
                "shaded-background", TRUE,
-               "font-desc", "monospace 12",
+               "auto-resize", FALSE,
+               "font-desc", "monospace 9",
                NULL);
   {
     char overlay_text[NL_OVERLAY_TEXT_MAX];
@@ -766,11 +831,6 @@ static int nl_linux_build_pipeline(nl_linux_video_context_t* context,
     nl_linux_apply_wayland_display_context(pipeline, context->display_handle);
     nl_linux_apply_wayland_display_context(sink, context->display_handle);
   }
-  nl_linux_set_overlay_handle(sink,
-                              context->window_handle,
-                              context->surface_width,
-                              context->surface_height);
-
   bus = gst_element_get_bus(pipeline);
   if (bus == NULL) goto fail;
   gst_bus_set_sync_handler(bus, nl_linux_bus_sync, context, NULL);
@@ -780,7 +840,20 @@ static int nl_linux_build_pipeline(nl_linux_video_context_t* context,
   context->bus = bus;
   context->decoder = decoder;
   context->render_queue = render_queue;
-  context->sink = sink;
+  /* Publish with the latest geometry: resize may have arrived during rebuild. */
+  pthread_mutex_lock(&context->surface_mutex);
+  {
+    uintptr_t handle;
+    uint32_t width, height;
+    pthread_mutex_lock(&context->mutex);
+    handle = context->window_handle;
+    width = context->surface_width;
+    height = context->surface_height;
+    pthread_mutex_unlock(&context->mutex);
+    nl_linux_set_overlay_handle(sink, handle, width, height);
+    context->sink = sink;
+  }
+  pthread_mutex_unlock(&context->surface_mutex);
   context->overlay = overlay;
   context->using_software_decoder = software_decoder;
   context->sink_index = sink_index;
@@ -821,6 +894,9 @@ static int nl_linux_build_pipeline(nl_linux_video_context_t* context,
     return -1;
   }
 
+  pthread_mutex_lock(&context->mutex);
+  context->accept_runtime_errors = true;
+  pthread_mutex_unlock(&context->mutex);
   g_printerr("[noland-video] selected %s decoder=%s sink=%s\n",
              software_decoder ? "software" : "hardware",
              decoder_name,
@@ -886,6 +962,8 @@ static int nl_linux_create_pipeline(nl_linux_video_context_t* context,
     return -1;
   }
 
+  if (force_software && context->decoder_policy == NL_DECODER_POLICY_HARDWARE) return -1;
+  force_software = force_software || context->decoder_policy == NL_DECODER_POLICY_SOFTWARE;
   nl_linux_destroy_pipeline(context);
   if (!force_software) {
     for (candidate = codec.hardware_decoders; *candidate != NULL; candidate++) {
@@ -900,6 +978,11 @@ static int nl_linux_create_pipeline(nl_linux_video_context_t* context,
     }
   }
 
+  if (context->decoder_policy == NL_DECODER_POLICY_HARDWARE) {
+    g_printerr("[noland-video] forced hardware decode unavailable for format=0x%x; software fallback forbidden\n",
+               context->video_format);
+    return -1;
+  }
   if (!nl_linux_factory_exists(codec.software_decoder)) {
     g_printerr("[noland-video] deterministic software fallback is unavailable: %s\n",
                codec.software_decoder);
@@ -928,9 +1011,99 @@ static bool nl_linux_is_running(nl_linux_video_context_t* context) {
 static void nl_linux_begin_idr_recovery(nl_linux_video_context_t* context) {
   if (context == NULL) return;
   pthread_mutex_lock(&context->mutex);
-  context->awaiting_idr = true;
+  if (context->running) {
+    context->awaiting_idr = true;
+    context->idr_request_pending = true;
+    context->healthy_since_us = 0U;
+  }
   pthread_mutex_unlock(&context->mutex);
-  LiRequestIdrFrame();
+}
+
+static void nl_linux_fail(nl_linux_video_context_t* context, const char* reason) {
+  char message[256];
+  bool already_failed;
+  pthread_mutex_lock(&context->mutex);
+  already_failed = context->fatal_error;
+  context->fatal_error = true;
+  context->running = false;
+  snprintf(message, sizeof(message),
+           "Linux video failed: policy=%s fmt=0x%x decoder=%s%s: %.120s",
+           context->decoder_policy == NL_DECODER_POLICY_HARDWARE ? "hardware" :
+           context->decoder_policy == NL_DECODER_POLICY_SOFTWARE ? "software" : "automatic",
+           context->video_format,
+           context->decoder_name[0] != '\0' ? context->decoder_name : "unavailable",
+           context->decoder_policy == NL_DECODER_POLICY_HARDWARE ? " (software fallback forbidden)" : "",
+           reason);
+  pthread_mutex_unlock(&context->mutex);
+  LiWakeWaitForVideoFrame();
+  if (already_failed) return;
+  g_printerr("[noland-video] %s\n", message);
+  /* Queue an event only. The runtime actor stops/joins us from another thread. */
+  if (context->renderer->decoder_failure_callback != NULL) {
+    context->renderer->decoder_failure_callback(
+        context->renderer->decoder_failure_user_data, message);
+  }
+}
+
+static int nl_linux_fail_recovery(nl_linux_video_context_t* context) {
+  nl_linux_fail(context, "compressed pipeline recovery failed or exhausted");
+  return NL_FRAME_DISCARDED;
+}
+
+/* Called on the pull thread, never from a GStreamer streaming callback.
+ * READY clears appsrc, parser and decoder state without replacing elements or
+ * changing decoder/sink selection, caps, overlay or queue settings. Decoded
+ * render-queue drops do not come here: they leave reference frames intact. */
+static int nl_linux_recover_compressed(nl_linux_video_context_t* context,
+                                        bool reset_pipeline) {
+  GstStateChangeReturn state_result;
+  bool exhausted;
+  pthread_mutex_lock(&context->mutex);
+  if (!context->running || context->fatal_error) {
+    pthread_mutex_unlock(&context->mutex);
+    return NL_FRAME_DISCARDED;
+  }
+  exhausted = context->recovery_attempts >= NL_RECOVERY_MAX_ATTEMPTS;
+  if (!exhausted) context->recovery_attempts += 1U;
+  context->awaiting_idr = true;
+  context->idr_request_pending = false;
+  context->healthy_since_us = 0U;
+  pthread_mutex_unlock(&context->mutex);
+  if (exhausted) return nl_linux_fail_recovery(context);
+
+  if (reset_pipeline) {
+    g_printerr("[noland-video] resetting stale compressed pipeline (%u/%u), "
+               "decoder=%s sink=%s\n",
+               context->recovery_attempts, NL_RECOVERY_MAX_ATTEMPTS,
+               context->decoder_name, context->sink_name);
+    state_result = gst_element_set_state(context->pipeline, GST_STATE_READY);
+    if (state_result != GST_STATE_CHANGE_FAILURE) {
+      state_result = gst_element_get_state(context->pipeline, NULL, NULL,
+                                           NL_SINK_READY_TIMEOUT);
+    }
+    if (!nl_linux_is_running(context)) return NL_FRAME_DISCARDED;
+    if (state_result != GST_STATE_CHANGE_SUCCESS ||
+        gst_app_src_get_current_level_bytes(context->appsrc) != 0U) {
+      return nl_linux_fail_recovery(context);
+    }
+    state_result = gst_element_set_state(context->pipeline, GST_STATE_PLAYING);
+    /* Stop may race a state change. Stop also sets NULL again after joining. */
+    if (!nl_linux_is_running(context)) {
+      gst_element_set_state(context->pipeline, GST_STATE_NULL);
+      return NL_FRAME_DISCARDED;
+    }
+    if (state_result == GST_STATE_CHANGE_FAILURE) {
+      return nl_linux_fail_recovery(context);
+    }
+    nl_linux_set_backpressure(context, false, LiGetMicroseconds());
+  }
+
+  pthread_mutex_lock(&context->mutex);
+  context->idr_requested_us = LiGetMicroseconds();
+  exhausted = !context->running;
+  pthread_mutex_unlock(&context->mutex);
+  /* Completion coordinates Moonlight's queue/state reset and the sole request. */
+  return exhausted ? NL_FRAME_DISCARDED : DR_NEED_IDR;
 }
 
 static bool nl_linux_rebuild_with_next_sink(nl_linux_video_context_t* context) {
@@ -983,6 +1156,7 @@ static bool nl_linux_rebuild_with_software(nl_linux_video_context_t* context) {
 
   pthread_mutex_lock(&context->mutex);
   should_rebuild = context->running &&
+                   context->decoder_policy == NL_DECODER_POLICY_AUTOMATIC &&
                    !context->using_software_decoder &&
                    !context->fallback_attempted;
   if (should_rebuild) context->fallback_attempted = true;
@@ -993,12 +1167,7 @@ static bool nl_linux_rebuild_with_software(nl_linux_video_context_t* context) {
   if (nl_linux_create_pipeline(context, true, 0) != 0 ||
       gst_element_set_state(context->pipeline, GST_STATE_PLAYING) ==
           GST_STATE_CHANGE_FAILURE) {
-    g_printerr("[noland-video] software decoder fallback failed\n");
-    pthread_mutex_lock(&context->mutex);
-    context->fatal_error = true;
-    context->running = false;
-    pthread_mutex_unlock(&context->mutex);
-    LiWakeWaitForVideoFrame();
+    nl_linux_fail(context, "software decoder fallback failed");
     return false;
   }
 
@@ -1006,16 +1175,25 @@ static bool nl_linux_rebuild_with_software(nl_linux_video_context_t* context) {
   return true;
 }
 
+static GstMessage* nl_linux_next_bus_message(nl_linux_video_context_t* context) {
+  GstMessage* message;
+  pthread_mutex_lock(&context->mutex);
+  message = context->pending_error;
+  context->pending_error = NULL;
+  pthread_mutex_unlock(&context->mutex);
+  return message != NULL ? message : gst_bus_pop_filtered(
+      context->bus, (GstMessageType)(GST_MESSAGE_ERROR | GST_MESSAGE_WARNING));
+}
+
 static void nl_linux_process_bus_messages(nl_video_renderer_t* renderer) {
   nl_linux_video_context_t* context = nl_linux_context(renderer);
   GstMessage* message;
   bool fatal_error = false;
   bool sink_error = false;
+  char failure_reason[160] = "GStreamer pipeline error";
   if (context == NULL || context->bus == NULL) return;
 
-  while ((message = gst_bus_pop_filtered(
-              context->bus,
-              (GstMessageType)(GST_MESSAGE_ERROR | GST_MESSAGE_WARNING))) != NULL) {
+  while ((message = nl_linux_next_bus_message(context)) != NULL) {
     GError* error = NULL;
     gchar* debug = NULL;
     if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
@@ -1024,6 +1202,9 @@ static void nl_linux_process_bus_messages(nl_video_renderer_t* renderer) {
                  GST_OBJECT_NAME(GST_MESSAGE_SRC(message)),
                  error != NULL ? error->message : "unknown",
                  debug != NULL ? debug : "no details");
+      snprintf(failure_reason, sizeof(failure_reason), "%s: %s",
+               GST_OBJECT_NAME(GST_MESSAGE_SRC(message)),
+               error != NULL ? error->message : "unknown GStreamer error");
       sink_error = nl_linux_message_from_sink(context, message);
       fatal_error = true;
     } else {
@@ -1043,11 +1224,56 @@ static void nl_linux_process_bus_messages(nl_video_renderer_t* renderer) {
   if (sink_error && nl_linux_rebuild_with_next_sink(context)) return;
   if (nl_linux_rebuild_with_software(context)) return;
 
+  nl_linux_fail(context, failure_reason);
+}
+
+/* Only the pull thread changes pipeline state for planned visibility changes.
+ * Latch every hide, even if a show overtakes it before the next pull. */
+static bool nl_linux_apply_visibility(nl_linux_video_context_t* context) {
+  bool reset, visible;
+  GstStateChangeReturn state_result;
   pthread_mutex_lock(&context->mutex);
-  context->fatal_error = true;
-  context->running = false;
+  reset = context->visibility_reset_pending;
+  context->visibility_reset_pending = false;
+  visible = context->surface_visible;
   pthread_mutex_unlock(&context->mutex);
-  LiWakeWaitForVideoFrame();
+
+  if (reset && !context->visibility_suspended) {
+    state_result = gst_element_set_state(context->pipeline, GST_STATE_READY);
+    if (state_result != GST_STATE_CHANGE_FAILURE) {
+      state_result = gst_element_get_state(context->pipeline, NULL, NULL,
+                                           NL_SINK_READY_TIMEOUT);
+    }
+    if (!nl_linux_is_running(context)) return false;
+    if (state_result != GST_STATE_CHANGE_SUCCESS ||
+        gst_app_src_get_current_level_bytes(context->appsrc) != 0U) {
+      nl_linux_fail_recovery(context);
+      return false;
+    }
+    context->visibility_suspended = true;
+    context->visibility_idr_pending = false;
+    pthread_mutex_lock(&context->mutex);
+    context->awaiting_idr = true;
+    context->idr_request_pending = false;
+    context->healthy_since_us = 0U;
+    pthread_mutex_unlock(&context->mutex);
+    nl_linux_reset_latency_state(context);
+  }
+  if (!visible) return false;
+  if (context->visibility_suspended) {
+    state_result = gst_element_set_state(context->pipeline, GST_STATE_PLAYING);
+    if (!nl_linux_is_running(context)) {
+      gst_element_set_state(context->pipeline, GST_STATE_NULL);
+      return false;
+    }
+    if (state_result == GST_STATE_CHANGE_FAILURE) {
+      nl_linux_fail_recovery(context);
+      return false;
+    }
+    context->visibility_suspended = false;
+    context->visibility_idr_pending = true;
+  }
+  return true;
 }
 
 static void* nl_linux_frame_thread(void* data) {
@@ -1061,15 +1287,18 @@ static void* nl_linux_frame_thread(void* data) {
     int result;
 
     if (context == NULL || !nl_linux_is_running(context)) break;
-    nl_linux_process_bus_messages(renderer);
+    if (nl_linux_apply_visibility(context)) nl_linux_process_bus_messages(renderer);
     if (!nl_linux_is_running(context)) break;
 
-    if (!LiWaitForNextVideoFrame(&handle, &decode_unit)) {
+    if (!LiWaitForNextVideoFrameForProcessing(&handle, &decode_unit)) {
       if (!nl_linux_is_running(context)) break;
       continue;
     }
     if (decode_unit == NULL) {
-      if (handle != NULL) LiCompleteVideoFrame(handle, DR_NEED_IDR);
+      if (handle != NULL) {
+        LiCompleteVideoFrame(handle, nl_linux_apply_visibility(context)
+                    ? nl_linux_recover_compressed(context, true) : NL_FRAME_DISCARDED);
+      }
       continue;
     }
 
@@ -1090,8 +1319,11 @@ static void* nl_linux_frame_thread(void* data) {
                                              decode_unit,
                                              &metadata)
                  : nl_video_renderer_submit_frame(renderer, decode_unit, &metadata);
+    // The generic not-ready path returns OK without submitting; never acknowledge
+    // that as an accepted IDR if detach/stop overtook this pull.
+    if (!nl_video_renderer_is_ready(renderer)) result = NL_FRAME_DISCARDED;
     LiCompleteVideoFrame(handle, result);
-    nl_linux_process_bus_messages(renderer);
+    if (nl_linux_apply_visibility(context)) nl_linux_process_bus_messages(renderer);
   }
   return NULL;
 }
@@ -1141,6 +1373,48 @@ void nl_video_renderer_platform_attach_surface(nl_video_renderer_t* renderer,
                               surface->height);
 }
 
+void nl_video_renderer_platform_set_surface_visible(nl_video_renderer_t* renderer,
+                                                    bool visible) {
+  nl_linux_video_context_t* context = nl_linux_ensure_context(renderer);
+  if (context == NULL) return;
+  pthread_mutex_lock(&context->mutex);
+  if (context->surface_visible != visible) {
+    context->surface_visible = visible;
+    if (!visible) context->visibility_reset_pending = true;
+  }
+  /* The depacketizer queue does not exist before start or after stop. */
+  if (context->running) LiWakeWaitForVideoFrame();
+  pthread_mutex_unlock(&context->mutex);
+}
+
+void nl_video_renderer_platform_resize_surface(nl_video_renderer_t* renderer,
+                                               uint32_t width, uint32_t height) {
+  nl_linux_video_context_t* context = nl_linux_context(renderer);
+  GstElement* sink;
+  if (context == NULL || width == 0 || height == 0) return;
+
+  pthread_mutex_lock(&context->surface_mutex);
+  pthread_mutex_lock(&context->mutex);
+  if (context->window_handle == 0) {
+    pthread_mutex_unlock(&context->mutex);
+    pthread_mutex_unlock(&context->surface_mutex);
+    return;
+  }
+  context->surface_width = width;
+  context->surface_height = height;
+  pthread_mutex_unlock(&context->mutex);
+  sink = context->sink != NULL ? gst_object_ref(context->sink) : NULL;
+  if (sink != NULL) {
+    if (GST_IS_VIDEO_OVERLAY(sink)) {
+      nl_linux_set_render_area(sink, width, height);
+      gst_video_overlay_expose(GST_VIDEO_OVERLAY(sink));
+      g_printerr("[noland-video] refreshed render area for surface %ux%u\n", width, height);
+    }
+    gst_object_unref(sink);
+  }
+  pthread_mutex_unlock(&context->surface_mutex);
+}
+
 void nl_video_renderer_platform_detach_surface(nl_video_renderer_t* renderer) {
   nl_linux_video_context_t* context = nl_linux_context(renderer);
   if (context == NULL) return;
@@ -1167,8 +1441,16 @@ int nl_video_renderer_platform_setup(nl_video_renderer_t* renderer,
   context->width = width;
   context->height = height;
   context->redraw_rate = redraw_rate;
+  context->decoder_policy = renderer->decoder_policy;
   context->fallback_attempted = false;
-  context->awaiting_idr = false;
+  context->visibility_suspended = false;
+  context->visibility_idr_pending = false;
+  context->visibility_reset_pending = !context->surface_visible;
+  context->awaiting_idr = true;
+  context->idr_request_pending = false;
+  context->recovery_attempts = 0U;
+  context->idr_requested_us = 0U;
+  context->healthy_since_us = 0U;
   context->fatal_error = false;
   context->sink_index = NL_SINK_INDEX_NONE;
   context->disabled_sinks = 0;
@@ -1188,10 +1470,7 @@ void nl_video_renderer_platform_start(nl_video_renderer_t* renderer) {
       GST_STATE_CHANGE_FAILURE) {
     if (!nl_linux_rebuild_with_next_sink(context) &&
         !nl_linux_rebuild_with_software(context)) {
-      g_printerr("[noland-video] failed to start GStreamer video pipeline\n");
-      pthread_mutex_lock(&context->mutex);
-      context->running = false;
-      pthread_mutex_unlock(&context->mutex);
+      nl_linux_fail(context, "failed to start GStreamer video pipeline");
       return;
     }
   }
@@ -1199,10 +1478,7 @@ void nl_video_renderer_platform_start(nl_video_renderer_t* renderer) {
   if (pthread_create(&context->frame_thread, NULL, nl_linux_frame_thread, renderer) == 0) {
     context->frame_thread_started = true;
   } else {
-    pthread_mutex_lock(&context->mutex);
-    context->running = false;
-    pthread_mutex_unlock(&context->mutex);
-    LiWakeWaitForVideoFrame();
+    nl_linux_fail(context, "could not create video decoder thread");
     gst_element_set_state(context->pipeline, GST_STATE_NULL);
   }
 }
@@ -1229,6 +1505,8 @@ void nl_video_renderer_platform_stop(nl_video_renderer_t* renderer) {
     pthread_join(context->frame_thread, NULL);
     context->frame_thread_started = false;
   }
+  /* A recovery already in progress may have raced the first NULL transition. */
+  if (context->pipeline != NULL) gst_element_set_state(context->pipeline, GST_STATE_NULL);
   nl_linux_reset_latency_state(context);
 }
 
@@ -1237,7 +1515,10 @@ void nl_video_renderer_platform_cleanup(nl_video_renderer_t* renderer) {
   if (context == NULL) return;
   nl_video_renderer_platform_stop(renderer);
   nl_linux_destroy_pipeline(context);
-  if (context->mutex_initialized) pthread_mutex_destroy(&context->mutex);
+  if (context->mutex_initialized) {
+    pthread_mutex_destroy(&context->surface_mutex);
+    pthread_mutex_destroy(&context->mutex);
+  }
   free(context);
   renderer->platform_context = NULL;
 }
@@ -1255,44 +1536,66 @@ int nl_video_renderer_platform_submit_frame(nl_video_renderer_t* renderer,
   guint64 queued_bytes;
   GstFlowReturn flow;
   bool awaiting_idr;
-  bool fatal_error;
+  bool request_pending;
+  bool inactive;
+  uint64_t requested_us;
+  uint64_t now_us;
 
-  if (context == NULL || context->appsrc == NULL || decode_unit == NULL) {
+  if (context == NULL || context->appsrc == NULL) return NL_FRAME_DISCARDED;
+
+  if (!nl_linux_apply_visibility(context)) return NL_FRAME_DISCARDED;
+  if (context->visibility_idr_pending) {
+    context->visibility_idr_pending = false;
+    pthread_mutex_lock(&context->mutex);
+    context->awaiting_idr = true;
+    context->idr_requested_us = LiGetMicroseconds();
+    pthread_mutex_unlock(&context->mutex);
+    /* Flush Moonlight's queued pre-resume units and request exactly one IDR.
+     * A planned transition does not spend the error recovery budget. */
     return DR_NEED_IDR;
   }
-
+  now_us = LiGetMicroseconds();
   pthread_mutex_lock(&context->mutex);
   awaiting_idr = context->awaiting_idr;
-  fatal_error = context->fatal_error;
-  if (awaiting_idr && decode_unit->frameType == FRAME_TYPE_IDR) {
-    context->awaiting_idr = false;
-    awaiting_idr = false;
-  }
+  request_pending = context->idr_request_pending;
+  requested_us = context->idr_requested_us;
+  inactive = context->fatal_error || !context->running;
   pthread_mutex_unlock(&context->mutex);
-  if (fatal_error || awaiting_idr) return DR_NEED_IDR;
+  if (inactive) return NL_FRAME_DISCARDED;
+  if (request_pending) return nl_linux_recover_compressed(context, false);
+  if (decode_unit == NULL) return nl_linux_recover_compressed(context, true);
+  if (awaiting_idr && decode_unit->frameType != FRAME_TYPE_IDR) {
+    if (now_us >= requested_us && now_us - requested_us >= NL_IDR_RETRY_US) {
+      return nl_linux_recover_compressed(context, true);
+    }
+    return NL_FRAME_DISCARDED;
+  }
 
   for (entry = decode_unit->bufferList; entry != NULL; entry = entry->next) {
-    if (entry->data != NULL && entry->length > 0) total += (size_t)entry->length;
+    if (entry->data != NULL && entry->length > 0) {
+      if ((size_t)entry->length > NL_INPUT_MAX_BYTES - total) {
+        /* An AU that cannot fit even an empty source cannot recover by retrying. */
+        g_printerr("[noland-video] compressed AU exceeds %u-byte input limit\n",
+                   NL_INPUT_MAX_BYTES);
+        return nl_linux_fail_recovery(context);
+      }
+      total += (size_t)entry->length;
+    }
   }
-  if (total == 0) return DR_NEED_IDR;
+  if (total == 0) return nl_linux_recover_compressed(context, true);
 
   queued_bytes = gst_app_src_get_current_level_bytes(context->appsrc);
-  if (total > NL_INPUT_MAX_BYTES ||
-      queued_bytes > (guint64)NL_INPUT_MAX_BYTES - (guint64)total) {
-    g_printerr("[noland-video] rejecting compressed AU of %zu bytes at queued level "
-               "%" G_GUINT64_FORMAT "/%u; requesting IDR\n",
-               total,
-               queued_bytes,
-               NL_INPUT_MAX_BYTES);
-    nl_linux_begin_idr_recovery(context);
-    return DR_NEED_IDR;
+  if (queued_bytes > (guint64)NL_INPUT_MAX_BYTES - (guint64)total) {
+    g_printerr("[noland-video] compressed AU of %zu bytes exceeds remaining space "
+               "at queued level %" G_GUINT64_FORMAT "/%u\n",
+               total, queued_bytes, NL_INPUT_MAX_BYTES);
+    return nl_linux_recover_compressed(context, true);
   }
 
   buffer = gst_buffer_new_allocate(NULL, total, NULL);
   if (buffer == NULL || !gst_buffer_map(buffer, &map, GST_MAP_WRITE)) {
     if (buffer != NULL) gst_buffer_unref(buffer);
-    nl_linux_begin_idr_recovery(context);
-    return DR_NEED_IDR;
+    return nl_linux_recover_compressed(context, true);
   }
   for (entry = decode_unit->bufferList; entry != NULL; entry = entry->next) {
     if (entry->data == NULL || entry->length <= 0) continue;
@@ -1312,11 +1615,28 @@ int nl_video_renderer_platform_submit_frame(nl_video_renderer_t* renderer,
     GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
   }
 
+  /* Serialize the last visibility check with publication. appsrc is explicitly
+   * nonblocking: no compressed unit may cross a completed hide command. */
+  pthread_mutex_lock(&context->mutex);
+  if (!context->surface_visible || context->visibility_reset_pending || !context->running) {
+    pthread_mutex_unlock(&context->mutex);
+    gst_buffer_unref(buffer);
+    return NL_FRAME_DISCARDED;
+  }
   flow = gst_app_src_push_buffer(context->appsrc, buffer);
+  pthread_mutex_unlock(&context->mutex);
   (void)frame;
   if (flow != GST_FLOW_OK) {
-    nl_linux_begin_idr_recovery(context);
-    return DR_NEED_IDR;
+    return nl_linux_recover_compressed(context, true);
   }
+  now_us = LiGetMicroseconds();
+  pthread_mutex_lock(&context->mutex);
+  if (decode_unit->frameType == FRAME_TYPE_IDR) context->awaiting_idr = false;
+  if (context->healthy_since_us == 0U) context->healthy_since_us = now_us;
+  if (now_us >= context->healthy_since_us &&
+      now_us - context->healthy_since_us >= NL_RECOVERY_HEALTHY_US) {
+    context->recovery_attempts = 0U;
+  }
+  pthread_mutex_unlock(&context->mutex);
   return DR_OK;
 }

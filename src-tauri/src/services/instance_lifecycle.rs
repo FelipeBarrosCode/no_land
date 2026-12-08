@@ -13,7 +13,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         app_state::{
-            BackupPerformanceMode, InstanceState, MoonlightState, OrchestrationState,
+            ExecutionBackend, InstanceState, MoonlightState, OrchestrationState,
             PostWireGuardSetupState, ProvisionedServerState, WireGuardState,
         },
         vast::VastInstance,
@@ -32,11 +32,65 @@ use super::{
 /// Its Drop cannot accidentally reopen admission while the delete is in flight.
 #[derive(Default)]
 struct LifecycleReservations {
-    actions: HashMap<u64, String>,
+    actions: HashMap<(u64, ActionAccess), String>,
     destroying: HashSet<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ActionAccess {
+    Exclusive,
+    CloudDeletion,
+    StorageTransfer,
+    Stream,
+    FileTransfer,
+    WorkspaceTransfer,
+}
+
+impl ActionAccess {
+    fn compatible(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (
+                Self::Stream,
+                Self::CloudDeletion
+                    | Self::StorageTransfer
+                    | Self::FileTransfer
+                    | Self::WorkspaceTransfer
+            ) | (
+                Self::CloudDeletion
+                    | Self::StorageTransfer
+                    | Self::FileTransfer
+                    | Self::WorkspaceTransfer,
+                Self::Stream
+            ) | (Self::CloudDeletion, Self::WorkspaceTransfer)
+                | (Self::WorkspaceTransfer, Self::CloudDeletion)
+        )
+    }
+}
+
 impl LifecycleReservations {
+    fn reserve(&mut self, instance_id: u64, action: &str, access: ActionAccess) -> AppResult<()> {
+        self.check_not_destroying(instance_id)?;
+        if let Some((_, running)) = self
+            .actions
+            .iter()
+            .filter(|((instance, _), _)| *instance == instance_id)
+            .filter(|((_, held), _)| !access.compatible(*held))
+            .min_by_key(|((_, held), _)| {
+                !matches!(
+                    held,
+                    ActionAccess::CloudDeletion | ActionAccess::StorageTransfer
+                )
+            })
+        {
+            return Err(AppError::InstanceBusy(format!(
+                "{action} cannot run on rental {instance_id} while {running} is in progress."
+            )));
+        }
+        self.actions.insert((instance_id, access), action.into());
+        Ok(())
+    }
+
     fn check_not_destroying(&self, instance_id: u64) -> AppResult<()> {
         if self.destroying.contains(&instance_id) {
             return Err(AppError::Command(
@@ -46,15 +100,15 @@ impl LifecycleReservations {
         Ok(())
     }
 
-    fn reserve_destroy(
-        &mut self,
-        instance_id: u64,
-        provisioning_target: bool,
-        skip_backup: bool,
-    ) -> AppResult<()> {
+    fn reserve_destroy(&mut self, instance_id: u64) -> AppResult<()> {
         self.check_not_destroying(instance_id)?;
-        if !skip_backup && (provisioning_target || self.actions.contains_key(&instance_id)) {
-            return Err(AppError::Command("This instance has active work. Confirm Destroy without backup to interrupt it, or wait for it to finish.".into()));
+        if self
+            .actions
+            .contains_key(&(instance_id, ActionAccess::CloudDeletion))
+        {
+            return Err(AppError::Command(
+                "Cloud deletion is in progress. Wait for it to finish before destroying this rental.".into(),
+            ));
         }
         self.destroying.insert(instance_id);
         Ok(())
@@ -63,16 +117,17 @@ impl LifecycleReservations {
 
 #[cfg(test)]
 mod reservation_tests {
-    use super::LifecycleReservations;
+    use super::{ActionAccess, LifecycleReservations};
 
     #[test]
     fn confirmed_destroy_reserves_a_busy_target_without_releasing_its_action() {
         let mut locks = LifecycleReservations::default();
-        locks.actions.insert(42, "storage backup".into());
-        assert!(locks.reserve_destroy(42, false, false).is_err());
-        assert!(locks.reserve_destroy(42, false, true).is_ok());
-        assert!(locks.reserve_destroy(42, false, true).is_err());
-        locks.actions.remove(&42);
+        locks
+            .reserve(42, "storage backup", ActionAccess::Exclusive)
+            .unwrap();
+        assert!(locks.reserve_destroy(42).is_ok());
+        assert!(locks.reserve_destroy(42).is_err());
+        locks.actions.remove(&(42, ActionAccess::Exclusive));
         assert!(locks.check_not_destroying(42).is_err());
         assert!(locks.check_not_destroying(43).is_ok());
         locks.destroying.remove(&42);
@@ -80,11 +135,56 @@ mod reservation_tests {
     }
 
     #[test]
-    fn provisioning_protects_its_exact_target_but_not_another_rental() {
-        let mut locks = LifecycleReservations::default();
-        assert!(locks.reserve_destroy(42, true, false).is_err());
-        assert!(locks.reserve_destroy(43, false, false).is_ok());
-        assert!(locks.reserve_destroy(42, true, true).is_ok());
+    fn cloud_deletion_overlaps_compatible_actions_in_either_order() {
+        for compatible in [ActionAccess::Stream, ActionAccess::WorkspaceTransfer] {
+            for (first, second) in [
+                (ActionAccess::CloudDeletion, compatible),
+                (compatible, ActionAccess::CloudDeletion),
+            ] {
+                let mut locks = LifecycleReservations::default();
+                locks.reserve(42, "first", first).unwrap();
+                locks.reserve(42, "second", second).unwrap();
+                assert!(locks
+                    .reserve(42, "backup", ActionAccess::Exclusive)
+                    .is_err());
+                assert!(locks.reserve(42, "duplicate", compatible).is_err());
+                assert!(locks.reserve_destroy(42).is_err());
+                locks.actions.remove(&(42, compatible));
+                assert!(locks
+                    .reserve(42, "backup", ActionAccess::Exclusive)
+                    .is_err());
+                locks.reserve(42, "replacement", compatible).unwrap();
+                locks
+                    .reserve(43, "backup", ActionAccess::Exclusive)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_and_storage_transfers_do_not_block_each_other() {
+        for transfer in [
+            ActionAccess::StorageTransfer,
+            ActionAccess::FileTransfer,
+            ActionAccess::WorkspaceTransfer,
+        ] {
+            for (first, second) in [
+                (transfer, ActionAccess::Stream),
+                (ActionAccess::Stream, transfer),
+            ] {
+                let mut locks = LifecycleReservations::default();
+                locks.reserve(42, "first", first).unwrap();
+                locks.reserve(42, "second", second).unwrap();
+                assert!(locks.reserve(42, "duplicate", transfer).is_err());
+                assert!(locks
+                    .reserve(42, "reboot", ActionAccess::Exclusive)
+                    .is_err());
+                locks.actions.remove(&(42, ActionAccess::Stream));
+                locks
+                    .reserve(42, "reconnect", ActionAccess::Stream)
+                    .unwrap();
+            }
+        }
     }
 }
 
@@ -97,7 +197,6 @@ fn get_lifecycle_actions() -> &'static std::sync::Mutex<LifecycleReservations> {
 
 pub(crate) struct DestroyActionGuard {
     instance_id: u64,
-    skip_backup: bool,
 }
 
 impl Drop for DestroyActionGuard {
@@ -112,11 +211,19 @@ impl Drop for DestroyActionGuard {
 /// reservation if a caller is cancelled or fails before its final await.
 pub struct InstanceActionGuard {
     instance_id: u64,
+    access: ActionAccess,
 }
+
+impl InstanceActionGuard {
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+}
+
 impl Drop for InstanceActionGuard {
     fn drop(&mut self) {
         if let Ok(mut actions) = get_lifecycle_actions().lock() {
-            actions.actions.remove(&self.instance_id);
+            actions.actions.remove(&(self.instance_id, self.access));
         }
     }
 }
@@ -149,6 +256,43 @@ pub struct SunshineSettingsUpdatePayload {
 pub struct InstanceLifecycleService;
 
 impl InstanceLifecycleService {
+    async fn sunshine_backend(context: &AppContext, id: u64) -> AppResult<ExecutionBackend> {
+        let state = context.load_state().await;
+        if let Some(backend) = state
+            .provisioned_servers
+            .iter()
+            .find(|server| server.instance_id == id)
+            .and_then(|server| server.execution_backend)
+        {
+            return Ok(backend);
+        }
+        let key = state.credentials.vast_api_key;
+        if key.is_empty() {
+            return Err(AppError::Authentication);
+        }
+        let vast = VastApiClient::new(
+            context.http_client.clone(),
+            context.config.vast_base_url.clone(),
+            key.clone(),
+        );
+        let instances = tokio::time::timeout(Duration::from_secs(10), vast.list_instances())
+            .await
+            .map_err(|_| {
+                AppError::Timeout("Vast rental ownership verification timed out".into())
+            })??;
+        if context.load_state().await.credentials.vast_api_key != key {
+            return Err(AppError::Cancelled);
+        }
+        let mut matches = instances.iter().filter(|instance| instance.id == id);
+        let backend = matches.next().and_then(VastInstance::execution_backend);
+        match (backend, matches.next()) {
+            (Some(backend), None) => Ok(backend),
+            _ => Err(AppError::InvalidInput(
+                "Vast did not confirm the selected rental's execution backend.".into(),
+            )),
+        }
+    }
+
     async fn resolve_sunshine_api_target(
         context: &AppContext,
         instance_id: u64,
@@ -172,10 +316,16 @@ impl InstanceLifecycleService {
                 .map(ToOwned::to_owned)
             })
             .or_else(|| {
+                if state.instance.instance_id != Some(instance_id) {
+                    return None;
+                }
                 let candidate = state.wireguard.server_ip.trim();
                 (!candidate.is_empty()).then(|| candidate.to_string())
             })
             .or_else(|| {
+                if state.post_wireguard_setup.current_instance_id != Some(instance_id) {
+                    return None;
+                }
                 let candidate = state.post_wireguard_setup.moonlight_host.trim();
                 (!candidate.is_empty()).then(|| candidate.to_string())
             })
@@ -185,18 +335,7 @@ impl InstanceLifecycleService {
                 )
             })?;
 
-        let port = if state.post_wireguard_setup.current_instance_id == Some(instance_id)
-            && state
-                .post_wireguard_setup
-                .wireguard_reachable_ports
-                .contains(&47990)
-        {
-            47990
-        } else {
-            47990
-        };
-
-        Ok((host, port))
+        Ok((host, 47990))
     }
 
     pub async fn reconcile_owned_instances(
@@ -273,6 +412,9 @@ impl InstanceLifecycleService {
 
         context
             .update_state(|state| {
+                if state.credentials.vast_api_key != provider_key {
+                    return;
+                }
                 for instance in owned_instances {
                     let index = state
                         .provisioned_servers
@@ -286,7 +428,12 @@ impl InstanceLifecycleService {
                         });
 
                     let record = &mut state.provisioned_servers[index];
+                    record.execution_backend = super::runtime_backend::effective_backend(
+                        instance,
+                        record.execution_backend,
+                    );
                     if state.instance.instance_id == Some(instance.id) {
+                        state.instance.execution_backend = record.execution_backend;
                         record.offer_id = state.instance.offer_id.or(record.offer_id);
                     }
                     if instance.machine_id.is_some() {
@@ -485,9 +632,20 @@ impl InstanceLifecycleService {
         instance_id: u64,
         action: &str,
     ) -> AppResult<InstanceActionGuard> {
+        Self::begin_compatible_action(context, instance_id, action, ActionAccess::Exclusive).await
+    }
+
+    pub(crate) async fn begin_compatible_action(
+        context: &AppContext,
+        instance_id: u64,
+        action: &str,
+        access: ActionAccess,
+    ) -> AppResult<InstanceActionGuard> {
         let provisioning = context.orchestration_guard.lock().await;
         if context.quit_rental_cleanup.load(Ordering::SeqCst) {
-            return Err(AppError::Command("No Land is destroying rentals before quitting.".into()));
+            return Err(AppError::Command(
+                "No Land is destroying rentals before quitting.".into(),
+            ));
         }
         if *provisioning {
             return Err(AppError::Command("Provisioning is running; wait for its current stage before another machine mutation".into()));
@@ -495,18 +653,15 @@ impl InstanceLifecycleService {
         let mut actions = get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?;
-        actions.check_not_destroying(instance_id)?;
-        if let Some(running) = actions.actions.get(&instance_id) {
-            return Err(AppError::Provisioning(format!(
-                "Instance {} is already running action: {}. Please wait.",
-                instance_id, running
-            )));
-        }
-        actions.actions.insert(instance_id, action.to_string());
-        Ok(InstanceActionGuard { instance_id })
+        actions.reserve(instance_id, action, access)?;
+        Ok(InstanceActionGuard {
+            instance_id,
+            access,
+        })
     }
 
     pub(crate) fn ensure_actions_idle() -> AppResult<()> {
+        super::docker_play::ensure_play_idle()?;
         let actions = get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?;
@@ -609,7 +764,6 @@ impl InstanceLifecycleService {
     pub(crate) async fn reserve_destroy(
         context: &AppContext,
         instance_id: u64,
-        skip_backup: bool,
     ) -> AppResult<DestroyActionGuard> {
         if instance_id == 0 {
             return Err(AppError::InvalidInput(
@@ -622,11 +776,8 @@ impl InstanceLifecycleService {
         get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?
-            .reserve_destroy(instance_id, same_target, skip_backup)?;
-        let reservation = DestroyActionGuard {
-            instance_id,
-            skip_backup,
-        };
+            .reserve_destroy(instance_id)?;
+        let reservation = DestroyActionGuard { instance_id };
         if same_target {
             context.cancel_requested.store(true, Ordering::SeqCst);
             // Do not immediately restart the stopped setup or start a queued rental.
@@ -665,10 +816,6 @@ impl InstanceLifecycleService {
         .await;
 
         let result = async {
-            if !action.skip_backup {
-                Self::maybe_run_backup_first(context, instance_id).await?;
-            }
-
             let state = context.load_state().await;
             let wireguard_config_path = state.provisioned_servers.iter()
                 .find(|record| record.instance_id == instance_id)
@@ -719,6 +866,7 @@ impl InstanceLifecycleService {
             if let Err(error) = context.update_state(|state| {
                 if state.credentials.vast_api_key.trim() != api_key.trim() { return; }
                 state.spend.record_instance_destroyed(instance_id, chrono::Utc::now());
+                super::provider_creation::resolve_confirmed_destruction(state, &api_key, instance_id);
                 state.provisioned_servers.retain(|record| record.instance_id != instance_id);
                 if state.instance.instance_id == Some(instance_id) {
                     state.instance = InstanceState::default();
@@ -745,7 +893,7 @@ impl InstanceLifecycleService {
         result
     }
 
-    /// Run backup before pause/destroy if shared storage is configured.
+    /// Run backup before pause if shared storage is configured.
     async fn maybe_run_backup_first(context: &AppContext, instance_id: u64) -> AppResult<()> {
         let state = context.state.read().await;
         let provisioning_completed = state
@@ -829,11 +977,24 @@ impl InstanceLifecycleService {
         sunshine_username: &str,
         sunshine_password: &str,
     ) -> AppResult<SunshineSettingsResponse> {
-        let (server_ip, port) = Self::resolve_sunshine_api_target(context, instance_id).await?;
-
-        let raw =
-            Self::fetch_sunshine_raw_config(&server_ip, port, sunshine_username, sunshine_password)
-                .await?;
+        let raw = match Self::sunshine_backend(context, instance_id).await? {
+            ExecutionBackend::Docker => {
+                super::docker_display::sunshine_settings(
+                    context,
+                    instance_id,
+                    "sunshine-read",
+                    sunshine_username,
+                    sunshine_password,
+                    &HashMap::new(),
+                )
+                .await?
+            }
+            ExecutionBackend::Kvm => {
+                let (host, port) = Self::resolve_sunshine_api_target(context, instance_id).await?;
+                Self::fetch_sunshine_raw_config(&host, port, sunshine_username, sunshine_password)
+                    .await?
+            }
+        };
 
         let settings = raw
             .iter()
@@ -859,6 +1020,18 @@ impl InstanceLifecycleService {
         sunshine_username: &str,
         sunshine_password: &str,
     ) -> AppResult<()> {
+        if Self::sunshine_backend(context, instance_id).await? == ExecutionBackend::Docker {
+            super::docker_display::sunshine_settings(
+                context,
+                instance_id,
+                "sunshine-save",
+                sunshine_username,
+                sunshine_password,
+                &payload.settings,
+            )
+            .await?;
+            return Ok(());
+        }
         let (server_ip, port) = Self::resolve_sunshine_api_target(context, instance_id).await?;
 
         Self::post_sunshine_raw_config(
@@ -880,6 +1053,18 @@ impl InstanceLifecycleService {
         sunshine_username: &str,
         sunshine_password: &str,
     ) -> AppResult<()> {
+        if Self::sunshine_backend(context, instance_id).await? == ExecutionBackend::Docker {
+            super::docker_display::sunshine_settings(
+                context,
+                instance_id,
+                "sunshine-reset",
+                sunshine_username,
+                sunshine_password,
+                &HashMap::new(),
+            )
+            .await?;
+            return Ok(());
+        }
         let (server_ip, port) = Self::resolve_sunshine_api_target(context, instance_id).await?;
 
         let mut current =
@@ -935,7 +1120,14 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<crate::models::app_state::BackupStatusResponse> {
-        let _action = Self::begin_action(context, instance_id, "storage backup").await?;
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        let _action = Self::begin_compatible_action(
+            context,
+            instance_id,
+            "storage backup",
+            ActionAccess::StorageTransfer,
+        )
+        .await?;
         let api_key = {
             let state = context.state.read().await;
             state.credentials.vast_api_key.clone()
@@ -957,7 +1149,6 @@ impl InstanceLifecycleService {
             &target_user,
             &["*".to_string()],
             "manual",
-            BackupPerformanceMode::Balanced,
         )
         .await?;
         SharedStorageManager::get_backup_status(context).await
@@ -982,35 +1173,18 @@ impl InstanceLifecycleService {
             instance_id = instance_id,
             "instance lifecycle list_shared_storage_objects start"
         );
-        let api_key = {
-            let state = context.state.read().await;
-            state.credentials.vast_api_key.clone()
-        };
-
-        if api_key.trim().is_empty() {
-            return Err(AppError::InvalidInput(
-                "Vast API key is missing.".to_string(),
-            ));
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::catalog(context, &remote, instance_id)
+                .await;
         }
-
-        let vast = VastApiClient::new(
-            context.http_client.clone(),
-            context.config.vast_base_url.clone(),
-            api_key,
-        );
-
-        let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
-        let result =
-            SharedStorageManager::list_remote_objects(context, &remote, &target_user).await;
-        if let Ok(entries) = &result {
-            info!(
-                instance_id = instance_id,
-                count = entries.len(),
-                "instance lifecycle list_shared_storage_objects complete"
-            );
-        }
-        result
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        super::shared_storage::browse::list(
+            context,
+            instance_id,
+            super::shared_storage::browse::BrowseTarget::Cloud,
+        )
+        .await
     }
 
     pub async fn sync_instance_from_shared_storage_selected(
@@ -1018,7 +1192,31 @@ impl InstanceLifecycleService {
         instance_id: u64,
         selected_paths: Vec<String>,
     ) -> AppResult<String> {
-        let _action = Self::begin_action(context, instance_id, "storage restore").await?;
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let _action = Self::begin_compatible_action(
+                context,
+                instance_id,
+                "storage restore",
+                ActionAccess::StorageTransfer,
+            )
+            .await?;
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::restore(
+                context,
+                &remote,
+                instance_id,
+                &selected_paths,
+            )
+            .await;
+        }
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        let _action = Self::begin_compatible_action(
+            context,
+            instance_id,
+            "storage restore",
+            ActionAccess::StorageTransfer,
+        )
+        .await?;
         info!(
             instance_id = instance_id,
             selected_count = selected_paths.len(),
@@ -1064,34 +1262,50 @@ impl InstanceLifecycleService {
         context: &AppContext,
         instance_id: u64,
     ) -> AppResult<Vec<crate::models::app_state::SharedStorageObjectEntry>> {
-        let api_key = {
-            let state = context.state.read().await;
-            state.credentials.vast_api_key.clone()
-        };
-        if api_key.trim().is_empty() {
-            return Err(AppError::InvalidInput(
-                "Vast API key is missing.".to_string(),
-            ));
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::list(context, &remote, instance_id).await;
         }
-
-        let vast = VastApiClient::new(
-            context.http_client.clone(),
-            context.config.vast_base_url.clone(),
-            api_key,
-        );
-
-        let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
-        SharedStorageManager::list_local_objects(context, &remote, &target_user).await
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        super::shared_storage::browse::list(
+            context,
+            instance_id,
+            super::shared_storage::browse::BrowseTarget::RemotePc,
+        )
+        .await
     }
 
     pub async fn save_instance_to_shared_storage_selected(
         context: &AppContext,
         instance_id: u64,
         selected_paths: Vec<String>,
-        performance_mode: BackupPerformanceMode,
     ) -> AppResult<String> {
-        let _action = Self::begin_action(context, instance_id, "storage backup").await?;
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            let _action = Self::begin_compatible_action(
+                context,
+                instance_id,
+                "storage backup",
+                ActionAccess::StorageTransfer,
+            )
+            .await?;
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::upload(
+                context,
+                &remote,
+                instance_id,
+                &selected_paths,
+                crate::models::app_state::BackupPerformanceMode::Fast,
+            )
+            .await;
+        }
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        let _action = Self::begin_compatible_action(
+            context,
+            instance_id,
+            "storage backup",
+            ActionAccess::StorageTransfer,
+        )
+        .await?;
         let api_key = {
             let state = context.state.read().await;
             state.credentials.vast_api_key.clone()
@@ -1116,7 +1330,6 @@ impl InstanceLifecycleService {
             instance_id,
             &target_user,
             &selected_paths,
-            performance_mode,
         )
         .await
     }
@@ -1124,19 +1337,36 @@ impl InstanceLifecycleService {
     pub async fn cancel_shared_storage_operation(
         context: &AppContext,
         instance_id: u64,
+        operation_id: Option<&str>,
     ) -> AppResult<String> {
-        let operation = context
-            .active_agent_operation
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| {
-                AppError::InvalidInput("No shared storage operation is running.".into())
-            })?;
+        let docker = super::shared_storage::docker_upload::selected(context, instance_id).await;
+        if !docker {
+            super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        }
+        let operation = match operation_id {
+            Some(id) => context.agent_operation_by_id(instance_id, id).await,
+            None => context.active_agent_operation(instance_id, None).await,
+        }
+        .ok_or_else(|| AppError::InvalidInput("No shared storage operation is running.".into()))?;
         if operation.instance_id != instance_id {
             return Err(AppError::InvalidInput(
                 "The running shared storage operation belongs to a different instance.".into(),
             ));
+        }
+        if docker {
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return super::shared_storage::docker_upload::cancel(
+                context,
+                &remote,
+                instance_id,
+                &operation.operation_id,
+            )
+            .await;
+        }
+        // A user's cancellation intent must also veto the local lifecycle
+        // continuation if the cancel RPC is lost or races terminal completion.
+        if operation.kind == "seal" {
+            SharedStorageManager::request_seal_cancellation(instance_id, &operation.operation_id);
         }
         let api_key = {
             let state = context.state.read().await;
@@ -1151,9 +1381,6 @@ impl InstanceLifecycleService {
             api_key,
         );
         let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
-        crate::services::shared_storage::agent_runtime::ensure_state_agent(&remote, &target_user)
-            .await?;
         info!(
             instance_id,
             operation_id = %operation.operation_id,
@@ -1167,6 +1394,66 @@ impl InstanceLifecycleService {
         )
         .await?;
         Ok(result.to_string())
+    }
+
+    pub async fn storage_deletion(
+        context: &AppContext,
+        instance_id: u64,
+        target: &str,
+        selected_paths: Option<&[String]>,
+        plan_id: Option<&str>,
+    ) -> AppResult<serde_json::Value> {
+        if super::shared_storage::docker_upload::selected(context, instance_id).await {
+            if target != "cloud" {
+                return Err(AppError::InvalidInput(
+                    "Deleting installed applications from a Docker rental is not supported.".into(),
+                ));
+            }
+            let _action = Self::begin_compatible_action(
+                context,
+                instance_id,
+                "cloud storage deletion",
+                ActionAccess::CloudDeletion,
+            )
+            .await?;
+            let remote = super::shared_storage::docker_upload::remote(context, instance_id).await?;
+            return SharedStorageManager::docker_cloud_deletion(
+                context,
+                &remote,
+                instance_id,
+                selected_paths,
+                plan_id,
+            )
+            .await;
+        }
+        super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+        let access = if target == "cloud" {
+            ActionAccess::CloudDeletion
+        } else {
+            ActionAccess::Exclusive
+        };
+        let _action =
+            Self::begin_compatible_action(context, instance_id, "storage deletion", access).await?;
+        let api_key = context.state.read().await.credentials.vast_api_key.clone();
+        if api_key.trim().is_empty() {
+            return Err(AppError::InvalidInput("Vast API key is missing.".into()));
+        }
+        let vast = VastApiClient::new(
+            context.http_client.clone(),
+            context.config.vast_base_url.clone(),
+            api_key,
+        );
+        let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
+        SharedStorageManager::deletion_request(
+            context,
+            &remote,
+            instance_id,
+            &context.config.audio_target_user,
+            target,
+            selected_paths,
+            plan_id,
+        )
+        .await
     }
 }
 

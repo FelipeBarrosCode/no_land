@@ -7,7 +7,18 @@ use super::{
     migrations::migrate,
     schema::{MoonlightRootDocument, MOONLIGHT_CONFIG_KEY},
 };
-use crate::moonlight::domain::{MoonlightConfiguration, MoonlightError, PersistedHost};
+use crate::{
+    models::app_state::MoonlightPreferences,
+    moonlight::{
+        application::preferences::{
+            apply_shared_video_audio_defaults, validate_shared_defaults_update,
+        },
+        domain::{
+            validate_preferences, MoonlightConfiguration, MoonlightError, PersistedHost,
+            StreamPreferences,
+        },
+    },
+};
 
 pub trait MoonlightStateRepository: Send + Sync {
     fn snapshot(&self) -> Result<MoonlightConfiguration, MoonlightError>;
@@ -32,6 +43,44 @@ impl JsonMoonlightStateRepository {
             state_path,
             process_mutex: Mutex::new(()),
         }
+    }
+
+    pub fn update_defaults(
+        &self,
+        defaults: StreamPreferences,
+    ) -> Result<MoonlightConfiguration, MoonlightError> {
+        validate_preferences(&defaults, None)?;
+        let _guard = self.process_mutex.lock().map_err(|_| {
+            MoonlightError::Persistence("moonlight state mutex poisoned".to_string())
+        })?;
+        let mut document = self.load_root_document()?;
+        if let Some(shared) = Self::shared_defaults(&document)? {
+            validate_shared_defaults_update(&defaults, &shared)?;
+        }
+        document.moonlight_conf.defaults = defaults;
+        self.write_root_document(&document)?;
+        Ok(document.moonlight_conf)
+    }
+
+    fn shared_defaults(
+        document: &MoonlightRootDocument,
+    ) -> Result<Option<MoonlightPreferences>, MoonlightError> {
+        // Older state has shared preferences too, but they never governed embedded streams.
+        // Absence of this opt-in must survive ordinary app-state loads and saves.
+        if document
+            .other_categories
+            .get("moonlightPreferencesApplyToEmbedded")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Ok(None);
+        }
+        let shared = document
+            .other_categories
+            .get("moonlightPreferences")
+            .cloned()
+            .unwrap_or(Value::Null);
+        Ok(Some(serde_json::from_value(shared)?))
     }
 
     fn ensure_parent_exists(&self) -> Result<(), MoonlightError> {
@@ -83,7 +132,14 @@ impl MoonlightStateRepository for JsonMoonlightStateRepository {
         let _guard = self.process_mutex.lock().map_err(|_| {
             MoonlightError::Persistence("moonlight state mutex poisoned".to_string())
         })?;
-        Ok(self.load_root_document()?.moonlight_conf)
+        let mut document = self.load_root_document()?;
+        // Derive effective defaults from the same persisted document as the hosts.
+        // Keep update() raw: a host edit must not copy shared settings into the
+        // separate embedded defaults or introduce a second cross-store write.
+        if let Some(shared) = Self::shared_defaults(&document)? {
+            apply_shared_video_audio_defaults(&mut document.moonlight_conf.defaults, &shared)?;
+        }
+        Ok(document.moonlight_conf)
     }
 
     fn update<R>(

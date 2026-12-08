@@ -1,0 +1,63 @@
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1009,4 +1009,30 @@ namespace platf {
+   bool verify_x11() {
+     return window_system == window_system_e::X11 && !x11_display_names().empty();
+   }
++
++  static bool nvidia_devices_partially_mounted() {
++    bool mounted = false;
++    bool missing = false;
++    std::error_code ec;
++    fs::directory_iterator gpu("/proc/driver/nvidia/gpus", ec);
++    for (; !ec && gpu != fs::directory_iterator {}; gpu.increment(ec)) {
++      std::ifstream info(gpu->path() / "information");
++      std::string line;
++      while (std::getline(info, line)) {
++        if (!line.starts_with("Device Minor:")) {
++          continue;
++        }
++        std::istringstream minor_field(line.substr(sizeof("Device Minor:") - 1));
++        unsigned int minor;
++        if (minor_field >> minor) {
++          std::error_code device_error;
++          auto device = fs::status("/dev/nvidia" + std::to_string(minor), device_error);
++          mounted |= fs::is_character_file(device);
++          missing |= device.type() == fs::file_type::not_found;
++        }
++        break;
++      }
++    }
++    return !ec && mounted && missing;
++  }
+ #endif
+@@ -1150,8 +1176,18 @@ namespace platf {
+     }
+ #endif
+ 
++    bool use_container_x11 = false;
++#if defined(SUNSHINE_BUILD_CUDA) && defined(SUNSHINE_BUILD_X11)
++    // Restricted multi-GPU containers can open NVENC with the packaged
++    // compatibility filter but still fail in the separate NvFBC capture path.
++    use_container_x11 = config::video.capture == "nvfbc" &&
++                        nvidia_devices_partially_mounted() && verify_x11();
++    if (use_container_x11) {
++      BOOST_LOG(info) << "Using X11 capture with NVENC for a restricted NVIDIA device layout"sv;
++    }
++#endif
+ #ifdef SUNSHINE_BUILD_CUDA
+-    if (((config::video.capture.empty() && sources.none()) || config::video.capture == "nvfbc") && verify_nvfbc()) {
++    if (!use_container_x11 && ((config::video.capture.empty() && sources.none()) || config::video.capture == "nvfbc") && verify_nvfbc()) {
+       sources[source::NVFBC] = true;
+     }
+ #endif
+@@ -1168,7 +1204,7 @@ namespace platf {
+ #ifdef SUNSHINE_BUILD_X11
+     // We enumerate this capture backend regardless of other suitable sources,
+     // since it may be needed as a NvFBC fallback for software encoding on X11.
+-    if ((config::video.capture.empty() || config::video.capture == "x11") && verify_x11()) {
++    if (use_container_x11 || ((config::video.capture.empty() || config::video.capture == "x11") && verify_x11())) {
+       sources[source::X11] = true;
+     }
+ #endif

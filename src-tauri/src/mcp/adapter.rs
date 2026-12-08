@@ -138,10 +138,12 @@ impl Backend for DesktopBackend {
         if tool == "instance_create" {
             let state = self.context.load_state().await;
             let cache = self.context.offer_cache.read().await;
-            let offer = cache
+            let mut matches = cache
                 .iter()
-                .find(|o| Some(o.id) == args["offer_id"].as_u64())
-                .ok_or("Search offers again before renting")?;
+                .filter(|offer| Some(offer.id) == args["offer_id"].as_u64());
+            let offer = matches.next().filter(|_| matches.next().is_none()).ok_or(
+                "Search offers again before renting; the offer ID must identify one candidate",
+            )?;
             if crate::services::app_context::rental_fingerprint(offer, &state)
                 != text(args, "offer_fingerprint")?
             {
@@ -150,6 +152,15 @@ impl Backend for DesktopBackend {
             value["offerDetails"] = json!(offer);
             value["template"] = json!(state.server_preferences.template_hash);
             value["billingNote"]=json!("Provider storage/network/other fees may be additional. The accepted estimate is checked again immediately before creation.");
+        }
+        if tool == "storage_lock_recover" {
+            value["frozenRecoveryPreview"] =
+                crate::services::shared_storage::lock_recovery::approval_preview(
+                    id(args)?,
+                    &text(args, "preview_id")?,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
         }
         Ok(value)
     }
@@ -207,6 +218,7 @@ impl Backend for DesktopBackend {
         // is running. The cache is memory-only, like the existing secure store.
         let _ = self.sanitize(Value::Null).await;
         let app = &self.app;
+        use crate::services::instance_lifecycle::{ActionAccess, InstanceLifecycleService};
         let _action = if matches!(
             tool,
             "ssh_exec"
@@ -225,10 +237,17 @@ impl Backend for DesktopBackend {
         ) || (tool == "instance_power" && args["action"] == "start")
         {
             Some(
-                crate::services::instance_lifecycle::InstanceLifecycleService::begin_action(
+                InstanceLifecycleService::begin_compatible_action(
                     &self.context,
                     id(&args)?,
                     tool,
+                    if remote::workspace_transfer(tool, &args) {
+                        ActionAccess::WorkspaceTransfer
+                    } else if matches!(tool, "files_upload" | "files_download") {
+                        ActionAccess::FileTransfer
+                    } else {
+                        ActionAccess::Exclusive
+                    },
                 )
                 .await
                 .map_err(|e| e.to_string())?,
@@ -317,6 +336,7 @@ impl Backend for DesktopBackend {
                     .await
                     .map_err(|e| e.details.unwrap_or(e.message))?;
                 Ok(json!(offers
+                    .offers
                     .iter()
                     .map(|offer| {
                         let mut value = json!(offer);
@@ -335,11 +355,10 @@ impl Backend for DesktopBackend {
                 let offer = args["offer_id"].as_u64().ok_or("offer_id required")?;
                 let gb = args["storage_gb"].as_u64().ok_or("storage_gb required")? as u32;
                 let cache = self.context.offer_cache.read().await;
-                let candidate = cache
-                    .iter()
-                    .find(|o| o.id == offer)
+                let mut matches = cache.iter().filter(|candidate| candidate.id == offer);
+                let candidate = matches.next().filter(|_| matches.next().is_none())
                     .cloned()
-                    .ok_or("Search offers again before renting")?;
+                    .ok_or("Search offers again before renting; the offer ID must identify one candidate")?;
                 drop(cache);
                 OrchestrationService::start_approved_rental(
                     app.clone(),
@@ -392,8 +411,7 @@ impl Backend for DesktopBackend {
                 )
             }
             "instance_destroy" => pack(
-                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?, None)
-                    .await,
+                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?).await,
             ),
             "instance_power" => {
                 if text(&args, "action")? == "stop" {
@@ -621,6 +639,60 @@ impl Backend for DesktopBackend {
                 .await
                 .map_err(|e| e.details.unwrap_or(e.message))?;
                 Ok(json!({"stream":updated.moonlight_preferences}))
+            }
+            "storage_operation_status" => pack(
+                commands::get_storage_operation_status(
+                    app.state(),
+                    id(&args)?,
+                    args.get("operation_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await,
+            ),
+            "storage_locks_inspect" | "storage_lock_recovery_preview" | "storage_lock_recover" => {
+                if !e.config.all_instances {
+                    return Err("Lock recovery inspection requires the all-instance grant so stopped/unregistered provider machines cannot be hidden.".into());
+                }
+                let instance_id = id(&args)?;
+                let remote = commands::build_remote_exec_for_instance(&self.context, instance_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let result = match tool {
+                    "storage_locks_inspect" => {
+                        crate::services::shared_storage::lock_recovery::inspect(
+                            &self.context,
+                            &remote,
+                            instance_id,
+                        )
+                        .await
+                    }
+                    "storage_lock_recovery_preview" => {
+                        crate::services::shared_storage::lock_recovery::prepare(
+                            app,
+                            &self.context,
+                            &remote,
+                            instance_id,
+                            &text(&args, "claim_id")?,
+                            args.get("failed_job_id").and_then(Value::as_str),
+                        )
+                        .await
+                    }
+                    _ => {
+                        crate::services::shared_storage::lock_recovery::recover(
+                            app,
+                            &self.context,
+                            &remote,
+                            instance_id,
+                            &text(&args, "preview_id")?,
+                            args.get("confirm_no_other_writers")
+                                .and_then(Value::as_bool)
+                                == Some(true),
+                        )
+                        .await
+                    }
+                };
+                result.map_err(|error| error.to_string())
             }
             "storage_status" => {
                 let backup=crate::services::shared_storage::shared_storage_manager::SharedStorageManager::get_instance_backup_status(&self.context,id(&args)?)

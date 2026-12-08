@@ -60,13 +60,11 @@ async fn token(account: &str) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
-pub fn initialize(app: &AppHandle, context: AppContext) {
-    let config = context
-        .state
-        .try_read()
-        .map(|s| s.mcp.clone())
-        .unwrap_or_default()
-        .for_local_agents();
+pub fn initialize(app: &AppHandle, context: AppContext, config: Config) {
+    // MCP is a single opt-in for trusted local agents. Apply the same operational
+    // capabilities on startup as when enabling it, preserving the saved enabled
+    // flag and port without consulting a potentially busy application-state lock.
+    let config = config.for_local_agents();
     let ui = Arc::new(ui::UiBridge::default());
     let directory = context
         .state_store

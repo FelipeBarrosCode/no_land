@@ -4,6 +4,15 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Ephemeral network quality probe and telemetry agent for No Land"
+default-run = "noland-network-agent"
+
+[[bin]]
+name = "noland-docker-relay"
+path = "src/docker_relay_main.rs"
+required-features = ["docker-relay"]
+
+[features]
+docker-relay = ["dep:quinn", "dep:rustls"]
 
 [dependencies]
 anyhow = "1.0"
@@ -11,12 +20,17 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 hex = "0.4"
+quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }
 noland-network-contracts = { path = "../network-contracts" }
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.40", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.40", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = "0.24"
 turn = "0.17.2"
 uuid = { version = "1.10", features = ["serde"] }
 webrtc-util = { version = "0.17.1", default-features = false, features = ["conn"] }
+
+[dev-dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }

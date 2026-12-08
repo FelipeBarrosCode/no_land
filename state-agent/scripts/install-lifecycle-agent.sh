@@ -112,6 +112,9 @@ PREBUILT="$SOURCE_ROOT/prebuilt/$(uname -m)"
 if [[ -f "$PREBUILT/SHA256SUMS" ]]; then
   (cd "$PREBUILT" && sha256sum -c SHA256SUMS)
   LIFECYCLE_BINARY="$PREBUILT/noland-lifecycle-agent"
+elif [[ ${NOLAND_REQUIRE_PREBUILT:-0} = 1 ]]; then
+  echo "Bundled lifecycle agent missing for $(uname -m)." >&2
+  exit 1
 else
 if ! command -v cargo >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

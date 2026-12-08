@@ -84,6 +84,10 @@ if [ -f "$PREBUILT/SHA256SUMS" ]; then
   install -m 0755 "$PREBUILT/noland-mic-receiver" /tmp/noland-mic-receiver
   exit 0
 fi
+if [ "$1" = 1 ]; then
+  echo "Bundled microphone receiver missing for $(uname -m)." >&2
+  exit 1
+fi
 apt-get update -y
 apt-get install -y --no-install-recommends build-essential pkg-config curl clang ca-certificates libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev pipewire pipewire-pulse wireplumber gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good pulseaudio-utils python3 ufw
 if ! command -v rustup >/dev/null 2>&1; then
@@ -115,18 +119,19 @@ if ! cargo build --locked --release --manifest-path /tmp/noland-mic-build/vm-clo
   exit 1
 fi
 cp /tmp/noland-mic-build/vm-cloud-mic-agent/target/release/noland-mic-receiver /tmp/noland-mic-receiver
-chmod +x /tmp/noland-mic-receiver'"#;
+chmod +x /tmp/noland-mic-receiver' noland-mic-install"#;
+        let build_command = format!("{build_command} {}", u8::from(!cfg!(debug_assertions)));
 
         let build_output = {
             let r = remote.clone();
-            tokio::task::spawn_blocking(move || r.ssh(build_command, Duration::from_secs(1800)))
+            tokio::task::spawn_blocking(move || r.ssh(&build_command, Duration::from_secs(1800)))
                 .await
                 .map_err(|error| AppError::Command(format!("join failure: {error}")))??
         };
 
         if build_output.status_code != 0 {
             return Err(AppError::Provisioning(format!(
-                "Failed building noland-mic-receiver on VM: {} {}",
+                "Failed preparing noland-mic-receiver on VM: {} {}",
                 build_output.stderr.trim(),
                 build_output.stdout.trim()
             )));

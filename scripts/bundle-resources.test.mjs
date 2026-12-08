@@ -19,6 +19,16 @@ const targets = [
   'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc',
 ];
 const tools = ['ssh', 'scp', 'ssh-keygen'];
+const developmentArtifacts = [
+  '../streaming-images/vast-docker/artifacts/linux-x86_64/noland-sunshine-x11-fixed.deb',
+  '../streaming-images/vast-docker/artifacts/linux-x86_64/noland-docker-relay-diagnostics',
+  '../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay',
+];
+const rawDockerResources = ['x86_64', 'aarch64'].flatMap((arch) =>
+  ['noland-sunshine-x11-fixed.deb', 'noland-docker-relay-diagnostics', 'proot', 'noland-runtime', 'proot-audit']
+    .map((name) => `../streaming-images/vast-docker/bundled/linux-${arch}/${name}`));
+const dockerResources = rawDockerResources.map(path => `${path}.gz`);
+const macRelay = '../streaming-images/vast-docker/bundled/macos-aarch64/noland-docker-relay.gz';
 const runtimeFiles = [
   ...tools.map((tool) => `${tool}.exe`), 'ssh-sk-helper.exe',
   'libcrypto.dll', 'vcruntime140.dll', 'LICENSE.txt', 'ThirdPartyNotices.txt',
@@ -101,6 +111,8 @@ function expandResources(patterns, files) {
 function fixture(target) {
   const windows = target.includes('windows');
   const files = tools.map((tool) => `binaries/${tool}-${target}${windows ? '.exe' : ''}`);
+  files.push(...developmentArtifacts, ...rawDockerResources, ...dockerResources);
+  if (target === 'aarch64-apple-darwin') files.push(macRelay);
   for (const crate of ['vm-cloud-mic-agent', 'network-agent', 'network-contracts']) {
     files.push(`../${crate}/Cargo.toml`, `../${crate}/Cargo.lock`,
       `../${crate}/src/main.rs`, `../${crate}/src/nested/module.rs`);
@@ -124,7 +136,17 @@ function fixture(target) {
 }
 
 function checkBundle(config, target) {
+  for (const stem of ['noland-net-helper', 'noland-mic-sender']) {
+    assert.equal(config.bundle.externalBin.filter(path => path === `binaries/${stem}`).length, 1,
+      `${target}: ${stem} must remain a Tauri external binary in the effective shipping config`);
+  }
   const bundled = expandResources(config.bundle.resources, fixture(target));
+  for (const resource of dockerResources) {
+    assert.ok(bundled.has(destination(resource)), `${target}: Missing ${resource}`);
+  }
+  for (const resource of [...developmentArtifacts, ...rawDockerResources]) {
+    assert.ok(!bundled.has(destination(resource)), `${target}: Raw Docker build input is shipping: ${resource}`);
+  }
   const windows = target.includes('windows');
   for (const tool of tools) {
     assert.ok(bundled.has(`binaries/${tool}-${target}${windows ? '.exe' : ''}`), `Missing ${tool} for ${target}`);
@@ -143,7 +165,10 @@ test('fixtures cover every Tauri config and all six release targets', () => {
   assert.deepEqual(readdirSync(configDir).filter((name) => /^tauri(?:\..+)?\.conf\.json$/u.test(name)).sort(),
     [...configNames].sort());
   const workflow = readFileSync(new URL('../.github/workflows/_build.yml', import.meta.url), 'utf8');
-  assert.deepEqual([...new Set([...workflow.matchAll(/^\s+target: (\S+)$/gmu)].map((match) => match[1]))].sort(),
+  const staticTargets = [...workflow.matchAll(/^\s+target: (\S+)$/gmu)].map(match => match[1]);
+  const dynamicTargets = [...workflow.matchAll(/fromJSON\('([\s\S]*?)'\)/gu)]
+    .flatMap(match => JSON.parse(match[1])).map(entry => entry.target);
+  assert.deepEqual([...new Set([...staticTargets, ...dynamicTargets])].sort(),
     [...targets].sort());
 });
 
@@ -152,6 +177,16 @@ test('merge patches replace arrays while preserving unrelated bundle settings', 
   assert.deepEqual(windows.bundle.resources, configs['tauri.windows.x64.conf.json'].bundle.resources);
   assert.deepEqual(windows.bundle.externalBin, configs['tauri.conf.json'].bundle.externalBin);
   assert.deepEqual(mergePatch(windows, { bundle: { resources: [] } }).bundle.resources, []);
+});
+
+test('removing the network helper from an effective shipping config is a hard failure', () => {
+  for (const target of targets.filter(target => target.includes('linux') || target.includes('windows'))) {
+    const overlays = target.includes('windows') ? ['tauri.windows.conf.json',
+      target.startsWith('aarch64') ? 'tauri.windows.arm64.conf.json' : 'tauri.windows.x64.conf.json'] : [];
+    const config = structuredClone(effectiveConfig(overlays));
+    config.bundle.externalBin = config.bundle.externalBin.filter(path => path !== 'binaries/noland-net-helper');
+    assert.throws(() => checkBundle(config, target), /noland-net-helper must remain a Tauri external binary/u);
+  }
 });
 
 test('glob model uses Rust character classes, component separators and recursive matching', () => {
@@ -175,7 +210,8 @@ test('regression guard detects overlapping ssh/keygen and duplicate plugin desti
 
 for (const target of targets.filter((target) => !target.includes('windows'))) {
   test(`${target}: base resources match a single staged target exactly once without a Windows runtime`, () => {
-    checkBundle(effectiveConfig(), target);
+    const bundled = checkBundle(effectiveConfig(), target);
+    assert.equal(bundled.has(destination(macRelay)), target === 'aarch64-apple-darwin');
   });
 }
 

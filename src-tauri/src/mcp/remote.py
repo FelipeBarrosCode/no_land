@@ -4,6 +4,7 @@ Request JSON is stdin, never shell-expanded. Normal operations run as the deskto
 user. Only an explicitly granted shell operation can select root.
 """
 import base64
+from contextlib import contextmanager
 import ctypes
 import errno
 import hashlib
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import signal
 import stat
@@ -51,6 +53,60 @@ def digest_file(p):
 def regular_file(p):
     if not p.is_file() or not stat.S_ISREG(p.stat().st_mode) or p.stat().st_size > MAX_FILE:
         raise ValueError("Select a regular file up to 1 GiB")
+
+
+@contextmanager
+def workspace_file(value):
+    prefix = "~/Downloads/"
+    if not value.startswith(prefix) or any(c in value for c in "\0\r\n"):
+        raise ValueError("Concurrent transfers must use a path under ~/Downloads/")
+    parts = value[len(prefix):].split("/")
+    if any(part in ("", ".", "..", ".ssh", ".aws", ".gnupg") for part in parts):
+        raise ValueError("Invalid workspace path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(Path.home(), flags)
+    try:
+        for part in ["Downloads", *parts[:-1]]:
+            next_directory = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = next_directory
+        yield directory, parts[-1]
+    finally:
+        os.close(directory)
+
+
+def transfer_workspace_file(request, mode):
+    value = request["remote_path"]
+    with workspace_file(value) as (directory, name):
+        if mode == "files_download":
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as source:
+                metadata = os.fstat(source.fileno())
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_FILE:
+                    raise ValueError("Select a regular file up to 1 GiB")
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: source.read(65536), b""):
+                    digest.update(chunk)
+                source.seek(0)
+                answer({"size": metadata.st_size, "sha256": digest.hexdigest()})
+                remaining = metadata.st_size
+                while remaining:
+                    chunk = source.read(min(remaining, 65536))
+                    if not chunk:
+                        raise ValueError("Workspace file changed during download")
+                    sys.stdout.buffer.write(chunk)
+                    remaining -= len(chunk)
+                sys.stdout.buffer.flush()
+            return None
+        temporary = ".noland-mcp-" + secrets.token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                size, digest = receive_upload(request, out)
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        finally:
+            os.unlink(temporary, dir_fd=directory)
+        return {"path": str(Path(value).expanduser()), "bytes": size, "sha256": digest}
 
 
 def process_info(pid, expected=None):
@@ -301,6 +357,8 @@ def run(a):
             finally:
                 os.close(fd)
         return info
+    if mode in ("files_upload", "files_download") and a.get("workspace_transfer") is True:
+        return transfer_workspace_file(a, mode)
     p = path_arg(a.get("path") or a.get("remote_path"))
     if mode == "files_list":
         return [{"name": item.name, "directory": item.is_dir(), "symlink": item.is_symlink()}
@@ -319,48 +377,7 @@ def run(a):
             data = f.read(min(int(a.get("limit", 131072)), 196608))
         return {"base64": base64.b64encode(data).decode(), "size": p.stat().st_size, "sha256": digest_file(p)}
     if mode in ("files_write", "files_upload"):
-        if p.is_symlink():
-            raise ValueError("Refusing to replace a symlink")
-        if p.exists():
-            if mode == "files_upload" or not a.get("expected_sha256") or digest_file(p) != a["expected_sha256"]:
-                raise ValueError("Destination exists or changed; no file was overwritten")
-        temporary = None
-        try:
-            fd, temporary = tempfile.mkstemp(prefix=".noland-mcp-", dir=p.parent)
-            h = hashlib.sha256()
-            total = 0
-            with os.fdopen(fd, "wb") as out:
-                if mode == "files_write":
-                    data = base64.b64decode(a["content"], validate=True) if a.get("encoding") == "base64" else a["content"].encode()
-                    out.write(data)
-                    h.update(data)
-                    total = len(data)
-                else:
-                    while True:
-                        data = sys.stdin.buffer.read(65536)
-                        if not data:
-                            break
-                        total += len(data)
-                        if total > MAX_FILE:
-                            raise ValueError("Upload exceeds 1 GiB")
-                        out.write(data)
-                        h.update(data)
-            if mode == "files_upload":
-                if total != a["size"] or h.hexdigest() != a["sha256"]:
-                    raise ValueError("Upload checksum/size mismatch")
-                os.link(temporary, p)  # Atomic no-overwrite publication.
-            else:
-                if p.exists() and digest_file(p) != a.get("expected_sha256"):
-                    raise ValueError("File changed during write")
-                if p.exists():
-                    os.replace(temporary, p)
-                    temporary = None
-                else:
-                    os.link(temporary, p)
-            return {"path": str(p), "bytes": total, "sha256": h.hexdigest()}
-        finally:
-            if temporary:
-                Path(temporary).unlink(missing_ok=True)
+        return write_file(a, mode, p, str(p))
     if mode == "files_mkdir":
         p.mkdir(parents=True, exist_ok=True, mode=0o700)
     elif mode == "files_move":
@@ -381,6 +398,50 @@ def run(a):
     else:
         raise ValueError("Unsupported fixed remote operation")
     return {"status": "completed", "path": str(p)}
+
+
+def receive_upload(request, out):
+    digest = hashlib.sha256()
+    total = 0
+    for data in iter(lambda: sys.stdin.buffer.read(65536), b""):
+        total += len(data)
+        if total > MAX_FILE:
+            raise ValueError("Upload exceeds 1 GiB")
+        out.write(data)
+        digest.update(data)
+    sha256 = digest.hexdigest()
+    if total != request["size"] or sha256 != request["sha256"]:
+        raise ValueError("Upload checksum/size mismatch")
+    return total, sha256
+
+
+def write_file(a, mode, p, display_path):
+    if p.is_symlink():
+        raise ValueError("Refusing to replace a symlink")
+    if p.exists():
+        if mode == "files_upload" or not a.get("expected_sha256") or digest_file(p) != a["expected_sha256"]:
+            raise ValueError("Destination exists or changed; no file was overwritten")
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=".noland-mcp-", dir=p.parent)
+        with os.fdopen(fd, "wb") as out:
+            if mode == "files_upload":
+                total, digest = receive_upload(a, out)
+            else:
+                data = base64.b64decode(a["content"], validate=True) if a.get("encoding") == "base64" else a["content"].encode()
+                out.write(data)
+                total, digest = len(data), hashlib.sha256(data).hexdigest()
+        if mode == "files_write" and p.exists():
+            if digest_file(p) != a.get("expected_sha256"):
+                raise ValueError("File changed during write")
+            os.replace(temporary, p)
+            temporary = None
+        else:
+            os.link(temporary, p)  # Atomic no-overwrite publication.
+        return {"path": display_path, "bytes": total, "sha256": digest}
+    finally:
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
 
 
 def main():

@@ -138,9 +138,14 @@ void noland_performance_overlay_update(void *handle, const char *text) {
     [CATransaction setDisableActions:YES];
     layer.hidden = text[0] == '\0';
     layer.contentsScale = view.window.backingScaleFactor;
-    CGFloat height = MIN(250, MAX(0, NSHeight(view.bounds) - 24));
-    layer.frame = CGRectMake(12, MAX(12, NSHeight(view.bounds) - height - 12), MIN(570, MAX(0, NSWidth(view.bounds) - 24)), height);
-    layer.string = [NSString stringWithUTF8String:text];
+    NSString *content = [NSString stringWithUTF8String:text];
+    CGFloat width = MIN(570, MAX(0, NSWidth(view.bounds) - 24));
+    NSRect measured = [content boundingRectWithSize:NSMakeSize(MAX(1, width), CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+        attributes:@{NSFontAttributeName: [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular]}];
+    CGFloat height = MIN(ceil(NSHeight(measured)) + 12, MAX(0, NSHeight(view.bounds) - 24));
+    layer.frame = CGRectMake(12, MAX(12, NSHeight(view.bounds) - height - 12), width, height);
+    layer.string = content;
     [CATransaction commit];
 }
 static NSHashTable<NolandMacosStreamInputBridge *> *kNolandStreamInputBridges = nil;

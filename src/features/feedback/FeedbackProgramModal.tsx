@@ -10,6 +10,7 @@ import { useFeedbackStore } from "./feedbackStore";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 const inputClass = "mt-1 w-full border border-[#495188] bg-[#0b0f23] p-2 text-[#dff8ff]";
+const noticeRetryIntervalMs = 10_000;
 
 export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
   const status = useFeedbackStore((s) => s.status);
@@ -23,63 +24,88 @@ export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
   const [notices, setNotices] = useState<FeedbackProgramDocument | null>(null);
   const [noticeError, setNoticeError] = useState<string | null>(null);
   const [loadingNotices, setLoadingNotices] = useState(false);
-  const [noticeAttempt, setNoticeAttempt] = useState(0);
   const [accepted, setAccepted] = useState(false);
   const [optionalContext, setOptionalContext] = useState(false);
   const [profile, setProfile] = useState<FeedbackOptionalProfile>({});
+
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
-  const [resultMessage, setResultMessage] = useState<string | null>(null);
 
-  // Mounting follows an explicit click on Feedback program. This is the sole
-  // off-state program-document read, not a startup/background API request.
+  useEffect(() => { void refreshStatus(); }, [refreshStatus]);
+
+  // Only an open dialog reads notices. Recheck an unavailable response on focus, not while the user is accepting a valid one.
   useEffect(() => {
-    let disposed = false;
-    setLoadingNotices(true);
-    setNoticeError(null);
     setNotices(null);
+    setNoticeError(null);
+    setLoadingNotices(false);
     setAccepted(false);
-    void feedbackProgramNotices().then(async (document) => {
-      if (!disposed) {
+    if (!status.configured) return;
+
+    let disposed = false;
+    let inFlight = false;
+    let available = false;
+    let lastAttemptAt = -Infinity;
+    async function loadNotices() {
+      if (disposed || inFlight || available || Date.now() - lastAttemptAt < noticeRetryIntervalMs) return;
+      inFlight = true;
+      lastAttemptAt = Date.now();
+      setLoadingNotices(true);
+      setNoticeError(null);
+      setNotices(null);
+      try {
+        const document = await feedbackProgramNotices();
+        if (disposed) return;
+        available = document.available && !document.collectionPaused;
         setNotices(document);
-        // Reading notices may change native's cached collection-pause gate.
-        await refreshStatus();
+      } catch {
+        if (!disposed) setNoticeError(translate("feedback.program.noticeError"));
+      } finally {
+        inFlight = false;
+        if (!disposed) setLoadingNotices(false);
       }
-    }).catch(() => {
-      if (!disposed) setNoticeError(translate("feedback.program.noticeError"));
-    }).finally(() => { if (!disposed) setLoadingNotices(false); });
-    void refreshStatus();
-    return () => { disposed = true; };
-  }, [noticeAttempt, refreshStatus]);
+    }
+    const onFocus = () => { void loadNotices(); };
+    void loadNotices();
+    if (typeof window !== "undefined") window.addEventListener("focus", onFocus);
+    return () => {
+      disposed = true;
+      if (typeof window !== "undefined") window.removeEventListener("focus", onFocus);
+    };
+  }, [status.configured]);
 
   useEffect(() => {
-    setOptionalContext(status.enabled && status.optionalContextEnabled);
+    setOptionalContext(false);
     setAccepted(false);
     setProfile({});
-  }, [status.enabled, status.optionalContextEnabled, status.consentEpoch]);
+
+  }, [status.enrollmentStatus, status.consentEpoch]);
 
   const hasIdentity = status.userId !== null || status.installationId !== null;
-  const deletionAcknowledged = status.enrollmentStatus === "deleted" && status.pendingControlAction === null &&
-    !status.userId && !status.installationId && !status.credentialRef && !status.deletionCodeRef;
+  const enrolled = status.enrollmentStatus === "enrolled";
+  const deletionAcknowledged = status.enrollmentStatus === "deleted" && status.receiptStatus === "completed" &&
+    status.pendingControlAction === null && !hasIdentity && !status.credentialRef && !status.deletionCodeRef;
   const deleting = status.pendingControlAction?.kind === "delete" ||
-    ((status.enrollmentStatus.includes("delet") || !!status.receiptId) && !deletionAcknowledged);
-  const rejoining = hasIdentity && !!status.credentialRef && !deleting;
-  const policyMatches = !rejoining || (notices?.privacyVersion === status.privacyVersion && notices?.termsVersion === status.termsVersion);
+    ((status.enrollmentStatus === "deleted" || !!status.receiptId) && !deletionAcknowledged);
+  const joining = status.rentalEnrollment === "required" && !deleting;
+  const upgrade = enrolled && (status.privacyVersion !== "2" || status.termsVersion !== "2");
+  const retryAcceptance = !deleting && (status.enrollmentStatus === "pending" ||
+    (status.pendingControlAction?.kind === "accept_v2" && !status.pendingControlAction.withdrawAfterAcknowledgement));
+  const manageContext = enrolled && status.rentalEnrollment === "ready";
   const profileValid = !optionalContext || !profile.country || profile.country.length === 2;
-  const canJoin = canJoinFeedback(status, notices) && policyMatches && profileValid && !status.enabled && !deleting;
+  const joinNoticesReady = joining && canJoinFeedback(status, notices);
+  const canJoin = joinNoticesReady && profileValid;
+  const joinBlockedReason = !status.configured ? translate("feedback.program.notConfigured") :
+    !status.supported ? translate("feedback.program.notSupported") :
+    loadingNotices || (!notices && !noticeError) ? translate("feedback.program.loading") :
+    noticeError ?? (notices?.collectionPaused ? translate("feedback.program.enrollmentPaused") :
+      translate("feedback.program.unavailable"));
   async function join() {
     if (!accepted || !canJoin || !notices) return;
-    const optionalProfile = optionalContext
+    const optionalProfile = optionalContext && !enrolled
       ? Object.fromEntries(Object.entries(profile).filter(([, value]) => value?.trim())) as FeedbackOptionalProfile : {};
-    const ok = rejoining
-      ? await consent(true, optionalContext)
-      : await enroll({ privacyVersion: notices.privacyVersion, termsVersion: notices.termsVersion,
-        participationAccepted: true, optionalContextEnabled: optionalContext, optionalProfile });
-    if (ok) {
-      setAccepted(false);
-      setProfile({});
-      setResultMessage(translate("feedback.program.joined"));
-    }
+    await enroll({ privacyVersion: notices.privacyVersion, termsVersion: notices.termsVersion,
+      participationAccepted: true, optionalContextEnabled: optionalContext, optionalProfile });
+    setAccepted(false);
   }
   async function showPolicy(url: string) {
     setLinkError(null);
@@ -92,7 +118,7 @@ export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
     <FeedbackDialog title={translate("feedback.program")} onClose={onClose}>
       <section className="space-y-2 rounded border border-[#495188] bg-[#0b0f23] p-3">
         <h3 className="font-display text-xs text-neon-cyan">{translate("feedback.program.heading")}</h3>
-        <p>{translate("feedback.program.optional")}</p>
+        <p>{translate("feedback.program.participationOptional")}</p>
         <p>{translate("feedback.program.collected")}</p>
         <p>{translate("feedback.program.identityBefore")} <strong>{translate("feedback.program.pseudonymous")}</strong>{translate("feedback.program.identityAfter")}</p>
         <p>{translate("feedback.program.visibility")}</p>
@@ -108,20 +134,22 @@ export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
         {status.collectionPaused && <p className="text-[#ffd78a]">{translate("feedback.program.paused")}</p>}
         {status.statusMessage && <p className="break-words text-[#ffd78a]">{status.statusMessage}</p>}
         {status.pendingControlAction && <p className="rounded border border-[#ffd78a] p-2 text-[#ffd78a]">
-          {translate("feedback.program.pendingControl", { action: status.pendingControlAction.kind === "delete" ? translate("feedback.program.deletion") : status.pendingControlAction.enabled ? translate("feedback.program.consentChange") : translate("feedback.program.withdrawal") })}
+          {translate("feedback.program.pendingControl", { action: status.pendingControlAction.kind === "delete" ? translate("feedback.program.deletion") :
+            !status.pendingControlAction.enabled || status.pendingControlAction.withdrawAfterAcknowledgement ? translate("feedback.program.withdrawal") :
+            translate("feedback.program.consentChange") })}
         </p>}
         <p>{translate("feedback.program.pendingSummaries", { count: status.pendingSessions })}</p>
         {status.receiptId && <p className="break-all">{translate("feedback.program.receipt", { receipt: status.receiptId, status: status.receiptStatus || translate("feedback.program.unconfirmed") })}</p>}
         {statusError && <p role="alert" className="text-[#ffd78a]">{statusError}</p>}
         {controlError && <p role="alert" className="text-[#ffd78a]">{controlError}</p>}
-        {resultMessage && <p role="status">{resultMessage}</p>}
+        {status.rentalEnrollment === "ready" && <p>{translate("feedback.program.joined")}</p>}
+        {status.rentalEnrollment === "unavailable" && <p role="alert" className="text-[#ffd78a]">{translate("feedback.program.unverified")}</p>}
         {busy && <p role="status">{translate("feedback.program.busy")}</p>}
-        <Button variant="ghost" disabled={busy} onClick={() => void refreshStatus()}>{translate("feedback.program.refresh")}</Button>
       </section>
 
       <section className="space-y-2" aria-label={translate("feedback.program.policies")}>
-        {loadingNotices && <p role="status">{translate("feedback.program.loading")}</p>}
-        {noticeError && <p role="alert" className="text-[#ffd78a]">{noticeError}</p>}
+        {!joining && loadingNotices && <p role="status">{translate("feedback.program.loading")}</p>}
+        {!joining && noticeError && <p role="alert" className="text-[#ffd78a]">{noticeError}</p>}
         {notices && <>
           {!notices.available && <p className="text-[#ffd78a]">{translate("feedback.program.unavailable")}</p>}
           {notices.collectionPaused && <p className="text-[#ffd78a]">{translate("feedback.program.enrollmentPaused")}</p>}
@@ -134,17 +162,16 @@ export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
           <p className="text-sm">{translate("feedback.program.versions", { privacy: notices.privacyVersion, terms: notices.termsVersion })}</p>
         </>}
         {linkError && <p role="alert" className="text-[#ffd78a]">{linkError}</p>}
-        <Button variant="ghost" disabled={loadingNotices || busy} onClick={() => { setAccepted(false); setNoticeAttempt((n) => n + 1); }}>{translate("feedback.program.reload")}</Button>
       </section>
 
-      <fieldset disabled={busy} className="space-y-3 border border-[#495188] p-3">
+      {joinNoticesReady && <fieldset disabled={busy} className="space-y-3 border border-[#495188] p-3">
         <legend>{translate("feedback.program.context")}</legend>
         <label className="flex items-start gap-2">
           <input type="checkbox" className="mt-1 h-5 w-5 shrink-0" checked={optionalContext}
             onChange={(e) => { setOptionalContext(e.target.checked); if (!e.target.checked) setProfile({}); }} />
           <span>{translate("feedback.program.contextConsent")}</span>
         </label>
-        {!status.enabled && !rejoining && optionalContext && <div className="grid gap-3 sm:grid-cols-2">
+        {!enrolled && optionalContext && <div className="grid gap-3 sm:grid-cols-2">
           <label>{translate("feedback.program.country")}
             <input className={inputClass} maxLength={2} placeholder={translate("feedback.program.countryExample")} value={profile.country ?? ""}
               onChange={(e) => setProfileValue("country", e.target.value.toUpperCase().replace(/[^A-Z]/g, ""))} />
@@ -168,33 +195,43 @@ export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
             </Dropdown>
           </label>
         </div>}
-        {status.enabled && <>
-          <p>{translate("feedback.program.contextRemoval")}</p>
-          <Button variant="secondary" disabled={optionalContext === status.optionalContextEnabled || status.pendingControlAction !== null}
-            onClick={() => void consent(true, optionalContext)}>{translate("feedback.program.saveContext")}</Button>
-        </>}
-      </fieldset>
+      </fieldset>}
 
-      {!status.enabled && !deleting && <section className="space-y-3">
-        {deletionAcknowledged && <p>{translate("feedback.program.deleted")}</p>}
+      {manageContext && <section className="space-y-3 border border-[#495188] p-3">
+        <h3 className="font-display text-xs">{translate("feedback.program.context")}</h3>
+        <p>{translate("feedback.program.contextRemoval")}</p>
+        <Button variant="secondary" disabled={busy || status.pendingControlAction !== null}
+          onClick={() => void consent(true, !status.optionalContextEnabled)}>{status.optionalContextEnabled ?
+            translate("feedback.program.removeContext") : translate("feedback.program.shareContext")}</Button>
+      </section>}
+
+      {retryAcceptance && <section className="space-y-2">
         {status.enrollmentStatus === "pending" && <p className="text-[#ffd78a]">{translate("feedback.program.recovery")}</p>}
+        <Button variant="secondary" disabled={busy} onClick={() => void enroll(null)}>{translate("feedback.program.retryAcceptance")}</Button>
+      </section>}
+
+      {joining && <section className="space-y-3">
+        {deletionAcknowledged && <p>{translate("feedback.program.deleted")}</p>}
         {!profileValid && <p role="alert" className="text-[#ffd78a]">{translate("feedback.program.invalidCountry")}</p>}
-        {rejoining && <p>{translate("feedback.program.rejoining")}</p>}
-        {!policyMatches && <p role="alert" className="text-[#ffd78a]">{translate("feedback.program.policyChanged")}</p>}
-        <label className="flex items-start gap-2">
-          <input type="checkbox" className="mt-1 h-5 w-5 shrink-0" checked={accepted} disabled={busy || !canJoin}
+        {upgrade ? <p>{translate("feedback.program.policyChanged")}</p> : enrolled && <p>{translate("feedback.program.rejoining")}</p>}
+        {joinNoticesReady ? <label className="flex items-start gap-2">
+          <input type="checkbox" className="mt-1 h-5 w-5 shrink-0" checked={accepted} disabled={busy}
             onChange={(e) => setAccepted(e.target.checked)} />
           <span>{translate("feedback.program.participationConsent")}</span>
-        </label>
+        </label> : <p role="status" className="text-[#ffd78a]">{joinBlockedReason}</p>}
         <div className="flex flex-wrap gap-2">
-          <Button disabled={!canJoin || !accepted || busy} loading={busy} onClick={() => void join()}>{rejoining ? translate("feedback.program.rejoin") : deletionAcknowledged ? translate("feedback.program.joinAgain") : translate("feedback.program.join")}</Button>
+          {joinNoticesReady && <Button disabled={!canJoin || !accepted || busy} loading={busy} onClick={() => void join()}>{upgrade ? translate("feedback.program.acceptUpdated") : enrolled ? translate("feedback.program.rejoin") : deletionAcknowledged ? translate("feedback.program.joinAgain") : translate("feedback.program.join")}</Button>}
           <Button variant="ghost" disabled={busy} onClick={onClose}>{translate("feedback.program.notNow")}</Button>
         </div>
       </section>}
 
       {hasIdentity && <section className="space-y-3 border-t border-[#495188] pt-3">
         <h3 className="font-display text-xs">{translate("feedback.program.stopOrDelete")}</h3>
-        {!deleting && status.enrollmentStatus === "enrolled" && <Button variant="ghost" disabled={busy} onClick={() => void consent(false, false)}>{translate("feedback.program.stop")}</Button>}
+        {!deleting && enrolled && <Button variant="ghost" disabled={busy} onClick={() => void consent(false, false)}>{translate("feedback.program.stop")}</Button>}
+        {joining && status.enabled && status.optionalContextEnabled && <>
+          <p>{translate("feedback.program.contextRemoval")}</p>
+          <Button variant="ghost" disabled={busy} onClick={() => void consent(true, false)}>{translate("feedback.program.removeContext")}</Button>
+        </>}
         <p>{translate("feedback.program.deleteHelp")}</p>
         {!confirmDelete ? <Button variant="danger" disabled={busy} onClick={() => setConfirmDelete(true)}>{translate("feedback.program.delete")}</Button> : <div className="space-y-2 rounded border border-[#ff8ca2] p-3">
           <p>{translate("feedback.program.deleteConfirmHelp")}</p>

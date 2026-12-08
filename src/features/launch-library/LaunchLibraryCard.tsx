@@ -1,9 +1,10 @@
-import { translate } from "../../lib/i18n";
+import { translate, translateSource } from "../../lib/i18n";
 import { useEffect, useState } from "react";
 import clsx from "clsx";
 import { SpriteIcon } from "../../components/ui/SpriteIcon";
 import type {
   LaunchLibraryItem,
+  LaunchLibraryRestore,
   LaunchSoftwareJob,
   SoftwareArtworkResult,
 } from "../../lib/types";
@@ -16,6 +17,9 @@ interface LaunchPcCardProps {
 
 interface SoftwareLaunchCardProps {
   item: LaunchLibraryItem;
+  catalogReadOnly?: boolean;
+  canRestore: boolean;
+  restore?: LaunchLibraryRestore;
   artwork: SoftwareArtworkResult | undefined;
   artworkLoading: boolean;
   job: LaunchSoftwareJob | null;
@@ -49,21 +53,33 @@ function isFailedLaunchJob(job: LaunchSoftwareJob): boolean {
 }
 
 function jobProgress(job: LaunchSoftwareJob): number {
-  if (job.streamStarted || (!isFailedLaunchJob(job) && isTerminalLaunchJob(job))) {
-    return 100;
+  switch (job.status) {
+    case "queued": return 10;
+    case "checking_target": return 25;
+    case "restoring_application": return 40;
+    case "applying_personal_state": return 55;
+    case "verifying_restore": return 65;
+    case "starting_stream": return 80;
+    case "launching_application": return 90;
+    case "completed": return 100;
+    default: return job.streamStarted ? 90 : job.restorePerformed ? 65 : 25;
   }
+}
 
-  const status = job.status.toLowerCase();
-  if (status.includes("stream") || status.includes("launch") || status.includes("start")) {
-    return 78;
+function targetStatus(item: LaunchLibraryItem, catalogReadOnly: boolean): string {
+  if (item.launchable && !item.restoreRequired) return "Launch";
+  if (item.inSharedStorage && !item.installed) {
+    if (!item.latestBundleId) return "No complete app backup — install the app first";
+    if (catalogReadOnly) return "Complete backup — could not check this rental";
   }
-  if (job.restorePerformed || status.includes("restore")) {
-    return 52;
+  switch (item.targetState) {
+    case "verified": return "Launch target verified";
+    case "unknown": return "Launch target could not be verified";
+    case "missing":
+      return item.inSharedStorage
+        ? "Target missing — no complete application backup"
+        : "Target missing — install the application first";
   }
-  if (status.includes("queue") || status.includes("pending")) {
-    return 18;
-  }
-  return 32;
 }
 
 function Badge({ children, tone = "blue" }: { children: string; tone?: "blue" | "green" | "amber" }) {
@@ -119,6 +135,9 @@ export function LaunchPcCard({ available, disabled, onLaunch }: LaunchPcCardProp
 
 export function SoftwareLaunchCard({
   item,
+  catalogReadOnly = false,
+  canRestore,
+  restore,
   artwork,
   artworkLoading,
   job,
@@ -133,30 +152,39 @@ export function SoftwareLaunchCard({
 
   useEffect(() => {
     setImageFailed(false);
-    if (!artwork && !artworkLoading && requestedArtwork !== artworkName) {
+    if (!catalogReadOnly && !artwork && !artworkLoading && requestedArtwork !== artworkName) {
       setRequestedArtwork(artworkName);
       void onLoadArtwork(artworkName);
     }
-  }, [artwork, artworkLoading, artworkName, onLoadArtwork, requestedArtwork]);
+  }, [catalogReadOnly, artwork, artworkLoading, artworkName, onLoadArtwork, requestedArtwork]);
 
   const active = launching || job !== null;
   const failed = job ? isFailedLaunchJob(job) : false;
   const progress = job ? jobProgress(job) : 0;
-  const statusText = launching
-    ? "Starting launch…"
-    : job
-      ? job.error || job.message || job.status
-      : item.launchable
-        ? item.restoreRequired
-          ? "Restore, then launch"
-          : "Ready to launch"
-        : "Not launchable";
+  const restoring = Boolean(restore && !restore.error && !restore.job?.finishedAt);
+  const needsRestore = canRestore || restoring;
+  const transferProgress = restore?.progress?.fraction;
+  let statusText = targetStatus(item, catalogReadOnly);
+  if (restoring) {
+    statusText = restore?.job?.message ?? "Preparing restore…";
+    if (restore?.job?.status === "restoring_application" || restore?.job?.status === "applying_personal_state") {
+      statusText = restore.progress?.readyToLaunch
+        ? "Finalizing restore…"
+        : restore.progress?.message ?? statusText;
+    }
+  } else if (canRestore) {
+    statusText = restore?.error ? "Retry restore" : "Needs restore — click to restore";
+  } else if (launching) {
+    statusText = "Starting launch…";
+  } else if (job) {
+    statusText = job.error || job.message || job.status;
+  }
 
   return (
     <button
       type="button"
-      className={cardClassName}
-      disabled={disabled || !item.launchable}
+      className={clsx(cardClassName, needsRestore && "enabled:opacity-70 enabled:hover:opacity-100")}
+      disabled={disabled || (!canRestore && (!item.launchable || item.restoreRequired))}
       onClick={onLaunch}
     >
       <div className="relative h-32 shrink-0 overflow-hidden border-b border-[#354269] bg-[linear-gradient(135deg,_#111a38,_#1b2948_48%,_#0a0e1f)]">
@@ -181,14 +209,16 @@ export function SoftwareLaunchCard({
 
       <div className="flex flex-1 flex-col p-4">
         <div className="flex flex-wrap gap-2">
-          {item.installed ? <Badge tone="green">{translate("generated.f8b32f4e92bd84ce")}</Badge> : <Badge>{translate("generated.25a4c55bd7fc946a")}</Badge>}
-          {item.inSharedStorage ? <Badge>{translate("generated.7d6d3b3158b0ee5f")}</Badge> : null}
-          {item.restoreRequired ? <Badge tone="amber">{translate("generated.0d020c02b73983d3")}</Badge> : null}
+          {item.installed ? <Badge>{translateSource("Detected on this PC")}</Badge> : null}
+          {item.inSharedStorage ? <Badge>{translate("generated.9644abb4fc9584d2")}</Badge> : null}
+          {needsRestore ? <Badge tone="amber">{restoring ? translateSource("Restoring…") : translateSource("Needs restore")}</Badge> : null}
         </div>
 
         <h3 className="mt-4 font-display text-base text-white">{item.displayName}</h3>
         <p className="mt-2 text-xs uppercase tracking-wider text-[#7890ae]">
-          {item.launchMethod || "Detected software"}
+          {item.launchMethod && item.launchMethod !== "unavailable"
+            ? item.launchMethod
+            : item.inSharedStorage ? translateSource("Shared Storage catalog") : translateSource("Detected software")}
         </p>
 
         {item.sourceLabels.length > 0 ? (
@@ -204,9 +234,10 @@ export function SoftwareLaunchCard({
         <div className="mt-auto border-t border-[#283252] pt-4">
           <div className="flex items-start justify-between gap-3">
             <p
+              role="status"
               className={clsx(
                 "break-words font-display text-[10px] uppercase tracking-[0.1em]",
-                failed ? "text-red-300" : active ? "text-neon-cyan" : item.launchable ? "text-neon-lime" : "text-[#7890ae]",
+                failed || restore?.error ? "text-red-300" : needsRestore ? "text-amber-200" : active ? "text-neon-cyan" : item.launchable ? "text-neon-lime" : "text-[#7890ae]",
               )}
             >
               {statusText}
@@ -214,7 +245,14 @@ export function SoftwareLaunchCard({
             {job?.streamStarted ? <span className="text-xs text-neon-lime">{translate("generated.a951c5945635e2d3")}</span> : null}
           </div>
 
-          {active ? (
+          {restore?.error ? <p className="mt-2 break-words text-sm text-red-300">{restore.error}</p> : null}
+          {restoring ? (
+            <div className="mt-3 h-2 overflow-hidden border border-[#3f476c] bg-[#0b0f23]">
+              {transferProgress != null
+                ? <div className="h-full bg-neon-cyan" style={{ width: `${Math.min(1, Math.max(0, transferProgress)) * 100}%` }} />
+                : <div className="h-full w-2/5 animate-pulse bg-neon-cyan" />}
+            </div>
+          ) : active ? (
             <div className="mt-3 h-2 overflow-hidden border border-[#3f476c] bg-[#0b0f23]">
               {launching ? (
                 <div className="h-full w-2/5 animate-pulse bg-gradient-to-r from-[#1f3155] via-[#61f7ff] to-[#1f3155]" />

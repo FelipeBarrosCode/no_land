@@ -40,9 +40,10 @@ done
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bundle_dir=$(realpath "$bundle_dir")
-mapfile -d '' deb_packages < <(find "$bundle_dir" -type f -name '*.deb' -print0)
+shopt -s nullglob
+deb_packages=("$bundle_dir"/deb/*.deb)
 if [[ ${#deb_packages[@]} -ne 1 ]]; then
-  echo "Expected exactly one Debian package under $bundle_dir; found ${#deb_packages[@]}." >&2
+  echo "Expected exactly one desktop Debian package in $bundle_dir/deb; found ${#deb_packages[@]}." >&2
   exit 1
 fi
 
@@ -72,6 +73,7 @@ docker run --rm \
     test -n "$package"
     pacman -Qip "$package"
     pacman -Qlp "$package" | grep -Eq "usr/bin/noland-connect$"
+    pacman -Qlp "$package" | grep -Eq "(usr/bin|usr/lib/(noland-connect|Noland Connect)(/resources)?)/noland-net-helper(-[a-z0-9_-]+)?$"
     chown -R "$HOST_UID:$HOST_GID" /build
   '
 

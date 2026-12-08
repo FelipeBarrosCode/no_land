@@ -93,6 +93,7 @@ pub struct VideoPreferences {
     pub client_refresh_rate_x100: u32,
     pub bitrate_kbps: u32,
     pub codec_preference: Vec<Codec>,
+    #[serde(default)]
     pub decoder_preference: DecoderPreference,
     pub hdr: bool,
     pub yuv444: bool,
@@ -109,7 +110,7 @@ impl Default for VideoPreferences {
             client_refresh_rate_x100: 0,
             bitrate_kbps: 25_000,
             codec_preference: vec![Codec::Hevc, Codec::H264],
-            decoder_preference: DecoderPreference::Hardware,
+            decoder_preference: DecoderPreference::Automatic,
             hdr: false,
             yuv444: false,
             color_space: ColorSpace::Rec709,
@@ -228,11 +229,24 @@ pub enum Codec {
     Av1,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DecoderPreference {
+    #[default]
+    Automatic,
     Hardware,
     Software,
+}
+
+impl DecoderPreference {
+    /// Stable native policy IDs; do not cast enum discriminants across the ABI.
+    pub const fn policy_id(self) -> u32 {
+        match self {
+            Self::Automatic => 0,
+            Self::Software => 1,
+            Self::Hardware => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

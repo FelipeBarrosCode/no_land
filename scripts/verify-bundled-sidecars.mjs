@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-import { accessSync, constants, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { verifyPackagedRemoteAgents } from './remote-agent-artifacts.mjs';
+import { verifyPackagedDockerResources } from './docker-bundle-resources.mjs';
 import { basename, dirname, join, normalize, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { cleanWindowsEnvironment, smokeTestOpenSsh, verifyOpenSshRuntime } from './windows-openssh.mjs';
+import { verifyPackagedNetHelper } from './net-helper-bundle.mjs';
+import { verifyMacNetHelperTrust } from './net-helper-trust.mjs';
+import { verifyInstalledSigningInputs } from './windows-signing-inputs.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -13,6 +17,7 @@ const productName = 'Noland Connect';
 const target = readTarget(process.argv.slice(2)) ?? defaultHostTarget();
 const releaseDir = chooseTargetReleaseDir(target);
 const bundleDir = join(releaseDir, 'bundle');
+const requireDistributables = process.argv.includes('--require-distributables');
 
 if (!target) {
   fail('Unable to determine target triple. Pass --target <triple>.');
@@ -57,17 +62,39 @@ function verifyMacBundles(targetTriple, bundleRoot) {
     verifyMacExecutableSmokeTests(mountedApp, targetTriple, label);
   });
 
+  if (requireDistributables) {
+    const macOutput = join(bundleRoot, 'macos');
+    for (const [suffix, command, args] of [
+      ['.app.tar.gz', 'tar', (file, dir) => ['-xzf', file, '-C', dir]],
+      ['.app.zip', 'ditto', (file, dir) => ['-x', '-k', file, dir]],
+    ]) {
+      const archive = findDesktopPackage(macOutput, suffix);
+      if (!archive) fail(`Missing ${suffix} desktop distributable under ${macOutput}`);
+      withExtractedTemp('mac-updater-resources-', (dir) => {
+        run(command, args(archive, dir));
+        verifyPackagedDockerResources(repoRoot, join(dir, `${productName}.app`, 'Contents', 'Resources'),
+          targetTriple, basename(archive));
+      });
+    }
+  }
+
   console.log(`Verified bundled macOS sidecars/runtime/resources for ${targetTriple}`);
 }
 
 function verifyLinuxBundles(targetTriple, bundleRoot) {
+  const appImage = findDesktopPackage(join(bundleRoot, 'appimage'), '.AppImage');
+  const deb = findDesktopPackage(join(bundleRoot, 'deb'), '.deb');
+  const rpm = findDesktopPackage(join(bundleRoot, 'rpm'), '.rpm');
+  const arch = findDesktopPackage(join(bundleRoot, 'arch'), '.pkg.tar.zst');
+  if (requireDistributables && (!appImage || !deb || !rpm || (targetTriple.startsWith('x86_64-') && !arch))) {
+    fail(`Missing required Linux desktop distributable under ${bundleRoot}`);
+  }
   const appDir = findFirstPath(bundleRoot, (path) => path.endsWith('.AppDir'));
   if (appDir) {
     verifyBundleTree(appDir, targetTriple, 'linux AppDir');
     verifyLinuxExecutableSmokeTests(appDir, targetTriple, 'linux AppDir');
   }
 
-  const appImage = findFirstPath(bundleRoot, (path) => path.endsWith('.AppImage'));
   if (appImage) {
     if (!isExecutableFile(appImage)) {
       fail(`AppImage is not executable: ${appImage}`);
@@ -89,26 +116,33 @@ function verifyLinuxBundles(targetTriple, bundleRoot) {
   }
 
   let verifiedNativePackage = false;
-  const deb = findFirstPath(bundleRoot, (path) => path.endsWith('.deb'));
   if (deb) {
     verifiedNativePackage = true;
     withExtractedTemp('linux-deb-', (extractRoot) => {
       run('dpkg-deb', ['-x', deb, extractRoot]);
       const label = `deb package ${basename(deb)}`;
-      verifyBundleTree(extractRoot, targetTriple, label);
+      const { helper } = verifyBundleTree(extractRoot, targetTriple, label);
       verifyDebSystemRuntimeDependencies(deb, label);
       verifyLinuxLinkage(extractRoot, targetTriple, label);
+      verifyNetHelperConfiguration(helper, cleanLinuxRuntimeEnv());
     });
   }
 
-  const rpm = findFirstPath(bundleRoot, (path) => path.endsWith('.rpm'));
   if (rpm) {
     verifiedNativePackage = true;
     withExtractedTemp('linux-rpm-', (extractRoot) => {
       runShell(`rpm2cpio '${escapeForSingleQuotes(rpm)}' | cpio -idm --quiet`, extractRoot);
       const label = `rpm package ${basename(rpm)}`;
-      verifyBundleTree(extractRoot, targetTriple, label);
+      const { helper } = verifyBundleTree(extractRoot, targetTriple, label);
       verifyLinuxLinkage(extractRoot, targetTriple, label);
+      verifyNetHelperConfiguration(helper, cleanLinuxRuntimeEnv());
+    });
+  }
+
+  if (arch && requireDistributables) {
+    withExtractedTemp('linux-arch-', (extractRoot) => {
+      run('tar', ['--zstd', '-xf', arch, '-C', extractRoot]);
+      verifyPackagedDockerResources(repoRoot, join(extractRoot, 'usr', 'lib', productName), targetTriple, basename(arch));
     });
   }
 
@@ -117,6 +151,14 @@ function verifyLinuxBundles(targetTriple, bundleRoot) {
   }
 
   console.log(`Verified bundled Linux sidecars/runtime for ${targetTriple}`);
+}
+
+function findDesktopPackage(directory, suffix) {
+  if (!existsSync(directory)) return null;
+  const matches = readdirSync(directory, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith(suffix));
+  if (matches.length > 1) fail(`Multiple ${suffix} desktop distributables in ${directory}`);
+  return matches[0] ? join(directory, matches[0].name) : null;
 }
 
 function verifyWindowsBundles(targetTriple, bundleRoot) {
@@ -144,12 +186,18 @@ function verifyWindowsBundles(targetTriple, bundleRoot) {
     return;
   }
 
+  if (requireDistributables) {
+    fail(`Missing Windows installer: a build-tree helper alone cannot prove bundle inclusion under ${bundleRoot}`);
+  }
+
   verifyBundleTree(bundleRoot, targetTriple, 'Windows bundle output');
   console.log(`Verified bundled Windows sidecars/runtime/resources in bundle output for ${targetTriple}`);
 }
 
 function verifyMacBundleTree(root, targetTriple, label) {
   verifyRequiredSidecars(root, targetTriple, label);
+  const helper = findRequiredSidecar(root, targetTriple, 'noland-net-helper');
+  verifyMacNetHelperTrust(root, helper);
 
   const frameworkFound = findFirstPath(root, (path) => basename(path) === 'GStreamer.framework');
   if (!frameworkFound) {
@@ -158,13 +206,22 @@ function verifyMacBundleTree(root, targetTriple, label) {
 
   verifyBundledMicReceiverSource(root, label);
   verifyBundledNetworkAgentSource(root, label);
+  if (requireDistributables) {
+    verifyPackagedDockerResources(repoRoot, join(root, 'Contents', 'Resources'), targetTriple, label);
+  }
 }
 
 function verifyBundleTree(root, targetTriple, label) {
+  const netHelper = verifyPackagedNetHelper(root, targetTriple, label);
   verifyRequiredSidecars(root, targetTriple, label);
   verifyRequiredRuntimeFiles(root, targetTriple, label);
   verifyBundledMicReceiverSource(root, label);
   verifyBundledNetworkAgentSource(root, label);
+  if (requireDistributables) {
+    const resourceDir = targetTriple.includes('windows') ? dirname(netHelper.appExecutable) : join(root, 'usr', 'lib', productName);
+    verifyPackagedDockerResources(repoRoot, resourceDir, targetTriple, label);
+  }
+  return netHelper;
 }
 
 function verifyMacExecutableSmokeTests(appBundle, targetTriple, label) {
@@ -227,24 +284,8 @@ function verifyLinuxExecutableSmokeTests(root, targetTriple, label) {
   verifyLinuxSystemToolWrapper(ssh, 'ssh', label);
   run(ssh, ['-V'], { env: cleanEnv });
 
-  const helper = findRequiredSidecar(root, targetTriple, 'noland-net-helper');
-  withExtractedTemp('noland-helper-check-', (tempRoot) => {
-    const configPath = join(tempRoot, 'wg.conf');
-    writeFileSync(configPath, [
-      '[Interface]',
-      'PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
-      'Address = 10.66.66.2/32',
-      'MTU = 1280',
-      '',
-      '[Peer]',
-      'PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-      'AllowedIPs = 10.66.66.1/32',
-      'Endpoint = 127.0.0.1:51820',
-      'PersistentKeepalive = 25',
-      '',
-    ].join('\n'));
-    run(helper, ['check', '--config', configPath], { env: cleanEnv });
-  });
+  const { helper } = verifyPackagedNetHelper(root, targetTriple, label);
+  verifyNetHelperConfiguration(helper, cleanEnv);
 
   const appRun = join(root, 'AppRun');
   const executable = isExecutableFile(appRun) ? appRun : findLinuxAppExecutable(root);
@@ -628,24 +669,7 @@ function verifyWindowsExecutableSmokeTests(root, targetTriple, label) {
   if (!runtime) fail(`Missing private OpenSSH distribution in ${label}`);
   withExtractedTemp('noland windows ssh ', (tempRoot) => smokeTestOpenSsh(runtime, tempRoot));
 
-  const helper = findRequiredSidecar(root, targetTriple, 'noland-net-helper');
-  withExtractedTemp('noland windows helper ', (tempRoot) => {
-    const configPath = join(tempRoot, 'tunnel config.conf');
-    writeFileSync(configPath, [
-      '[Interface]',
-      'PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
-      'Address = 10.66.66.2/32',
-      'MTU = 1280',
-      '',
-      '[Peer]',
-      'PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-      'AllowedIPs = 10.66.66.1/32',
-      'Endpoint = 127.0.0.1:51820',
-      'PersistentKeepalive = 25',
-      '',
-    ].join('\n'));
-    run(helper, ['check', '--config', configPath], { env: cleanWindowsEnvironment() });
-  });
+  const { helper } = verifyPackagedNetHelper(root, targetTriple, label);
 
   const expectedAppExecutableNames = new Set([
     'noland-connect.exe',
@@ -661,6 +685,15 @@ function verifyWindowsExecutableSmokeTests(root, targetTriple, label) {
 
   const appDirectory = normalize(resolve(dirname(appExecutable))).toLocaleLowerCase();
   const micSender = findRequiredSidecar(root, targetTriple, 'noland-mic-sender');
+  // Verify the installed payload too, not just the outer installer certificate.
+  for (const executable of [appExecutable, helper, micSender]) {
+    run('pwsh', ['-NoProfile', '-NonInteractive', '-File',
+      join(repoRoot, 'scripts', 'verify-windows-signatures.ps1'), '-FilePath', executable]);
+  }
+  verifyInstalledSigningInputs(repoRoot, targetTriple, { appExecutable, helper, micSender });
+  verifyWindowsAppHelperResolution(appExecutable, helper, label);
+  // Never execute a packaged helper before its identity/signature are checked.
+  verifyNetHelperConfiguration(helper, cleanWindowsEnvironment());
   if (!targetTriple.includes('aarch64')) {
     const gstRoot = findFirstPath(root, (path) => basename(path) === targetTriple
       && basename(dirname(path)) === 'gstreamer');
@@ -712,6 +745,61 @@ function verifyWindowsExecutableSmokeTests(root, targetTriple, label) {
   ].join('; ');
   run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], { env: cleanWindowsEnvironment() });
+}
+
+function verifyWindowsAppHelperResolution(appExecutable, helper, label) {
+  const env = cleanWindowsEnvironment();
+  delete env.NOLAND_NET_HELPER_BIN;
+  const probe = () => spawnSync(appExecutable, ['--verify-packaged-net-helper'], {
+    env, encoding: 'utf8', timeout: 30_000, windowsHide: true,
+  });
+  const requireResult = (expectedSuccess, context) => {
+    const result = probe();
+    if (result.error || result.signal || (expectedSuccess ? result.status !== 0 : result.status !== 1)) {
+      fail(`Installed app helper resolution ${context} failed in ${label}: ${result.error?.message || result.signal || result.status}\n${result.stderr || result.stdout || ''}`);
+    }
+  };
+  requireResult(true, 'for the signed helper');
+  const original = readFileSync(helper);
+  const absent = `${helper}.package-validation-hidden`;
+  try {
+    renameSync(helper, absent);
+    try {
+      requireResult(false, 'must reject a missing helper');
+    } finally {
+      renameSync(absent, helper);
+    }
+    writeFileSync(helper, Buffer.concat([original, Buffer.from('package-validation-tamper')]));
+    requireResult(false, 'must reject changed helper bytes');
+  } finally {
+    writeFileSync(helper, original);
+  }
+  requireResult(true, 'after restoring the exact signed helper');
+  console.log(`Installed app accepted its signed helper and rejected missing/tampered payloads in ${label}`);
+}
+
+function verifyNetHelperConfiguration(helper, environment) {
+  withExtractedTemp('noland packaged helper ', tempRoot => {
+    const configPath = join(tempRoot, 'tunnel config.conf');
+    writeFileSync(configPath, [
+      '[Interface]',
+      'PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      'Address = 10.66.66.2/32',
+      'MTU = 1280',
+      '',
+      '[Peer]',
+      'PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      'AllowedIPs = 10.66.66.1/32',
+      'Endpoint = 127.0.0.1:51820',
+      'PersistentKeepalive = 25',
+      '',
+    ].join('\n'));
+    const env = { ...environment };
+    delete env.NOLAND_NET_HELPER_BIN;
+    // Read-only validation: no tunnel, driver installation or privilege change.
+    // Use this exact extracted helper, never a source-tree/PATH replacement.
+    run(helper, ['check', '--config', configPath], { env });
+  });
 }
 
 function verifyRequiredSidecars(root, targetTriple, label) {

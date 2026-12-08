@@ -83,7 +83,7 @@ test('existing-server update is an explicit registered action using the saved pa
   assert.match(handler, /orchestration_guard\.lock\(\)\.await/);
   assert.match(handler, /let _action\s*=\s*InstanceLifecycleService::begin_action\(/);
   const lifecycle = read('src-tauri/src/services/instance_lifecycle.rs');
-  assert.match(lifecycle, /impl Drop for InstanceActionGuard[\s\S]*?actions\.remove\(&self\.instance_id\)/);
+  assert.match(lifecycle, /impl Drop for InstanceActionGuard[\s\S]*?actions\.actions\.remove\(&\(self\.instance_id, self\.access\)\)/);
   assert.match(handler, /build_remote_exec_for_instance\(context\.inner\(\), instance_id\)/);
   const entry = ['src-tauri/src/main.rs', 'src-tauri/src/lib.rs']
     .filter((path) => existsSync(new URL(`../${path}`, import.meta.url)))

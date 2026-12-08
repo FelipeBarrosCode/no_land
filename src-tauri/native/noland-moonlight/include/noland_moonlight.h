@@ -139,6 +139,9 @@ typedef struct nl_performance_stats {
   double reassembly_ms;
   double decode_ms;
   double render_queue_ms;
+  /* Display-layer observations, not decoded output or physical scanout. */
+  double displayed_fps;
+  double display_delay_ms;
   uint32_t width;
   uint32_t height;
   uint32_t video_format;
@@ -235,10 +238,26 @@ size_t nl_sizeof_event(void);
 size_t nl_sizeof_stats(void);
 size_t nl_sizeof_performance_stats(void);
 
+/* Stable decoder policy IDs; the legacy start request layout is unchanged. */
+#define NL_DECODER_POLICY_AUTOMATIC 0U
+#define NL_DECODER_POLICY_SOFTWARE 1U
+#define NL_DECODER_POLICY_HARDWARE 2U
+/* Terminal renderer failure, delivered through NL_EVENT_ERROR. */
+#define NL_ERROR_DECODER_FAILED (-4101)
+
 nl_result_t nl_runtime_start(nl_runtime_t* runtime, const nl_start_request_t* request);
+#if defined(__linux__)
+nl_result_t nl_runtime_start_with_decoder_policy(nl_runtime_t* runtime, const nl_start_request_t* request, uint32_t decoder_policy);
+#endif
 nl_result_t nl_runtime_request_stop(nl_runtime_t* runtime);
 nl_result_t nl_runtime_attach_surface(nl_runtime_t* runtime, const nl_surface_descriptor_t* surface);
 nl_result_t nl_runtime_detach_surface(nl_runtime_t* runtime);
+#if defined(__linux__)
+/* Updates geometry only; never attaches a missing or different surface. */
+nl_result_t nl_runtime_resize_surface(nl_runtime_t* runtime, const nl_surface_descriptor_t* surface);
+/* Visibility only; identity must match an existing attachment. */
+nl_result_t nl_runtime_set_surface_visible(nl_runtime_t* runtime, const nl_surface_descriptor_t* surface, bool visible);
+#endif
 nl_result_t nl_runtime_poll_event(nl_runtime_t* runtime, nl_event_t* output);
 nl_result_t nl_runtime_read_stats(nl_runtime_t* runtime, nl_stats_t* output);
 void nl_runtime_read_performance(nl_runtime_t* runtime, nl_performance_stats_t* output);
@@ -248,6 +267,13 @@ void nl_runtime_record_reconnect_result(nl_runtime_t* runtime, bool attempt_star
 int nl_desktop_input_install(const nl_surface_descriptor_t* surface);
 void nl_desktop_input_uninstall(void);
 int nl_desktop_input_set_capture_active(bool active, int mode);
+#if defined(__linux__)
+/* All Linux input calls belong to the installing UI/video thread. Focus
+ * notifications suspend without disarming; pump is bounded and never waits
+ * for an SDL event. Capture returns 0 when applied, 1 when deferred, <0 on error. */
+void nl_desktop_input_notify_focus(bool focused);
+void nl_desktop_input_pump(void);
+#endif
 
 nl_result_t nl_send_relative_mouse(nl_runtime_t* runtime, int16_t delta_x, int16_t delta_y);
 nl_result_t nl_send_absolute_mouse(nl_runtime_t* runtime, int16_t x, int16_t y, int16_t reference_width, int16_t reference_height);

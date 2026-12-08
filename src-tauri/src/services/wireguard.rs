@@ -15,7 +15,7 @@ use noland_network_contracts::{
     },
     state::NetworkEndpoint,
 };
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs;
@@ -2657,7 +2657,11 @@ fn parse_default_route_dev(line: &str) -> Option<String> {
 }
 
 fn generate_keypair() -> AppResult<(String, String)> {
-    let private = X25519StaticSecret::random_from_rng(OsRng);
+    let mut private_bytes = [0; 32];
+    OsRng
+        .try_fill_bytes(&mut private_bytes)
+        .map_err(|error| AppError::Command(format!("Could not generate WireGuard key: {error}")))?;
+    let private = X25519StaticSecret::from(private_bytes);
     let public = X25519PublicKey::from(&private);
     Ok((
         BASE64_STANDARD.encode(private.to_bytes()),

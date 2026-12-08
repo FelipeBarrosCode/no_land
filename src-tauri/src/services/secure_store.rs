@@ -123,6 +123,26 @@ impl<B: Backend> Vault<B> {
         Ok(value)
     }
 
+    fn get_current_pair(
+        &self,
+        service: &str,
+        first: &str,
+        second: &str,
+    ) -> AppResult<Option<(String, String)>> {
+        let _cache = self
+            .cache
+            .lock()
+            .map_err(|_| AppError::SecureStorage("Credential vault cache is poisoned".into()))?;
+        let Some(body) = self.backend.read(SERVICE, ACCOUNT)? else {
+            return Ok(None);
+        };
+        let mut document: Document = serde_json::from_str(&body)
+            .map_err(|_| AppError::SecureStorage("Protected credential vault is invalid".into()))?;
+        let first = document.entries.remove(&key(service, first)).flatten();
+        let second = document.entries.remove(&key(service, second)).flatten();
+        Ok(first.zip(second))
+    }
+
     fn update(&self, service: &str, values: &BTreeMap<String, Option<String>>) -> AppResult<()> {
         let mut cache = self.locked()?;
         let mut next = cache.as_ref().unwrap().clone();
@@ -147,6 +167,27 @@ pub fn get(service: &str, account: &str) -> AppResult<Option<String>> {
 #[cfg(not(target_os = "windows"))]
 pub fn update(service: &str, values: &BTreeMap<String, Option<String>>) -> AppResult<()> {
     vault().update(service, values)
+}
+
+// Authorization boundaries must not use cached secrets or lazily import legacy entries.
+pub(crate) fn get_current_pair(
+    service: &str,
+    first: &str,
+    second: &str,
+) -> AppResult<Option<(String, String)>> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        vault().get_current_pair(service, first, second)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _cache = windows_cache()
+            .lock()
+            .map_err(|_| AppError::SecureStorage("Credential cache is poisoned".into()))?;
+        Ok(OsBackend
+            .read(service, first)?
+            .zip(OsBackend.read(service, second)?))
+    }
 }
 
 pub fn put(service: &str, account: &str, value: &str) -> AppResult<()> {
@@ -265,6 +306,47 @@ mod tests {
                 .insert(key(SERVICE, ACCOUNT), value.into());
             Ok(())
         }
+    }
+
+    #[test]
+    fn current_pair_never_authorizes_from_a_cache_or_imports_legacy_secrets() {
+        let backend = Arc::new(MemoryBackend::default());
+        let vault = Vault::new(backend.clone());
+        vault
+            .update(
+                "feedback",
+                &BTreeMap::from([
+                    ("bearer".into(), Some("token".into())),
+                    ("deletion".into(), Some("code".into())),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            vault
+                .get_current_pair("feedback", "bearer", "deletion")
+                .unwrap(),
+            Some(("token".into(), "code".into()))
+        );
+        backend.denied.store(true, Ordering::SeqCst);
+        assert_eq!(
+            vault.get("feedback", "bearer").unwrap().as_deref(),
+            Some("token")
+        );
+        assert!(vault
+            .get_current_pair("feedback", "bearer", "deletion")
+            .is_err());
+        backend.denied.store(false, Ordering::SeqCst);
+        backend
+            .values
+            .lock()
+            .unwrap()
+            .remove(&key(SERVICE, ACCOUNT));
+        assert!(vault
+            .get_current_pair("feedback", "bearer", "deletion")
+            .unwrap()
+            .is_none());
+        assert_eq!(backend.legacy_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

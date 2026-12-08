@@ -2,9 +2,12 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use noland_network_contracts::runtime_qualification::ExecutionBackend;
 pub use noland_network_contracts::state::{
     ConnectionPreference, InstanceNetworkState, NetworkEndpoint, PathAvailability, TransportKind,
 };
+
+pub const STATE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +30,9 @@ pub struct PersistedAppState {
     pub sunshine: SunshineState,
     pub moonlight: MoonlightState,
     pub moonlight_preferences: MoonlightPreferences,
+    /// Only an explicit Settings save opts embedded streams into shared defaults.
+    #[serde(default)]
+    pub moonlight_preferences_apply_to_embedded: bool,
     pub shared_storage: SharedStorageState,
     #[serde(default)]
     pub shared_storage_profiles: Vec<crate::models::application_bundle::ProfileReference>,
@@ -56,7 +62,7 @@ impl Default for PersistedAppState {
     fn default() -> Self {
         Self {
             mcp: noland_mcp::policy::Config::default(),
-            version: 5,
+            version: STATE_SCHEMA_VERSION,
             onboarding_completed: false,
             has_completed_guided_setup: false,
             credentials: CredentialsState::default(),
@@ -70,6 +76,7 @@ impl Default for PersistedAppState {
             sunshine: SunshineState::default(),
             moonlight: MoonlightState::default(),
             moonlight_preferences: MoonlightPreferences::default(),
+            moonlight_preferences_apply_to_embedded: false,
             shared_storage: SharedStorageState::default(),
             shared_storage_profiles: Vec::new(),
             shared_storage_credentials: SharedStorageCredentialState::default(),
@@ -193,12 +200,14 @@ impl Default for LocationState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerPreferences {
     pub min_reliability: f64,
     pub storage_gb: u32,
     pub template_hash: String,
+    #[serde(default = "default_docker_template_hash")]
+    pub docker_template_hash: String,
     pub max_hourly_price: f64,
     pub min_hourly_price: f64,
     pub require_verified: bool,
@@ -233,6 +242,7 @@ impl Default for ServerPreferences {
             min_reliability: 0.8,
             storage_gb: 100,
             template_hash: "566868bff8b15eef891ee706acbbb5e5".to_string(),
+            docker_template_hash: default_docker_template_hash(),
             max_hourly_price: 0.0, // 0 means no limit
             min_hourly_price: 0.0,
             require_verified: false,
@@ -252,6 +262,17 @@ impl Default for ServerPreferences {
     }
 }
 
+fn default_docker_template_hash() -> String {
+    "08f28529944b227aeb7e1370be6609f5".to_string()
+}
+
+/// Validates only the Vast template ID format, not the image or rental's capabilities.
+pub fn normalize_docker_template_hash(hash: &str) -> Option<String> {
+    let hash = hash.trim();
+    (hash.is_empty() || (hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())))
+        .then(|| hash.to_ascii_lowercase())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -268,6 +289,10 @@ fn default_mic_device_name() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct OfferCandidate {
     pub id: u64,
+    #[serde(default)]
+    pub candidate_key: String,
+    #[serde(default = "legacy_offer_backend")]
+    pub execution_backend: ExecutionBackend,
     #[serde(default)]
     pub machine_id: Option<String>,
     pub host_id: Option<u64>,
@@ -312,6 +337,20 @@ pub struct OfferCandidate {
     pub has_avx: bool,
 }
 
+fn legacy_offer_backend() -> ExecutionBackend {
+    ExecutionBackend::Kvm
+}
+
+impl OfferCandidate {
+    pub fn candidate_key(&self) -> String {
+        let backend = match self.execution_backend {
+            ExecutionBackend::Kvm => "kvm",
+            ExecutionBackend::Docker => "docker",
+        };
+        format!("vast:{backend}:{}:{}", self.id, self.offer_type)
+    }
+}
+
 /// A two-letter geolocation code with the number of rentable offers Vast
 /// currently serves there. Used to constrain the server-picker country list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,7 +361,7 @@ pub struct OfferCountryAvailability {
 }
 
 /// Paid-request safety, not feedback state. Never upload this object.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderCreationAttempt {
     pub request_id: String,
@@ -334,12 +373,35 @@ pub struct ProviderCreationAttempt {
     pub requested_at: String,
     pub confirmed_instance_id: Option<u64>,
     pub feedback_session_id: Option<String>,
+    #[serde(default)]
+    pub launch_intent: Option<ProviderLaunchIntent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderLaunchIntent {
+    pub execution_backend: ExecutionBackend,
+    pub template_hash: String,
+    pub storage_gb: u32,
+    pub candidate_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_test: Option<DockerTestLaunch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DockerTestLaunch {
+    pub launch_mode: String,
+    pub template_config_hash: String,
+    pub approved_hourly_microusd: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceState {
     pub instance_id: Option<u64>,
+    #[serde(default)]
+    pub execution_backend: Option<ExecutionBackend>,
     #[serde(default)]
     pub machine_id: Option<String>,
     #[serde(default)]
@@ -365,6 +427,7 @@ impl Default for InstanceState {
     fn default() -> Self {
         Self {
             instance_id: None,
+            execution_backend: None,
             machine_id: None,
             feedback_session_id: None,
             feedback_journal_ref: None,
@@ -596,6 +659,7 @@ pub struct MoonlightPreferences {
     pub vsync: u8,
     pub hdr: u8,
     pub videocfg: u8,
+    #[serde(default)]
     pub videodec: u8,
     pub yuv444: u8,
     pub gameopts: u8,
@@ -621,8 +685,8 @@ impl Default for MoonlightPreferences {
             framepacing: 1,
             vsync: 1,
             hdr: 0,
-            videocfg: 2,
-            videodec: 1,
+            videocfg: 0,
+            videodec: 0,
             yuv444: 0,
             gameopts: 1,
             gamepadmouse: 1,
@@ -642,6 +706,8 @@ pub struct ServerPreferencesUpdate {
     pub min_reliability: f64,
     pub storage_gb: u32,
     pub template_hash: String,
+    #[serde(default)]
+    pub docker_template_hash: Option<String>,
     pub max_hourly_price: f64,
     pub min_hourly_price: f64,
     pub require_verified: bool,
@@ -662,6 +728,7 @@ pub struct ServerPreferencesUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RentedInstanceSummary {
+    pub execution_backend: Option<ExecutionBackend>,
     /// Feedback identity never takes the legacy JavaScript Number round trip.
     pub provider_instance_id: String,
     pub machine_id: Option<String>,
@@ -726,6 +793,8 @@ pub struct RemoteDisplayState {
 pub struct ProvisionedServerState {
     pub instance_id: u64,
     #[serde(default)]
+    pub execution_backend: Option<ExecutionBackend>,
+    #[serde(default)]
     pub machine_id: Option<String>,
     #[serde(default)]
     pub feedback_session_id: Option<String>,
@@ -777,6 +846,8 @@ pub struct ProvisionedServerState {
     pub display: RemoteDisplayState,
     #[serde(default)]
     pub network: InstanceNetworkState,
+    #[serde(default)]
+    pub docker_connection_preference: ConnectionPreference,
     pub last_state: OrchestrationState,
     pub last_error: Option<String>,
     pub steps: ProvisionedServerSteps,
@@ -811,6 +882,7 @@ impl ProvisionedServerState {
     pub fn new(instance_id: u64) -> Self {
         Self {
             instance_id,
+            execution_backend: None,
             machine_id: None,
             feedback_session_id: None,
             feedback_journal_ref: None,
@@ -839,6 +911,7 @@ impl ProvisionedServerState {
             mic_auto_connect: true,
             display: RemoteDisplayState::default(),
             network: InstanceNetworkState::default(),
+            docker_connection_preference: ConnectionPreference::Auto,
             last_state: OrchestrationState::Idle,
             last_error: None,
             steps: ProvisionedServerSteps::default(),
@@ -1043,20 +1116,41 @@ pub struct SharedStorageInstanceStatus {
     pub last_backup_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageObjectEntry {
     pub path: String,
     pub name: String,
     pub parent_path: String,
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_unavailable_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Display-only metadata. Neither a scope nor cached entries authorize an
+/// upload, restore or deletion; those paths perform their own current checks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedStorageBrowseSnapshot {
+    pub entries: Vec<SharedStorageObjectEntry>,
+    pub scope: String,
+    pub observed_at: Option<String>,
+    pub freshness: SharedStorageBrowseFreshness,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedStorageBrowseFreshness {
+    Cached,
+    Fresh,
+    Unavailable,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupPerformanceMode {
-    Fast,
     #[default]
+    Fast,
     Balanced,
     Full,
 }
@@ -1071,8 +1165,6 @@ pub struct SharedStorageSyncSelectionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SharedStorageBackupSelectionRequest {
     pub selected_paths: Vec<String>,
-    #[serde(default)]
-    pub performance_mode: BackupPerformanceMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1314,8 +1406,8 @@ pub struct MicSessionResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoShutdownSettings, AutoShutdownState, BackupPerformanceMode, MicQualityProfile,
-        PersistedAppState, SharedStorageBackupSelectionRequest,
+        AutoShutdownSettings, AutoShutdownState, MicQualityProfile, PersistedAppState,
+        SharedStorageBackupSelectionRequest,
     };
 
     #[test]
@@ -1364,22 +1456,20 @@ mod tests {
     }
 
     #[test]
-    fn backup_performance_mode_defaults_to_balanced() {
+    fn backup_selection_contains_only_application_selection() {
         let request: SharedStorageBackupSelectionRequest =
             serde_json::from_str(r#"{"selectedPaths":["/apps/example"]}"#).unwrap();
-
-        assert_eq!(request.performance_mode, BackupPerformanceMode::Balanced);
-    }
-
-    #[test]
-    fn backup_performance_modes_use_provider_neutral_values() {
-        for (mode, expected) in [
-            (BackupPerformanceMode::Fast, r#""fast""#),
-            (BackupPerformanceMode::Balanced, r#""balanced""#),
-            (BackupPerformanceMode::Full, r#""full""#),
-        ] {
-            assert_eq!(serde_json::to_string(&mode).unwrap(), expected);
-        }
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({"selectedPaths":["/apps/example"]})
+        );
+        let legacy: SharedStorageBackupSelectionRequest = serde_json::from_value(serde_json::json!({
+            "selectedPaths":["/apps/example"], "performanceMode":"balanced", "regenerableCaches":"exclude"
+        })).unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!({"selectedPaths":["/apps/example"]})
+        );
     }
 
     #[test]

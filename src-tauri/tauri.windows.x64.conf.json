@@ -1,6 +1,8 @@
 {
   "bundle": {
+    "externalBin": ["binaries/noland-net-helper", "binaries/noland-mic-sender"],
     "resources": [
+      "../streaming-images/vast-docker/bundled/*/*.gz",
       "binaries/wintun-*-pc-windows-msvc.dll",
       "binaries/wintun-LICENSE.txt",
       "binaries/ssh-[ax]*-pc-windows-msvc.exe",

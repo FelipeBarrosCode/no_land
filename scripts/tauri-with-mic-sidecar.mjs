@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { prepareRemoteAgentResources } from './remote-agent-artifacts.mjs';
 import { devResourceConfig } from './dev-resource-config.mjs';
+import { codesignRetryEnv } from './apple-codesign-retry.mjs';
+import { prepareDockerBundleResources } from './docker-bundle-resources.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -71,9 +73,12 @@ nativeEnv = buildNativeEnv(target);
 
 const tauriEnv = {
   ...nativeEnv,
+  ...prepareDockerBundleResources(repoRoot, {
+    build: mode === 'build',
+    required: mode === 'build' && (process.env.CI || process.env.NOLAND_REQUIRE_SIGNED_RELEASE === '1'),
+    appleSilicon: target === 'aarch64-apple-darwin',
+  }),
 };
-
-
 
 if (process.platform === 'darwin' && mode === 'build') {
   delete tauriEnv.APPLE_ID;
@@ -370,7 +375,9 @@ function buildNativeEnv(targetTriple) {
       join(env.NOLAND_NATIVE_DEPS_PREFIX, 'share', 'pkgconfig'),
       process.env.PKG_CONFIG_PATH,
     ].filter(Boolean).join(':');
-    return env;
+    // Tauri and the post-build dependency repair both resolve codesign via PATH.
+    // Keep timestamping mandatory while retrying only transient Apple transport failures.
+    return mode === 'build' && process.platform === 'darwin' ? codesignRetryEnv(repoRoot, env) : env;
   }
 
   if (targetTriple.includes('linux')) {

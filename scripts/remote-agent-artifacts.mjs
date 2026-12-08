@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 
 export const REMOTE_AGENT_FILES = [
   'noland-state-agent', 'noland-lifecycle-agent', 'noland-network-agent',
-  'noland-mic-receiver', 'noland_observer.bpf.o',
+  'noland-mic-receiver', 'noland-runtime', 'noland_observer.bpf.o',
 ];
 
 export function verifyRemoteAgentArtifacts(source) {

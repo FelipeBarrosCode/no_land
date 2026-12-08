@@ -17,12 +17,12 @@ done
 exec 9>/var/lock/noland-runtime-install.lock
 flock -w 1800 9 || { echo 'Another cloud-runtime installation is still active.' >&2; exit 1; }
 
-# Only parent-side launcher/build prerequisites. Modern app libraries stay in
+# Only parent-side launcher prerequisites. Modern app libraries stay in
 # the separate image; never replace the host libc, NVIDIA driver or Sunshine.
 apt-get -o DPkg::Lock::Timeout=300 update
 apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
   ca-certificates curl python3 python3-gi gir1.2-gtk-3.0 bubblewrap xauth \
-  sudo xdg-user-dirs libglib2.0-bin build-essential pkg-config xdotool wmctrl x11-utils
+  sudo xdg-user-dirs libglib2.0-bin xdotool wmctrl x11-utils
 
 work=$(mktemp -d /opt/noland/runtime/.install-XXXXXXXX)
 image_stage=''
@@ -33,13 +33,24 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ ! -x /usr/local/bin/noland-runtime ]] || [[ $(cat /opt/noland/runtime/companion-source.sha256 2>/dev/null || true) != "$source_sha" ]]; then
-  if ! command -v cargo >/dev/null; then
-    curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 180 \
-      https://sh.rustup.rs -o "$work/rustup.sh"
-    sh "$work/rustup.sh" -y --profile minimal --default-toolchain stable --no-modify-path
+  prebuilt="/opt/noland/state-agent/prebuilt/$(uname -m)"
+  if [[ -f "$prebuilt/noland-runtime" ]]; then
+    (cd "$prebuilt" && grep -Ex '[0-9a-f]{64}  noland-runtime' SHA256SUMS | sha256sum -c --status)
+    install -m 755 "$prebuilt/noland-runtime" "$work/noland-runtime"
+  else
+    if [[ ${NOLAND_REQUIRE_PREBUILT:-0} = 1 ]]; then
+      echo 'Bundled No Land runtime companion missing; update Shared Storage provisioning and retry.' >&2
+      exit 1
+    fi
+    apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends build-essential pkg-config
+    if ! command -v cargo >/dev/null; then
+      curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 180 \
+        https://sh.rustup.rs -o "$work/rustup.sh"
+      sh "$work/rustup.sh" -y --profile minimal --default-toolchain stable --no-modify-path
+    fi
+    cargo build --locked --release --manifest-path "$source_root/runtime-agent/Cargo.toml"
+    install -m 755 "$source_root/runtime-agent/target/release/noland-runtime" "$work/noland-runtime"
   fi
-  cargo build --locked --release --manifest-path "$source_root/runtime-agent/Cargo.toml"
-  install -m 755 "$source_root/runtime-agent/target/release/noland-runtime" "$work/noland-runtime"
   "$work/noland-runtime" --version
   install -m 755 "$work/noland-runtime" /usr/local/bin/noland-runtime.new
   mv -f /usr/local/bin/noland-runtime.new /usr/local/bin/noland-runtime
@@ -54,9 +65,12 @@ set -eu
 exec /usr/bin/xauth -f /etc/X11/.Xauthority-noland extract - :0
 HELPER
 printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/noland-runtime-session ""\n' "$user" > "$work/sudoers"
+printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/noland-runtime-maintain *\n' "$user" >> "$work/sudoers"
 chmod 440 "$work/sudoers"
 visudo -cf "$work/sudoers"
 install -o root -g root -m 755 "$work/session" /usr/local/libexec/noland-runtime-session
+install -o root -g root -m 755 "$source_root/scripts/runtime/maintain-runtime.py" /usr/local/libexec/noland-runtime-maintain
+install -o root -g root -m 644 "$source_root/runtime-images/ubuntu24/prerequisites.json" /etc/noland-runtime/prerequisites.json
 install -o root -g root -m 440 "$work/sudoers" /etc/sudoers.d/noland-runtime
 
 # Official Ubuntu base, pinned to the digest published in Canonical's

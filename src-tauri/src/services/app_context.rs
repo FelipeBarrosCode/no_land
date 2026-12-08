@@ -21,15 +21,25 @@ use crate::{
 
 use super::{app_config::AppConfig, state_store::StateStore};
 
+#[path = "active_agent_operations.rs"]
+mod active_operations;
+pub use active_operations::ActiveAgentOperation;
+use active_operations::ActiveAgentOperations;
+
 #[derive(Clone)]
 pub struct AppContext {
     pub config: AppConfig,
     pub state_store: Arc<dyn StateStore>,
     pub state: Arc<RwLock<PersistedAppState>>,
+    /// Captured and advanced under `state`'s lock so restored settings cannot
+    /// revive an in-flight catalog read from an earlier account/profile scope.
+    pub(crate) storage_catalog_epoch: Arc<AtomicU64>,
     pub http_client: reqwest::Client,
     pub feedback: Arc<super::feedback::FeedbackProgramService>,
     pub provisioning_logs: Arc<RwLock<Vec<ProvisioningEvent>>>,
     pub offer_cache: Arc<RwLock<Vec<OfferCandidate>>>,
+    pub(super) docker_test_cache:
+        Arc<parking_lot::Mutex<super::docker_test_rental::DockerTestCache>>,
 
     pub orchestration_guard: Arc<Mutex<bool>>,
     pub quit_rental_cleanup: Arc<AtomicBool>,
@@ -49,7 +59,7 @@ pub struct AppContext {
     pub shared_storage_progress: tokio::sync::broadcast::Sender<SharedStorageProgressEvent>,
     pub shared_storage_restore_completed:
         tokio::sync::broadcast::Sender<SharedStorageRestoreCompletedEvent>,
-    pub active_agent_operation: Arc<RwLock<Option<ActiveAgentOperation>>>,
+    active_agent_operations: Arc<RwLock<ActiveAgentOperations>>,
     pub(crate) spend_stop_jobs: Arc<std::sync::Mutex<super::spend_tracker::BudgetStopJobs>>,
     pub(crate) spend_stop_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -71,13 +81,6 @@ impl Default for ConnectionDecisionState {
             last_transport_change: None,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ActiveAgentOperation {
-    pub instance_id: u64,
-    pub operation_id: String,
-    pub kind: String,
 }
 
 pub struct WireGuardMutationGuard {
@@ -126,9 +129,11 @@ impl AppContext {
             state_store,
             feedback,
             state: Arc::new(RwLock::new(initial_state)),
+            storage_catalog_epoch: Arc::new(AtomicU64::new(0)),
             http_client: reqwest::Client::new(),
             provisioning_logs: Arc::new(RwLock::new(Vec::new())),
             offer_cache: Arc::new(RwLock::new(Vec::new())),
+            docker_test_cache: Arc::default(),
 
             orchestration_guard: Arc::new(Mutex::new(false)),
             quit_rental_cleanup: Arc::new(AtomicBool::new(false)),
@@ -142,7 +147,7 @@ impl AppContext {
             connection_decisions: Arc::new(Mutex::new(HashMap::new())),
             shared_storage_progress: tokio::sync::broadcast::channel(64).0,
             shared_storage_restore_completed: tokio::sync::broadcast::channel(16).0,
-            active_agent_operation: Arc::new(RwLock::new(None)),
+            active_agent_operations: Arc::new(RwLock::new(ActiveAgentOperations::default())),
             spend_stop_jobs: Arc::new(std::sync::Mutex::new(Default::default())),
             spend_stop_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
@@ -150,6 +155,39 @@ impl AppContext {
 
     pub fn set_stream_network_active(&self, active: bool) {
         self.stream_network_active.store(active, Ordering::SeqCst);
+    }
+
+    pub async fn active_agent_operation(
+        &self,
+        instance_id: u64,
+        kind: Option<&str>,
+    ) -> Option<ActiveAgentOperation> {
+        self.active_agent_operations
+            .read()
+            .await
+            .get(instance_id, kind)
+    }
+
+    pub async fn retain_agent_operation(&self, operation: ActiveAgentOperation) {
+        self.active_agent_operations.write().await.retain(operation);
+    }
+
+    pub async fn agent_operation_by_id(
+        &self,
+        instance_id: u64,
+        operation_id: &str,
+    ) -> Option<ActiveAgentOperation> {
+        self.active_agent_operations
+            .read()
+            .await
+            .get_by_id(instance_id, operation_id)
+    }
+
+    pub async fn clear_agent_operation(&self, instance_id: u64, operation_id: &str) {
+        self.active_agent_operations
+            .write()
+            .await
+            .clear(instance_id, operation_id);
     }
 
     pub fn is_stream_network_active(&self) -> bool {
@@ -182,6 +220,8 @@ impl AppContext {
         let mut next_state = state.clone();
         update(&mut next_state);
         self.state_store.save_state(&next_state).await?;
+        self.invalidate_docker_test_cache(&state, &next_state);
+        self.invalidate_storage_catalog(&state, &next_state);
         *state = next_state.clone();
         // This observer never changes app state or blocks the rental on feedback errors.
         // Keep state-lock ordering consistent: publish first, release, then checkpoint feedback.
@@ -197,12 +237,33 @@ impl AppContext {
     }
 
     pub async fn reload_state_from_disk(&self) -> AppResult<PersistedAppState> {
+        // Loading also migrates/saves the document. Serialize the entire reload
+        // with updates so an older snapshot cannot erase a just-saved choice.
+        let mut state = self.state.write().await;
         let fresh_state = self.state_store.load_state().await?;
-        {
-            let mut state = self.state.write().await;
-            *state = fresh_state.clone();
-        }
+        self.invalidate_docker_test_cache(&state, &fresh_state);
+        self.invalidate_storage_catalog(&state, &fresh_state);
+        *state = fresh_state.clone();
+        self.feedback
+            .publish_local_permission(&fresh_state.feedback_program);
         Ok(fresh_state)
+    }
+
+    // Both callers hold the state write lock and invoke this before publishing.
+    fn invalidate_storage_catalog(&self, current: &PersistedAppState, next: &PersistedAppState) {
+        if super::shared_storage::local_catalog::catalog_state_changed(current, next) {
+            self.storage_catalog_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Invalidate while the state write lock is still held, so a request cannot
+    // publish against the old settings or revive approvals by changing them back.
+    fn invalidate_docker_test_cache(&self, current: &PersistedAppState, next: &PersistedAppState) {
+        if current.server_preferences != next.server_preferences
+            || current.credentials.vast_api_key != next.credentials.vast_api_key
+        {
+            *self.docker_test_cache.lock() = Default::default();
+        }
     }
 
     pub async fn emit_progress(&self, app: &AppHandle, mut event: ProvisioningEvent) {

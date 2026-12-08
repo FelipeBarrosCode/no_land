@@ -41,6 +41,7 @@
       "binaries/noland-mic-sender"
     ],
     "resources": [
+      "../streaming-images/vast-docker/bundled/*/*.gz",
       "binaries/ssh-[ax]*",
       "binaries/scp-*",
       "binaries/ssh-keygen-*",

@@ -190,7 +190,7 @@ static bool getAnnexBStartSequence(PBUFFER_DESC current, PBUFFER_DESC startSeq) 
     return false;
 }
 
-void validateDecodeUnitForPlayback(PDECODE_UNIT decodeUnit) {
+static void validateDecodeUnit(PDECODE_UNIT decodeUnit, bool allowDiscard) {
     // Frames must always have at least one buffer
     LC_ASSERT(decodeUnit->bufferList != NULL);
     LC_ASSERT(decodeUnit->fullLength != 0);
@@ -229,11 +229,15 @@ void validateDecodeUnitForPlayback(PDECODE_UNIT decodeUnit) {
         LC_ASSERT(decodeUnit->bufferList->bufferType == BUFFER_TYPE_PICDATA);
 
         // We must not dequeue a P frame before an IDR frame has been successfully processed
-        LC_ASSERT(idrFrameProcessed);
+        LC_ASSERT(allowDiscard || idrFrameProcessed);
     }
 }
 
-bool LiWaitForNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit) {
+void validateDecodeUnitForPlayback(PDECODE_UNIT decodeUnit) {
+    validateDecodeUnit(decodeUnit, false);
+}
+
+bool LiWaitForNextVideoFrameForProcessing(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit) {
     PQUEUED_DECODE_UNIT qdu;
 
     int err = LbqWaitForQueueElement(&decodeUnitQueue, (void**)&qdu);
@@ -241,10 +245,20 @@ bool LiWaitForNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* deco
         return false;
     }
 
-    validateDecodeUnitForPlayback(&qdu->decodeUnit);
+    // A suspension-aware renderer may free this DU without ever submitting it.
+    // Keep bitstream checks, but defer reference-chain validity to that renderer.
+    validateDecodeUnit(&qdu->decodeUnit, true);
 
     *frameHandle = qdu;
     *decodeUnit = &qdu->decodeUnit;
+    return true;
+}
+
+bool LiWaitForNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit) {
+    if (!LiWaitForNextVideoFrameForProcessing(frameHandle, decodeUnit)) {
+        return false;
+    }
+    validateDecodeUnitForPlayback(*decodeUnit);
     return true;
 }
 

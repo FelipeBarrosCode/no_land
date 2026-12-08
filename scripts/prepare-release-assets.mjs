@@ -29,8 +29,7 @@ if (!existsSync(downloadedAssetsRoot)) {
 rmSync(publishRoot, { recursive: true, force: true });
 mkdirSync(publishRoot, { recursive: true });
 
-const discoveredFiles = listFiles(downloadedAssetsRoot);
-const approvedFiles = discoveredFiles.filter((file) => shouldPublish(relative(downloadedAssetsRoot, file), basename(file)));
+const approvedFiles = listDesktopDistributables();
 
 if (approvedFiles.length === 0) {
   console.error(`No approved release assets were found under ${downloadedAssetsRoot}`);
@@ -65,22 +64,28 @@ for (const descriptor of [
   { artifact: 'tauri-windows-arm64', platform: 'windows-aarch64', pattern: /-setup\.exe$/iu },
   { artifact: 'tauri-windows-x64', platform: 'windows-x86_64', pattern: /-setup\.exe$/iu },
 ]) {
-  const bundle = discoveredFiles.find((file) => {
+  const bundles = approvedFiles.filter((file) => {
     const relativePath = relative(downloadedAssetsRoot, file).replaceAll('\\', '/');
     return relativePath.startsWith(`${descriptor.artifact}/`) && descriptor.pattern.test(basename(file)) && !/-store-setup\.exe$/iu.test(basename(file));
   });
-  if (!bundle) {
-    console.error(`Missing updater bundle for ${descriptor.platform}`);
+  if (bundles.length !== 1) {
+    console.error(`Expected exactly one updater bundle for ${descriptor.platform}, found ${bundles.length}`);
     process.exit(1);
   }
+  const [bundle] = bundles;
   const signature = `${bundle}.sig`;
   const publishedBundle = publishedBySource.get(bundle);
   if (!existsSync(signature) || !publishedBundle || !publishedBySource.has(signature)) {
     console.error(`Missing updater signature for ${descriptor.platform}: ${signature}`);
     process.exit(1);
   }
+  const signatureText = readFileSync(signature, 'utf8').trim();
+  if (!signatureText) {
+    console.error(`Empty updater signature for ${descriptor.platform}: ${signature}`);
+    process.exit(1);
+  }
   updaterPlatforms[descriptor.platform] = {
-    signature: readFileSync(signature, 'utf8').trim(),
+    signature: signatureText,
     url: `https://github.com/${repositoryOwner}/${repositoryName}/releases/download/${releaseTag}/${encodeURIComponent(basename(publishedBundle))}`,
   };
 }
@@ -154,23 +159,6 @@ for (const architecture of ['x64', 'arm64']) {
 
 console.log(`[prepare-release-assets] Prepared ${publishedAssets.length} publishable assets in ${publishRoot}`);
 
-function shouldPublish(relativePath, baseName) {
-  if (baseName.endsWith('.app.tar.gz') || baseName.endsWith('.app.tar.gz.sig')) return true;
-  if (baseName.endsWith('.exe.sig') || baseName.endsWith('.msi.sig')) return true;
-  if (baseName.endsWith('.dmg')) return true;
-  if (baseName.endsWith('.AppImage') || baseName.endsWith('.AppImage.sig')) return true;
-  if (baseName.endsWith('.deb')) return true;
-  if (baseName.endsWith('.rpm')) return true;
-  if (baseName.endsWith('.pkg.tar.zst')) return true;
-  if (baseName.endsWith('.msi')) return true;
-  if (/_(x64|arm64)\.app\.zip$/iu.test(baseName)) return true;
-  if (/_(x64|arm64)-store-setup\.exe$/iu.test(baseName)) return true;
-  if (/_(x64|arm64)-setup\.exe$/iu.test(baseName)) return true;
-
-  console.log(`[prepare-release-assets] Skipped ${relativePath}`);
-  return false;
-}
-
 function updaterSafeAssetName(source, originalName) {
   const relativePath = relative(downloadedAssetsRoot, source).replaceAll('\\', '/');
   const match = relativePath.match(/^tauri-(macos|windows)-(arm64|x64)\//u);
@@ -189,17 +177,23 @@ function sanitizePublishedAssetName(value) {
   return value.replace(/\s+/gu, '.');
 }
 
-function listFiles(root) {
+function listDesktopDistributables() {
+  const formats = {
+    linux: { appimage: /\.AppImage(?:\.sig)?$/u, deb: /\.deb$/u, rpm: /\.rpm$/u, arch: /\.pkg\.tar\.zst$/u },
+    macos: { macos: /\.app\.tar\.gz(?:\.sig)?$|_(x64|arm64)\.app\.zip$/u, dmg: /\.dmg$/u },
+    windows: { nsis: /_(x64|arm64)(?:-store)?-setup\.exe(?:\.sig)?$/iu, msi: /\.msi(?:\.sig)?$/iu },
+  };
   const results = [];
-  const stack = [root];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const full = join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(full);
-      } else if (entry.isFile()) {
-        results.push(full);
+  // The build also uploads unpacked .app and AppDir trees. Their resources
+  // can have installer extensions but must never be published independently.
+  for (const [os, directories] of Object.entries(formats)) {
+    for (const arch of ['arm64', 'x64']) {
+      for (const [folder, pattern] of Object.entries(directories)) {
+        const directory = join(downloadedAssetsRoot, `tauri-${os}-${arch}`, folder);
+        if (!existsSync(directory)) continue;
+        for (const entry of readdirSync(directory, { withFileTypes: true })) {
+          if (entry.isFile() && pattern.test(entry.name)) results.push(join(directory, entry.name));
+        }
       }
     }
   }

@@ -1,16 +1,30 @@
 //! Noland remote state agent: always-on tracking, backup, restore, seal.
 
 pub mod backup;
+mod backup_policy;
 pub mod checkpoint;
+mod cloud_catalog;
+mod collector;
+mod deletion;
+pub mod docker_upload;
+mod hosted;
+#[cfg(test)]
+mod index_test_support;
 pub mod observer;
+mod operation_diagnostics;
 pub mod operation_manager;
 pub mod reconcile;
+mod repository;
 pub mod restore;
 pub mod rpc_handler;
 pub mod seal;
+mod session_storage;
+mod storage_scope;
+mod transfer_workload;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use noland_baseline::current_image_id;
@@ -22,18 +36,18 @@ use noland_state_db::StateDb;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
-const PROCESS_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
-
 pub struct AgentConfig {
     pub instance_id: Uuid,
     pub image_id: String,
     pub paths: AgentPaths,
     pub home: PathBuf,
     pub user: String,
+    /// Explicit opt-in; VM instances retain observer-driven storage.
+    pub docker_session: Option<LogicalSessionPaths>,
 }
 
 impl AgentConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self> {
         let state_root = std::env::var("NOLAND_STATE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(constants::STATE_ROOT));
@@ -48,13 +62,30 @@ impl AgentConfig {
             .ok()
             .and_then(|s| Uuid::parse_str(&s).ok())
             .unwrap_or_else(Uuid::new_v4);
-        Self {
+        let docker_session = match std::env::var("NOLAND_STORAGE_MODE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("observed") => None,
+            Ok("docker-on-demand") => Some(LogicalSessionPaths {
+                home: home.clone(),
+                config: PathBuf::from(std::env::var("XDG_CONFIG_HOME").map_err(|_| {
+                    StateError::Invalid("Docker storage requires XDG_CONFIG_HOME".into())
+                })?),
+                data: PathBuf::from(std::env::var("XDG_DATA_HOME").map_err(|_| {
+                    StateError::Invalid("Docker storage requires XDG_DATA_HOME".into())
+                })?),
+                cache: PathBuf::from(std::env::var("XDG_CACHE_HOME").map_err(|_| {
+                    StateError::Invalid("Docker storage requires XDG_CACHE_HOME".into())
+                })?),
+            }),
+            _ => return Err(StateError::Invalid("Unknown NOLAND_STORAGE_MODE".into())),
+        };
+        Ok(Self {
             instance_id,
             image_id: current_image_id(),
             paths: AgentPaths::from_roots(state_root, run_root),
             home,
             user: std::env::var("USER").unwrap_or_else(|_| "gamer".into()),
-        }
+            docker_session,
+        })
     }
 
     pub fn isolated(root: PathBuf) -> Self {
@@ -64,6 +95,7 @@ impl AgentConfig {
             paths: AgentPaths::from_roots(root.join("state"), root.join("run")),
             home: root.join("home"),
             user: "gamer".into(),
+            docker_session: None,
         }
     }
 }
@@ -86,6 +118,17 @@ pub struct StateAgent {
     pub roots: Mutex<LogicalRootMap>,
     pub steam: Mutex<Option<SteamDiscovery>>,
     pub master_key: Mutex<Option<noland_crypto::MasterKey>>,
+    pub(crate) deletion_plan: Mutex<Option<deletion::DeletionPlan>>,
+    pub(crate) catalog: cloud_catalog::CatalogRefreshes,
+    /// Serializes every collector, including synchronous capture/RefreshIndex
+    /// flushes, and retains only proof-bearing pending attribution facts.
+    pub(crate) collector: Mutex<collector::CollectorState>,
+    pub(crate) collector_started: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub(crate) docker_tracking: docker_upload::tracking::Tracking,
+    /// Fixture-local coalescing age; None retains the real one-second deadline.
+    #[cfg(test)]
+    pub(crate) streaming_partial_builder_age: Option<Duration>,
 }
 
 impl StateAgent {
@@ -94,7 +137,12 @@ impl StateAgent {
         let db = StateDb::open(&config.paths.db_path)?;
         let metrics = Metrics::shared();
         let hub = Arc::new(ObserverHub::new(metrics.clone()));
-        let roots = LogicalRootMap::from_home(&config.home);
+        let roots = if let Some(session) = &config.docker_session {
+            docker_upload::validate_session(session, &config.home)?;
+            LogicalRootMap::from_session_paths(session)?
+        } else {
+            LogicalRootMap::from_home(&config.home)
+        };
         Ok(Self {
             config,
             db,
@@ -105,6 +153,14 @@ impl StateAgent {
             roots: Mutex::new(roots),
             steam: Mutex::new(None),
             master_key: Mutex::new(None),
+            deletion_plan: Mutex::new(None),
+            catalog: cloud_catalog::CatalogRefreshes::default(),
+            collector: Mutex::new(collector::CollectorState::default()),
+            collector_started: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            docker_tracking: docker_upload::tracking::Tracking::default(),
+            #[cfg(test)]
+            streaming_partial_builder_age: None,
         })
     }
 
@@ -122,9 +178,15 @@ impl StateAgent {
                 "interrupted restore rollback failed; retaining recovery artifacts"
             );
         }
+        if !restore_recovery.failures.is_empty() {
+            return Err(StateError::Invalid(format!(
+                "{} interrupted restore(s) could not be recovered; refusing new operations and retaining recovery artifacts",
+                restore_recovery.failures.len()
+            )));
+        }
         for mut op in self.db.unfinished_operations()? {
             let journal = self.db.sync_journal_summary(op.operation_id)?;
-            let has_retry = matches!(op.kind.as_str(), "backup" | "restore");
+            let has_retry = matches!(op.kind.as_str(), "backup" | "restore" | "seal");
             let resume_mode = if journal.completed_items > 0 && op.kind == "backup" {
                 "UPLOAD_JOURNAL"
             } else {
@@ -144,6 +206,7 @@ impl StateAgent {
             op.last_error = Some(
                 "operation interrupted by state-agent restart; retry with a new session or resubmit the original request".into(),
             );
+            crate::operation_diagnostics::retain(self, &mut op)?;
             if !op.detail_json.is_object() {
                 op.detail_json = serde_json::json!({});
             }
@@ -160,11 +223,16 @@ impl StateAgent {
             }
             self.db.upsert_operation(&op)?;
         }
-        for event in noland_observer::bootstrap_from_procfs() {
-            self.hub.inject_process(event);
+        self.collector.lock().require_generation_proofs();
+        if self.config.docker_session.is_none() {
+            for event in noland_observer::bootstrap_from_procfs() {
+                self.hub.inject_process(event);
+            }
         }
-        for dirty in self.db.list_dirty_apps()? {
-            self.db.mark_dirty(&dirty.app_id, None, true)?;
+        // Changes made while the observer was offline cannot be inferred from a
+        // clean dirty-app list or metadata alone (same-size rewrites can occur).
+        for app in self.db.list_apps()? {
+            self.db.mark_dirty(&app.app_id, None, true)?;
         }
         Ok(())
     }
@@ -177,7 +245,16 @@ impl StateAgent {
     }
 
     pub fn discover(&self) -> Result<()> {
-        let scan = discover_all(&self.config.home);
+        let _collector = self.collector.lock();
+        self.discover_collected()
+    }
+
+    fn discover_collected(&self) -> Result<()> {
+        let scan = if let Some(session) = &self.config.docker_session {
+            noland_discovery::discover_container(&self.config.home, &session.data)
+        } else {
+            discover_all(&self.config.home)
+        };
         for app in &scan.apps {
             self.db.upsert_app(app)?;
             if let Some(root) = derive_owned_install_root(&self.config.home, app) {
@@ -186,6 +263,7 @@ impl StateAgent {
             }
             Metrics::inc(&self.metrics.apps_discovered_total);
         }
+        hosted::index(self)?;
         // Process observation sees paths inside the runtime's mount namespace.
         // Repair indexed identities without changing their IDs or prior backup history.
         for mut app in self.db.list_apps()? {
@@ -202,10 +280,37 @@ impl StateAgent {
                     .add_known_root(&app.app_id, "install", &root.to_string_lossy())?;
             }
         }
+        // Registrations survive process exit. Preserve existing AppIds through
+        // exact source matching; basename normalization cannot authorize a
+        // runtime's private HOME or writable workspace.
+        let existing = self.db.list_apps()?;
+        match noland_discovery::registered_runtime_identities(&self.config.home, &existing) {
+            Ok(apps) => {
+                for app in apps {
+                    self.db.upsert_app(&app)?;
+                    if let Some(source) = app.canonical_executable.as_deref() {
+                        self.db
+                            .require_runtime_binding(&app.app_id, &source.to_string_lossy())?;
+                    }
+                    if let Some(root) = derive_owned_install_root(&self.config.home, &app) {
+                        self.db
+                            .add_known_root(&app.app_id, "install", &root.to_string_lossy())?;
+                    }
+                    Metrics::inc(&self.metrics.apps_discovered_total);
+                }
+            }
+            Err(_) => {
+                // One malformed registration must not stop the observer/RPC
+                // service. Complete capture independently revalidates the
+                // binding and fails closed instead of backing up originals only.
+                tracing::warn!("runtime registration discovery unavailable; private backup bindings require validation");
+            }
+        }
         *self.steam.lock() = scan.steam.clone();
         if let Some(steam) = &scan.steam {
             let mut roots = self.roots.lock();
             roots.steam_root = Some(steam.root.clone());
+            roots.steam_userdata = Some(steam.root.join("userdata"));
             for (id, lib) in &steam.libraries {
                 roots.steam_libraries.insert(id.clone(), lib.clone());
             }
@@ -297,38 +402,69 @@ impl StateAgent {
     /// Rebuilds sessions for live processes missed by the kernel event stream and
     /// recovers dependency evidence from their currently open regular files.
     pub fn reconcile_live_processes(&self) -> Result<LiveProcessRecovery> {
+        self.reconcile_live_processes_with_event_count()
+            .map(|(_, recovery)| recovery)
+    }
+
+    pub(crate) fn reconcile_live_processes_with_event_count(
+        &self,
+    ) -> Result<(usize, LiveProcessRecovery)> {
+        // Explicit recovery may take a full watermark. Never let a newer procfs
+        // PID mapping overtake an older queued filesystem/process suffix.
+        let mut collector = self.collector.lock();
+        let processed =
+            collector::process_events_collected(self, &mut collector, usize::MAX, true)?;
+        let recovery = self.reconcile_live_processes_collected(&mut collector)?;
+        Ok((processed, recovery))
+    }
+
+    fn reconcile_live_processes_collected(
+        &self,
+        collector: &mut collector::CollectorState,
+    ) -> Result<LiveProcessRecovery> {
         let events = noland_observer::bootstrap_from_procfs();
         let mut recovery = LiveProcessRecovery {
             processes_seen: events.len(),
             sessions_pruned: self.prune_stale_sessions()?,
             ..LiveProcessRecovery::default()
         };
-        let mut engine = self.attribution_engine();
-        for event in events {
-            let had_session = self.db.session_for_pid(event.pid)?.is_some();
-            let session = engine.ingest_process(&event)?;
-            if session.is_none() {
-                continue;
-            }
-            if had_session {
-                continue;
-            }
-            recovery.sessions_recovered = recovery.sessions_recovered.saturating_add(1);
-            for path in noland_observer::open_files_from_procfs(event.pid) {
-                let fact = FilesystemEvent {
-                    kind: FsEventKind::Open,
-                    pid: event.pid,
-                    path,
-                    dest_path: None,
-                    at: chrono::Utc::now(),
-                    sampled: false,
+        collector.with_engine(self.attribution_engine(), |engine| {
+            for event in events {
+                let previous_session = self
+                    .db
+                    .session_for_pid(event.pid)?
+                    .map(|session| session.session_id);
+                let proof = noland_observer::ProcessGenerationProof::for_process(&event);
+                let Some(session) = engine.ingest_recovered_process(&event, proof.as_ref())? else {
+                    continue;
                 };
-                if engine.ingest_fs(&fact)?.is_some() {
-                    recovery.open_files_recovered = recovery.open_files_recovered.saturating_add(1);
+                if previous_session == Some(session.session_id) {
+                    continue;
+                }
+                recovery.sessions_recovered = recovery.sessions_recovered.saturating_add(1);
+                let open_files = noland_observer::recover_open_files_from_procfs(event.pid);
+                if open_files.requires_reconciliation {
+                    engine.mark_filesystem_gap(event.pid)?;
+                }
+                for path in open_files.paths {
+                    let fact = FilesystemEvent {
+                        kind: FsEventKind::Open,
+                        pid: event.pid,
+                        path,
+                        dest_path: None,
+                        at: chrono::Utc::now(),
+                        sampled: false,
+                    };
+                    let proof =
+                        noland_observer::ProcessGenerationProof::for_filesystem(fact.pid, fact.at);
+                    if engine.ingest_observed_fs(&fact, proof.as_ref())?.is_some() {
+                        recovery.open_files_recovered =
+                            recovery.open_files_recovered.saturating_add(1);
+                    }
                 }
             }
-        }
-        Ok(recovery)
+            Ok(recovery)
+        })
     }
 
     fn prune_stale_sessions(&self) -> Result<usize> {
@@ -360,102 +496,26 @@ impl StateAgent {
     }
 
     pub fn process_events(&self) -> Result<usize> {
-        let mut engine = self.attribution_engine();
-        let n = noland_attribution::process_hub_events(&mut engine, &self.hub)?;
-        drop(engine);
-        if self.hub.queue.take_loss_flag() {
-            let dropped = self.hub.queue.dropped();
-            let app_ids = self.db.open_session_app_ids()?;
-            for app_id in &app_ids {
-                self.db.mark_dirty(app_id, None, true)?;
-                let known_roots = self.db.known_roots(Some(app_id))?;
-                if known_roots.is_empty() {
-                    self.db.mark_dirty_root(
-                        app_id,
-                        &self.config.home.to_string_lossy(),
-                        None,
-                        true,
-                    )?;
-                } else {
-                    for (_, _, root) in known_roots {
-                        self.db.mark_dirty_root(app_id, &root, None, true)?;
-                    }
-                }
-                for state in self.db.list_file_states(app_id, None)? {
-                    let _ = self.db.set_file_state_trust(
-                        app_id,
-                        &state.logical_root,
-                        &state.relative_path,
-                        FileStateTrust::VerifyRequired,
-                    )?;
-                }
-            }
-            self.observer.signal_loss(
-                "agent_queue",
-                format!(
-                    "{dropped} total events dropped; {} active apps marked for reconciliation",
-                    app_ids.len()
-                ),
-            );
-            let recovery = self.reconcile_live_processes()?;
-            tracing::info!(
-                processes_seen = recovery.processes_seen,
-                sessions_pruned = recovery.sessions_pruned,
-                sessions_recovered = recovery.sessions_recovered,
-                open_files_recovered = recovery.open_files_recovered,
-                "reconciled live processes immediately after observer loss"
-            );
-        }
-        Ok(n)
+        // Keep this synchronous: managed transfers own and join their entire
+        // blocking future, so cancellation cannot detach a capture preflight.
+        collector::process_events(self, usize::MAX, true)
     }
 
     pub fn start_observer(&self) {
-        self.observer.start(Arc::clone(&self.hub));
+        if self.config.docker_session.is_some() {
+            self.observer.use_upload_scans();
+        } else {
+            self.observer.start(Arc::clone(&self.hub));
+        }
     }
 
     pub fn spawn_background(self: &Arc<Self>) {
-        let agent = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut process_recovery = tokio::time::interval(PROCESS_RECOVERY_INTERVAL);
-            let mut rediscovery = tokio::time::interval(Duration::from_secs(30));
-            let mut checkpoint =
-                tokio::time::interval(Duration::from_secs(constants::CHECKPOINT_INTERVAL_SECS));
-            loop {
-                tokio::select! {
-                    _ = agent.hub.wait_for_events() => {
-                        if let Err(err) = agent.process_events() {
-                            tracing::warn!(error = %err, "event processing failed");
-                        }
-                    }
-                    _ = process_recovery.tick() => {
-                        match agent.reconcile_live_processes() {
-                            Ok(recovery)
-                                if recovery.sessions_pruned > 0 || recovery.sessions_recovered > 0 =>
-                            {
-                                tracing::info!(
-                                    sessions_pruned = recovery.sessions_pruned,
-                                    sessions_recovered = recovery.sessions_recovered,
-                                    open_files_recovered = recovery.open_files_recovered,
-                                    "reconciled application sessions from procfs"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "live process reconciliation failed"),
-                        }
-                    }
-                    _ = rediscovery.tick() => {
-                        if let Err(err) = agent.discover() {
-                            tracing::warn!(error = %err, "periodic application discovery failed");
-                        }
-                    }
-                    _ = checkpoint.tick() => {
-                        if let Err(err) = crate::checkpoint::maybe_checkpoint(&agent) {
-                            tracing::warn!(error = %err, "checkpoint failed");
-                        }
-                    }
-                }
-            }
-        });
+        if self.config.docker_session.is_some() {
+            #[cfg(target_os = "linux")]
+            docker_upload::tracking::spawn(Arc::downgrade(self));
+            return;
+        }
+        collector::spawn_background(self);
     }
 
     pub async fn serve_rpc(self: &Arc<Self>) -> Result<()> {
@@ -504,6 +564,137 @@ mod tests {
             .expect("test working directory should be available")
             .join("target/noland-state-agent-tests")
             .join(format!("{label}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn queue_loss_invalidation_keeps_barriers_constant_across_file_counts_and_batches() {
+        for files in [0, 1, 128] {
+            for known_root_count in [0, 2] {
+                let root =
+                    std::env::temp_dir().join(format!("noland-queue-loss-{}", Uuid::new_v4()));
+                std::fs::create_dir_all(&root).unwrap();
+                let root = std::fs::canonicalize(root).unwrap();
+                let agent = StateAgent::boot(AgentConfig::isolated(root.clone())).unwrap();
+                std::fs::create_dir_all(&agent.config.home).unwrap();
+                let app = AppId::desktop("queue-gap-fixture");
+                agent
+                    .db
+                    .upsert_app(&AppIdentity::new(app.clone(), "Queue Gap Fixture"))
+                    .unwrap();
+                let known_roots = [
+                    agent.config.home.join("Games/QueueGapFixture"),
+                    agent.config.home.join(".config/QueueGapFixture"),
+                ];
+                for (kind, path) in ["install", "state"]
+                    .into_iter()
+                    .zip(&known_roots)
+                    .take(known_root_count)
+                {
+                    agent
+                        .db
+                        .add_known_root(&app, kind, path.to_str().unwrap())
+                        .unwrap();
+                }
+                let expected_roots = if known_root_count == 0 {
+                    vec![agent.config.home.clone()]
+                } else {
+                    known_roots.to_vec()
+                };
+                let states = (0..files)
+                    .map(|index| {
+                        let relative = format!("Games/QueueGapFixture/state-{index:04}.sav");
+                        FileStateRecord {
+                            app_id: app.clone(),
+                            logical_root: "$HOME".into(),
+                            canonical_path: Some(
+                                agent.config.home.join(&relative).to_str().unwrap().into(),
+                            ),
+                            relative_path: relative,
+                            file_type: FileType::File,
+                            size: 1,
+                            mtime_ns: 1,
+                            inode: None,
+                            mount_id: None,
+                            mode: Some(0o600),
+                            content_hash: Some("fixture-hash".into()),
+                            trust: FileStateTrust::Trusted,
+                            last_seen_at: Utc::now(),
+                            last_hashed_at: Some(Utc::now()),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                agent.db.upsert_file_states(&states).unwrap();
+                for batch in 0..3 {
+                    if batch == 2 {
+                        agent.db.upsert_file_states(&states).unwrap();
+                    }
+                    // Linux recovery prunes this deliberately absent PID after
+                    // invalidation. Reattach a fixture session for each loss.
+                    agent
+                        .db
+                        .insert_session(&AppSession::new(
+                            app.clone(),
+                            i32::MAX - 1,
+                            SessionSource::ExecutableDiscovery,
+                        ))
+                        .unwrap();
+                    let before = agent.db.capture_generation(&app).unwrap();
+                    agent.hub.queue.report_loss(1);
+                    assert_eq!(agent.process_events().unwrap(), 0);
+                    assert_eq!(
+                        agent.db.capture_generation(&app).unwrap() - before,
+                        1 + expected_roots.len() as i64,
+                        "files={files}, roots={known_root_count}, batch={batch}"
+                    );
+                    let indexed = agent.db.list_file_states(&app, None).unwrap();
+                    assert_eq!(indexed.len(), files);
+                    assert!(indexed.iter().all(|state| {
+                        state.trust == FileStateTrust::VerifyRequired
+                            && state.content_hash.as_deref() == Some("fixture-hash")
+                    }));
+                    assert!(agent
+                        .db
+                        .list_dirty_apps()
+                        .unwrap()
+                        .iter()
+                        .any(|dirty| { dirty.app_id == app && dirty.requires_reconciliation }));
+                    let dirty_roots = agent.db.list_dirty_roots(Some(&app)).unwrap();
+                    assert_eq!(dirty_roots.len(), expected_roots.len());
+                    for path in &expected_roots {
+                        assert!(dirty_roots.iter().any(|dirty| {
+                            dirty.canonical_root == path.to_str().unwrap()
+                                && dirty.requires_reconciliation
+                                && dirty.mutation_count == batch + 1
+                        }));
+                    }
+                    assert_eq!(agent.observer.loss_generation(), batch + 1);
+                    assert!(
+                        agent
+                            .observer
+                            .status(agent.hub.queue.dropped())
+                            .reconciliation_required
+                    );
+                    assert!(!agent.hub.queue.take_loss_flag());
+                }
+                drop(agent);
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn recover_refuses_corrupt_restore_journal_without_deleting_it() {
+        let root = test_root("recover-corrupt-restore");
+        let agent = StateAgent::boot(AgentConfig::isolated(root.clone())).unwrap();
+        let workspace = agent.config.paths.restore_dir(&Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&workspace).unwrap();
+        let journal = workspace.join("restore-transaction.json");
+        let malformed = b"{preserve-this-corrupt-journal";
+        std::fs::write(&journal, malformed).unwrap();
+        assert!(agent.recover().is_err());
+        assert_eq!(std::fs::read(journal).unwrap(), malformed);
+        drop(agent);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -747,6 +938,122 @@ mod tests {
         assert!(files
             .iter()
             .any(|(path, _)| PathBuf::from(&path.canonical_path) == game.join("game.data")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn runtime_registration_fixture() -> (PathBuf, StateAgent, AppIdentity, PathBuf) {
+        let root = test_root("runtime-registration-discovery");
+        let agent = StateAgent::boot(AgentConfig::isolated(root.clone())).unwrap();
+        let runtime = agent.config.home.join(".local/share/noland-runtime");
+        let source = runtime.join("app-data/source/Games/Registered/game");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let mut elf = [0u8; 20];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[18] = 62;
+        std::fs::write(&source, elf).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::create_dir_all(runtime.join("apps")).unwrap();
+        std::fs::create_dir_all(runtime.join("app-data/current-runtime")).unwrap();
+        let registration = runtime.join("apps/current-runtime.json");
+        std::fs::write(
+            &registration,
+            serde_json::to_vec(&serde_json::json!({
+                "id":"current-runtime","file":source,"profile":"ubuntu24-x86_64",
+                "appimage":false,"writableApp":false,"writablePaths":[]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut app = AppIdentity::new(AppId::desktop("existing-runtime-id"), "Registered");
+        app.canonical_executable = Some(source);
+        app.launcher = Some(LauncherKind::Native);
+        agent.db.upsert_app(&app).unwrap();
+        (root, agent, app, registration)
+    }
+
+    #[test]
+    fn registration_discovery_preserves_exact_existing_ids_without_live_processes() {
+        let (root, agent, app, _) = runtime_registration_fixture();
+        for _ in 0..2 {
+            agent.discover().unwrap();
+            let indexed = agent.db.get_app(&app.app_id).unwrap().unwrap();
+            assert_eq!(indexed.canonical_executable, app.canonical_executable);
+            assert!(agent
+                .db
+                .get_app(&AppId::launcher("runtime", "current-runtime"))
+                .unwrap()
+                .is_none());
+            assert!(agent.db.known_roots(Some(&app.app_id)).unwrap().iter().any(
+                |(_, kind, path)| kind == "install"
+                    && std::path::Path::new(path)
+                        == app.canonical_executable.as_ref().unwrap().parent().unwrap()
+            ));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_registration_does_not_stop_discovery_or_authorize_original_only_capture() {
+        let (root, agent, app, registration) = runtime_registration_fixture();
+        std::fs::write(&registration, b"{invalid-registration").unwrap();
+        agent.discover().unwrap();
+        assert!(agent.db.get_app(&app.app_id).unwrap().is_some());
+        assert!(reconcile::reconcile_app_for_complete_backup(&agent, &app.app_id).is_err());
+        assert_eq!(
+            std::fs::read(&registration).unwrap(),
+            b"{invalid-registration"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manual_refresh_scans_runtime_host_root_despite_stale_dirty_paths() {
+        let root = test_root("runtime-manual-refresh");
+        let agent = StateAgent::boot(AgentConfig::isolated(root.clone())).unwrap();
+        let game = agent
+            .config
+            .home
+            .join(".local/share/noland-runtime/app-data/private-app/Games/Hookshot");
+        let nested = game.join("romfs/a/b/c/d/e/f/g/asset.bin");
+        let save = game.join("user/save/slot_00/progress.sav");
+        for path in [&nested, &save, &game.join("bin/hookshot")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"preserve").unwrap();
+        }
+        let identity = noland_discovery::fallback_exe_identity(std::path::Path::new(
+            "/home/runtime/Games/Hookshot/bin/hookshot",
+        ));
+        agent.db.upsert_app(&identity).unwrap();
+        agent.discover().unwrap();
+        agent
+            .db
+            .mark_dirty_root(
+                &identity.app_id,
+                "/home/runtime/Games/Hookshot/user/save",
+                None,
+                true,
+            )
+            .unwrap();
+        agent.db.mark_dirty(&identity.app_id, None, true).unwrap();
+        assert!(reconcile::reconcile_app_for_refresh(&agent, &identity.app_id).unwrap() >= 3);
+        let files = agent.db.associations_for_app(&identity.app_id).unwrap();
+        for expected in [&nested, &save] {
+            let (record, _) = files
+                .iter()
+                .find(|(record, _)| {
+                    std::path::Path::new(&record.canonical_path) == expected.as_path()
+                })
+                .expect("refresh must inventory deep assets and saves at durable host paths");
+            assert_eq!(record.size, Some(8));
+            assert!(record.last_scanned_at.is_some());
+            assert_eq!(std::fs::read(expected).unwrap(), b"preserve");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

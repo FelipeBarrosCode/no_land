@@ -1,5 +1,6 @@
 import { translate, translateSource } from "../../lib/i18n";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { trackDockerAllocation, useDockerProvisioning } from "../provisioning/dockerProvisioning";
 import { AIPromptHelper } from "../../components/ui/AIPromptHelper";
 import { APP_PROMPTS } from "../../prompts/appPrompts";
 import { useNavigate } from "react-router-dom";
@@ -15,15 +16,16 @@ import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import { SpriteIcon } from "../../components/ui/SpriteIcon";
 import { StatusPill } from "../../components/ui/StatusPill";
 import { SocialLinks } from "../../components/ui/SocialLinks";
+import { FeedbackProgramEntry } from "../feedback/FeedbackProgramEntry";
 import {
   VAST_BILLING_URL,
   VAST_API_KEY_URL,
 } from "../../lib/constants";
 import { buildDiagnosticIssueUrl } from "../../lib/githubIssue";
 import type {
-  BackupPerformanceMode,
   OfferCandidate,
   OfferCountryAvailability,
+  OfferSearchCoverage,
   PersistedAppState,
   RentedInstanceSummary,
   ServerPreferences,
@@ -76,6 +78,7 @@ function healthStatusGlyph(status: "ok" | "warning" | "failed") {
 interface Props {
   appState: PersistedAppState;
   offers: OfferCandidate[];
+  offersCoverage: OfferSearchCoverage | null;
   rentedInstances: RentedInstanceSummary[];
   embeddedMoonlightStatus: EmbeddedMoonlightInstanceStatus | null;
   vastWalletSummary: VastWalletSummary | null;
@@ -103,11 +106,12 @@ interface Props {
     latitude: number;
     longitude: number;
   }) => Promise<void>;
-  onLoadRentedInstances: () => Promise<void>;
+  onLoadRentedInstances: (options?: { background?: boolean }) => Promise<void>;
   onRefreshVastWalletSummary: () => Promise<VastWalletSummary | null>;
   onResumeProvisioningExisting: (instanceId: number) => Promise<string | null>;
   onStartPlayExisting: (instanceId: number) => Promise<string | null>;
   launchLibrary: LaunchLibraryResponse | null;
+  sharedStorageProfiles: NonNullable<PersistedAppState["sharedStorageProfiles"]>;
   launchLibraryLoading: boolean;
   launchSoftwareJob: LaunchSoftwareJob | null;
   launchingSoftwareAppId: string | null;
@@ -127,7 +131,7 @@ interface Props {
     name: string,
   ) => Promise<SoftwareArtworkResult | null>;
   onClearLaunchLibrary: () => void;
-  onSelectOffer: (offerId: number, storageGb: number) => Promise<boolean>;
+  onSelectOffer: (candidateKey: string, storageGb: number) => Promise<boolean>;
   onStartPlay: () => Promise<void>;
   onSaveServerPreferences: (
     payload: Partial<ServerPreferences>,
@@ -140,11 +144,10 @@ interface Props {
     instanceId: number,
   ) => Promise<EmbeddedMoonlightInstanceStatus | null>;
   onRebootInstanceServices: (instanceId: number) => Promise<string | null>;
-  onDestroyInstance: (instanceId: number, skipBackup?: boolean) => Promise<void>;
+  onDestroyInstance: (instanceId: number) => Promise<void>;
   onSaveInstanceStorageSelected: (
     instanceId: number,
     selectedPaths: string[],
-    performanceMode: BackupPerformanceMode,
   ) => Promise<string | null>;
   onSyncInstanceStorage: (
     instanceId: number,
@@ -167,6 +170,7 @@ interface Props {
 export function DashboardScreen({
   appState,
   offers,
+  offersCoverage,
   rentedInstances,
   embeddedMoonlightStatus,
   vastWalletSummary,
@@ -191,6 +195,7 @@ export function DashboardScreen({
   onResumeProvisioningExisting,
   onStartPlayExisting,
   launchLibrary,
+  sharedStorageProfiles,
   launchLibraryLoading,
   launchSoftwareJob,
   launchingSoftwareAppId,
@@ -216,6 +221,7 @@ export function DashboardScreen({
   onUploadPathsToInstance,
 }: Props) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const dockerAllocating = useDockerProvisioning((state) => state.allocation?.phase === "allocating");
   const [availableOfferCountries, setAvailableOfferCountries] = useState<
     OfferCountryAvailability[]
   >([]);
@@ -240,16 +246,39 @@ export function DashboardScreen({
   const backgroundTransferRunning =
     blockingAction?.key === "instance.storage.export" ||
     blockingAction?.key === "instance.storage.sync" ||
+    blockingAction?.key === "instance.storage.delete" ||
     blockingAction?.key === "instance.files.upload";
 
   const openServerPicker = async () => {
+    setAvailableOfferCountries([]);
     setPickerOpen(true);
-    const countries = await onLoadAvailableOfferCountries();
-    if (countries && countries.length > 0) {
-      setAvailableOfferCountries(countries);
-    }
   };
-  const showDashboardGuidance = !appState.hasCompletedGuidedSetup;
+  const countryAvailabilityScope = JSON.stringify(appState.serverPreferences);
+  useEffect(() => {
+    if (!pickerOpen) return;
+    let active = true;
+    let loading = false;
+    setAvailableOfferCountries([]);
+    const refresh = async () => {
+      if (loading || document.visibilityState === "hidden") return;
+      loading = true;
+      try {
+        const countries = await onLoadAvailableOfferCountries();
+        if (active) setAvailableOfferCountries(countries ?? []);
+      } finally {
+        loading = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 60_000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [pickerOpen, countryAvailabilityScope, onLoadAvailableOfferCountries]);
+
   const displayInstance = rentedInstances.find(
     (instance) => instance.instanceId === displayInstanceId,
   );
@@ -262,6 +291,7 @@ export function DashboardScreen({
   const launchLibraryInstance = rentedInstances.find(
     (instance) => instance.instanceId === launchLibraryInstanceId,
   );
+  const activeStorageProfiles = sharedStorageProfiles.filter((profile) => profile.active);
 
   const hasProvisioningToResume = useMemo(() => {
     const hasActiveProvisioningInstance =
@@ -329,6 +359,10 @@ export function DashboardScreen({
   }
 
   async function handleResumeProvisioning(instanceId: number) {
+    if (rentedInstances.some((instance) => instance.instanceId === instanceId && instance.executionBackend === "docker")) {
+      navigate("/provisioning", { state: { backend: "docker", instanceId: String(instanceId), checkViaSsh: true } });
+      return;
+    }
     const mode = await onResumeProvisioningExisting(instanceId);
     if (mode === "provisioning") {
       navigate("/provisioning");
@@ -337,6 +371,13 @@ export function DashboardScreen({
 
 
   async function handlePlayEmbedded(instanceId: number) {
+    const instance = rentedInstances.find((rental) => rental.instanceId === instanceId);
+    if (instance?.executionBackend === "docker") {
+      if (instance.status.trim().toLowerCase() === "running" && instance.embeddedMoonlightPaired === true) {
+        await onStartPlayExisting(instanceId);
+      }
+      return;
+    }
     await onSetEmbeddedMoonlightPipelineEnabled(instanceId, true);
     await onLoadEmbeddedMoonlightStatus(instanceId);
     const mode = await onStartPlayExisting(instanceId);
@@ -363,8 +404,8 @@ export function DashboardScreen({
     await onRebootInstanceServices(instanceId);
   }
 
-  async function handleDestroy(instanceId: number, skipBackup?: boolean) {
-    await onDestroyInstance(instanceId, skipBackup);
+  async function handleDestroy(instanceId: number) {
+    await onDestroyInstance(instanceId);
     await onLoadRentedInstances();
   }
 
@@ -387,7 +428,6 @@ export function DashboardScreen({
 
   async function handleExportSelection(
     selectedPaths: string[],
-    performanceMode: BackupPerformanceMode,
   ) {
     if (exportInstanceId === null) {
       return;
@@ -396,7 +436,6 @@ export function DashboardScreen({
     await onSaveInstanceStorageSelected(
       exportInstanceId,
       selectedPaths,
-      performanceMode,
     );
     setExportInstanceId(null);
   }
@@ -444,6 +483,7 @@ export function DashboardScreen({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2">
+            <FeedbackProgramEntry />
             <SocialLinks />
             <Button
               variant={systemHealth?.ok === false ? "danger" : "secondary"}
@@ -470,90 +510,6 @@ export function DashboardScreen({
             <ArcadeSoundToggle />
           </div>
         </header>
-
-        {showDashboardGuidance ? (
-          <section className="grid gap-4 md:grid-cols-3">
-            <Card
-              className="pixel-frame min-h-40 flex flex-col justify-center p-4"
-            >
-              <div className="flex items-center justify-between">
-                <p className="font-display text-[10px] uppercase tracking-[0.12em] text-neon-lime">
-                  {translate("generated.93c334eff4680565")}
-                </p>
-                <div className="flex items-center gap-2">
-                  <AIPromptHelper
-                    topic={translate("generated.02ae4e56fc76195a")}
-                    promptText={APP_PROMPTS.moonlightCard}
-                    variant="icon"
-                  />
-                  <SpriteIcon icon="moonlight" />
-                </div>
-              </div>
-              <h2 className="mt-3 font-display text-lg text-neon-cyan md:text-xl">
-                {translate("generated.5529d73ce1cd5079")}
-              </h2>
-                <p className="mt-2 max-w-md text-[1.05rem] leading-[1.35] text-[#bfd3ee]">
-                {translate("generated.8d59aafff35c681f")}
-              </p>
-            </Card>
-
-            <div className="flex flex-col gap-4">
-              <Card
-                interactive
-                onClick={() => setConnectionInfoModalType("wireguard")}
-                className="pixel-frame flex-1 flex flex-col justify-between p-4"
-              >
-                <div>
-                  <div className="flex items-center justify-between">
-                    <p className="font-display text-[10px] uppercase tracking-[0.12em] text-neon-cyan">
-                      {translate("generated.52a74e1ffc3f1baa")}
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <AIPromptHelper
-                        topic={translate("generated.f2e5326591175e88")}
-                        promptText={APP_PROMPTS.wireguardCard}
-                        variant="icon"
-                      />
-                      <SpriteIcon icon="settings" />
-                    </div>
-                  </div>
-                  <h2 className="mt-2 font-display text-base text-neon-cyan md:text-lg">
-                    {translate("generated.2b5c7b7fbbe383ab")}
-                  </h2>
-                  <p className="mt-1 text-[1.05rem] leading-[1.35] text-[#bfd3ee]">
-                    {translate("generated.b9650fee430ae7ef")}
-                  </p>
-                </div>
-              </Card>
-            </div>
-
-            <Card
-              interactive
-              onClick={openServerPicker}
-              className="pixel-frame min-h-40 flex flex-col justify-center p-4"
-            >
-              <div className="flex items-center justify-between">
-                <p className="font-display text-[10px] uppercase tracking-[0.12em] text-neon-lime">
-                  {translate("generated.63de981f20f1b79e")}
-                </p>
-                <div className="flex items-center gap-2">
-                  <AIPromptHelper
-                    topic={translate("generated.0715b661bc09caf0")}
-                    promptText={APP_PROMPTS.setServerCard}
-                    variant="icon"
-                  />
-                  <SpriteIcon icon="server" />
-                </div>
-              </div>
-              <h2 className="mt-3 font-display text-lg text-neon-cyan md:text-xl">
-                {translate("generated.13a1dea00f2fb883")}
-              </h2>
-              <p className="mt-2 text-[1.05rem] leading-[1.35] text-[#bfd3ee]">
-                {translate("generated.944448cfcf5a0ab6")}
-              </p>
-            </Card>
-          </section>
-        ) : null}
 
         <TutorialModal
           open={tutorialOpen}
@@ -674,7 +630,7 @@ export function DashboardScreen({
               </div>
               <Button
                 variant="secondary"
-                onClick={onLoadRentedInstances}
+                onClick={() => void onLoadRentedInstances()}
                 disabled={busy}
                 loading={busy && !blockingAction}
                 loadingText={translate("generated.69d2daed978a7b05")}
@@ -684,6 +640,7 @@ export function DashboardScreen({
             </div>
 
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+
               {rentedInstances.map((instance) => (
                 (() => {
                   const rawStatus = instance.status.toLowerCase();
@@ -695,17 +652,18 @@ export function DashboardScreen({
                   className={`border-2 ${isInactive ? "border-[#9a6536] bg-[#211a1a]" : "border-[#3a4068]"}`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <h4 className="font-display text-[11px] text-white">
-                      {instance.label}
-                    </h4>
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <h4 className="break-all font-display text-[11px] text-white">{instance.label}</h4>
+                      {instance.executionBackend && (
+                        <span className="border border-neon-cyan/50 bg-neon-cyan/10 px-1.5 py-0.5 text-[10px] text-neon-cyan">
+                          {instance.executionBackend === "docker" ? translate("runtime.docker") : translate("runtime.kvm")}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-2">
-                      <StatusPill
-                        state={
-                          isActive
-                            ? "Ready"
-                            : isInactive ? "Inactive" : "Waiting for instance"
-                        }
-                      />
+                      {!(isActive && instance.executionBackend === "docker") && (
+                        <StatusPill state={isInactive ? "Inactive" : isActive && instance.executionBackend === "kvm" ? "Ready" : "Waiting for instance"} />
+                      )}
                       <Button
                         variant="ghost"
                         aria-label={translate("dashboard.upload.for", { instance: instance.label })}
@@ -721,7 +679,7 @@ export function DashboardScreen({
                         aria-label={translate("dashboard.terminal.for", { instance: instance.label })}
                         title={translate("generated.786dd1c4619c5886")}
                         className="h-8 w-8 rounded border border-[#3a4068] p-0 font-mono text-lg leading-none"
-                         disabled={busy || !isActive}
+                        disabled={busy || !isActive || (instance.executionBackend === "docker" && (!instance.sshHost || !instance.sshPort))}
                         onClick={() => setTerminalInstanceId(instance.instanceId)}
                       >
                         <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
@@ -748,13 +706,16 @@ export function DashboardScreen({
                     <p>{translate("generated.4728386bbdc046f4")} {instance.gpuName}</p>
                     <p>{translate("generated.2057beebaff849ee")} {instance.sshHost || "pending"}</p>
                   </div>
+                  {instance.executionBackend !== "kvm" && !(instance.executionBackend === "docker" && instance.embeddedMoonlightPaired === true) && <p className="mt-2 text-sm text-[#bfd3ee]">
+                    {instance.executionBackend === "docker" ? translate("runtime.docker.unqualified") : translate("runtime.backend.unconfirmed")}
+                  </p>}
                   {isInactive && (
                     <div className="mt-3 border border-[#9a6536]/70 bg-[#3a2518]/70 px-3 py-2 text-sm text-[#ffd3a3]">
                       <strong className="uppercase tracking-wide">{translate("generated.25d176847e116da8")}</strong>
                       <p className="mt-1">{translate("generated.071ed7ead80c2626")}</p>
                     </div>
                   )}
-                  {instance.embeddedMoonlightPipelineEnabled && (
+                  {instance.executionBackend !== "docker" && instance.embeddedMoonlightPipelineEnabled && (
                     <div className="mt-2 space-y-2">
                       <div className="rounded border border-neon-cyan/30 bg-neon-cyan/10 px-2 py-1 text-[11px] uppercase tracking-wide text-neon-cyan">
                         {translate("generated.90dd80c0a2d8e7d4")}
@@ -859,7 +820,7 @@ export function DashboardScreen({
                       onSyncStorage={handleSyncStorage}
                     />
                   </div>
-                  {isActive && (
+                  {isActive && instance.executionBackend !== "docker" && (
                     <div className="mt-3">
                       <MicControls instanceId={instance.instanceId} />
                     </div>
@@ -1030,20 +991,21 @@ export function DashboardScreen({
         open={pickerOpen}
         onClose={() => setPickerOpen(false)}
         offers={offers}
-        selectedOfferId={appState.selectedOffer?.id ?? null}
+        offersCoverage={offersCoverage}
+        selectedOfferKey={appState.selectedOffer?.candidateKey ?? null}
         serverPreferences={appState.serverPreferences}
         storageGb={appState.serverPreferences.storageGb}
         availableCountries={availableOfferCountries}
         searchingOffers={searchingOffers}
         offersPage={offersPage}
         offersHasNextPage={offersHasNextPage}
-        busy={busy}
+        busy={busy || dockerAllocating}
         onSearchOffers={onSearchOffers}
         onNextPage={onNextOffersPage}
         onPreviousPage={onPreviousOffersPage}
         onManualLocationSave={onManualLocationSave}
-        onSelectOffer={async (offerId, storageGb) => {
-          const selected = await onSelectOffer(offerId, storageGb);
+        onSelectOffer={async (candidateKey, storageGb) => {
+          const selected = await onSelectOffer(candidateKey, storageGb);
           if (!selected) {
             return;
           }
@@ -1051,6 +1013,11 @@ export function DashboardScreen({
           setPickerOpen(false);
           await onStartPlay();
           navigate("/provisioning");
+        }}
+        onDockerTestRent={(request) => {
+          trackDockerAllocation(request);
+          setPickerOpen(false);
+          navigate("/provisioning", { state: { backend: "docker", checkViaSsh: true } });
         }}
         onUpdateServerPreferences={onSaveServerPreferences}
       />
@@ -1138,6 +1105,15 @@ export function DashboardScreen({
         <LaunchLibraryModal
           instanceId={launchLibraryInstance.instanceId}
           instanceLabel={launchLibraryInstance.label}
+          docker={launchLibraryInstance.executionBackend === "docker"}
+          profileLabel={activeStorageProfiles.length === 1 ? activeStorageProfiles[0].displayName : undefined}
+          profileId={activeStorageProfiles.length === 1 ? activeStorageProfiles[0].id : undefined}
+          profileScope={JSON.stringify(activeStorageProfiles
+            .map(({ id, provider, bucket, prefix }) => [id, provider, bucket, prefix]))}
+          launchPcAvailable={launchLibraryInstance.executionBackend === "kvm" ? undefined :
+            launchLibraryInstance.executionBackend === "docker" &&
+            launchLibraryInstance.status.trim().toLowerCase() === "running" &&
+            launchLibraryInstance.embeddedMoonlightPaired === true}
           library={launchLibrary}
           loading={launchLibraryLoading}
           job={launchSoftwareJob}
@@ -1150,6 +1126,7 @@ export function DashboardScreen({
           onPollJob={onPollLaunchSoftwareJob}
           onLoadArtwork={onLoadSoftwareArtwork}
           onClose={handleCloseLaunchLibrary}
+          onCancelLibraryRead={onClearLaunchLibrary}
         />
       ) : null}
 
@@ -1184,6 +1161,7 @@ export function DashboardScreen({
         onLoadObjects={onListExportableStorageObjects}
         onConfirmExport={handleExportSelection}
         onRefreshIndexing={onRefreshIndexing}
+        syncBeforeUpload={rentedInstances.find((instance) => instance.instanceId === exportInstanceId)?.executionBackend === "docker"}
       />
 
       {connectionInfoModalType && (

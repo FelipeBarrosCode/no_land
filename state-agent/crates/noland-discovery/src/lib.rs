@@ -1,13 +1,16 @@
 //! Application discovery: .desktop, Steam, Proton, Wine, Bottles.
 
+mod container;
 mod desktop;
 mod path_policy;
 mod portable;
 mod portable_apps;
 mod runtime;
+mod runtime_backup;
 mod steam;
 mod wine;
 
+pub use container::discover_container;
 pub use desktop::{discover_desktop_apps, parse_desktop_entry, DesktopEntry};
 pub use path_policy::{classify_observed_path, PathDisposition, PathPolicyDecision};
 pub use portable::{
@@ -15,6 +18,10 @@ pub use portable::{
     is_system_desktop_path,
 };
 pub use runtime::resolve_runtime_executable;
+pub use runtime_backup::{
+    registered_runtime_identities, runtime_backup_binding, runtime_registration_source,
+    RuntimeBackupBinding,
+};
 pub use steam::{discover_steam, parse_acf, parse_vdf_map, SteamApp, SteamDiscovery};
 pub use wine::{discover_bottles, discover_wine_prefixes, PrefixDiscovery, PrefixKind};
 
@@ -31,8 +38,12 @@ pub struct DiscoveryScan {
 }
 
 pub fn discover_all(home: &Path) -> DiscoveryScan {
+    discover_with_desktops(home, discover_desktop_apps(home))
+}
+
+fn discover_with_desktops(home: &Path, desktop_apps: Vec<AppIdentity>) -> DiscoveryScan {
     let mut scan = DiscoveryScan::default();
-    scan.apps.extend(discover_desktop_apps(home));
+    scan.apps.extend(desktop_apps);
     scan.apps
         .extend(portable_apps::discover_portable_apps(home));
     for app in &mut scan.apps {
@@ -460,11 +471,13 @@ mod tests {
     }
 
     fn test_home(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "noland-discovery-{name}-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ))
+        std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "noland-discovery-{name}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ))
     }
 
     fn native_identity(executable: PathBuf) -> AppIdentity {

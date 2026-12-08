@@ -9,7 +9,7 @@ export async function feedbackProgramStatus(): Promise<FeedbackProgramStatus> {
 export async function feedbackProgramNotices() {
   return parseFeedbackDocument(await invokeSafe<unknown>("feedback_program_notices"));
 }
-export async function feedbackProgramEnroll(request: FeedbackEnrollmentRequest) {
+export async function feedbackProgramEnroll(request: FeedbackEnrollmentRequest | null) {
   return normalizeFeedbackStatus(await invokeSafe<unknown>("feedback_program_enroll", { request }));
 }
 export async function feedbackProgramConsent(enabled: boolean, optionalContextEnabled: boolean) {
@@ -18,8 +18,8 @@ export async function feedbackProgramConsent(enabled: boolean, optionalContextEn
 export async function feedbackProgramDelete() {
   return normalizeFeedbackStatus(await invokeSafe<unknown>("feedback_program_delete"));
 }
-export const feedbackMachineSummaries = (machineIds: string[]) =>
-  invokeSafe<unknown>("feedback_machine_summaries", { machineIds });
+export const feedbackMachineSummaries = (machineIds: string[], executionBackend?: "kvm" | "docker") =>
+  invokeSafe<unknown>("feedback_machine_summaries", executionBackend === undefined ? { machineIds } : { machineIds, executionBackend });
 export const feedbackMachineReviews = (machineId: string, cursor: string | null) =>
   invokeSafe<unknown>("feedback_machine_reviews", { machineId, cursor, limit: 20 });
 export const feedbackReviewReport = (reviewId: string, reason: string) =>

@@ -6,7 +6,7 @@ usage() {
   exit 2
 }
 
-bundle_dir="src-tauri/target"
+bundle_dir="src-tauri/target/release/bundle"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bundle-dir)
@@ -29,9 +29,10 @@ if ! command -v lintian >/dev/null 2>&1; then
   exit 1
 fi
 
-mapfile -t packages < <(find "$bundle_dir" -type f -name '*.deb' -print | sort)
+shopt -s nullglob
+packages=("$bundle_dir"/deb/*.deb)
 if [[ "${#packages[@]}" -eq 0 ]]; then
-  echo "No .deb package found below $bundle_dir" >&2
+  echo "No desktop .deb package found in $bundle_dir/deb" >&2
   exit 1
 fi
 
