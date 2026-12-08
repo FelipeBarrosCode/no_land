@@ -10,7 +10,8 @@ SCRIPT = Path(__file__).with_name('prepare-native-tools.sh')
 SESSION_TOOLS = ['supervisord', 'supervisorctl', 'Xorg', 'xauth', 'dbus-run-session',
                  'dbus-launch', 'startplasma-x11', 'kwin_x11', 'plasmashell',
                  'kwriteconfig5', 'pipewire', 'pipewire-pulse', 'wireplumber',
-                 'pactl', 'useradd', 'flatpak', 'gpg', 'rclone', 'cc', 'make', 'ar', 'curl', 'xz']
+                 'pactl', 'useradd', 'flatpak', 'gpg', 'rclone', 'xdg-mime',
+                 'update-mime-database', 'cc', 'make', 'ar', 'curl', 'xz']
 
 
 class PrepareNativeToolsTests(unittest.TestCase):
@@ -91,7 +92,9 @@ class PrepareNativeToolsTests(unittest.TestCase):
                                  passwd) tool=useradd ;;
                                  flatpak) tool=flatpak ;;
                                   gpg) tool=gpg ;;
-                                  rclone) tool=rclone ;;
+                                   rclone) tool=rclone ;;
+                                  xdg-utils) tool=xdg-mime ;;
+                                  shared-mime-info) tool=update-mime-database ;;
                                   build-essential) tool='cc make ar' ;;
                                   curl) tool=curl ;;
                                   xz-utils) tool=xz ;;
@@ -139,7 +142,7 @@ class PrepareNativeToolsTests(unittest.TestCase):
         self.assertEqual(status, 'pass')
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[0].endswith(' update'))
-        self.assertTrue(calls[1].endswith(' iproute2 x11-utils x11-xserver-utils alsa-utils supervisor xserver-xorg-core xauth dbus-daemon dbus-x11 plasma-desktop plasma-workspace kwin-x11 libkf5config-bin pipewire pipewire-pulse wireplumber pulseaudio-utils passwd flatpak ca-certificates gpg rclone build-essential curl xz-utils'))
+        self.assertTrue(calls[1].endswith(' iproute2 x11-utils x11-xserver-utils alsa-utils supervisor xserver-xorg-core xauth dbus-daemon dbus-x11 plasma-desktop plasma-workspace kwin-x11 libkf5config-bin pipewire pipewire-pulse wireplumber pulseaudio-utils passwd flatpak ca-certificates gpg rclone xdg-utils shared-mime-info build-essential curl xz-utils'))
         self.assertNotIn('python3', calls[1])
 
     def test_missing_policy_is_temporarily_created_and_removed(self):

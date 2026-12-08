@@ -1152,9 +1152,15 @@ HOME = ROOT / 'session'
 SELF = str(ROOT / 'managed-app-runtime.py')
 PROOT = '/opt/noland/tools/proot-next/proot'
 BWRAP = str(ROOT / 'app-compat/bwrap')
-PIN = 'e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f'
+ARCH = os.uname().machine
+PROOT_ARTIFACTS = {
+    'x86_64': (7387560, 'e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f', b'\x3e\x00'),
+    'aarch64': (7551168, 'dc87e02bbd233bb1739b5698bda0afe02f5f467df368486ae2af2c72a8d8823f', b'\xb7\x00'),
+}
 PREFIX = '/usr/bin/python3 -I -B ' + SELF
 MARKER = 'X-Noland-PRoot=1'
+FILE_LAUNCHER = 'noland-proot-open-file.desktop'
+FILE_MIME_TYPE = 'application/x-noland-linux-app'
 
 
 @contextlib.contextmanager
@@ -1287,9 +1293,10 @@ def environment():
                 meta.get('proot_identity') != {key: getattr(owner, key) for key in
                     ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}):
             raise ValueError('proot_identity_changed')
-        data = read(fd, 'proot', 0, 7387560)
+        size, pin, _ = PROOT_ARTIFACTS[ARCH]
+        data = read(fd, 'proot', 0, size)
         info = os.stat('proot', dir_fd=fd, follow_symlinks=False)
-        if (len(data) != 7387560 or hashlib.sha256(data).hexdigest() != PIN or
+        if (len(data) != size or hashlib.sha256(data).hexdigest() != pin or
                 stat.S_IMODE(info.st_mode) != 0o555 or info.st_gid != 0):
             raise ValueError('proot_unverified')
     with directory(ROOT / 'app-compat') as fd:
@@ -1522,6 +1529,89 @@ def refresh(lock_timeout=0):
     return counts
 
 
+def configure_file_launch(env):
+    # Use a MIME type that does not inherit x-executable. KDE otherwise handles
+    # binaries directly before consulting the configured default application.
+    definition = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">\n'
+        f' <mime-type type="{FILE_MIME_TYPE}">\n'
+        '  <comment>Linux application</comment>\n'
+        '  <glob weight="90" pattern="*.AppImage"/>\n'
+        '  <magic priority="95">\n'
+        '   <match type="string" value="\\x7fELF\\x02\\x01\\x01" offset="0">\n'
+        '    <match type="little16" value="2" offset="16"/>\n'
+        '    <match type="little16" value="3" offset="16"/>\n'
+        '   </match>\n'
+        '  </magic>\n'
+        ' </mime-type>\n'
+        '</mime-info>\n'
+    )
+    with directory(HOME / 'data/mime/packages', create=True) as fd:
+        publish(fd, 'noland-linux-app.xml', definition.encode())
+    with directory(HOME / 'data/applications', create=True) as fd:
+        publish(fd, FILE_LAUNCHER, (
+            '[Desktop Entry]\nType=Application\nName=Open Linux Application\n'
+            f'Exec={PREFIX} open-file %f\nMimeType={FILE_MIME_TYPE};\n'
+            'Icon=application-x-executable\nTerminal=false\nNoDisplay=true\n' + MARKER + '\n'
+        ).encode())
+    if not bounded(['/usr/bin/update-mime-database', str(HOME / 'data/mime')], env, 8):
+        raise ValueError('mime_cache_failed')
+    if not bounded(['/usr/bin/xdg-mime', 'default', FILE_LAUNCHER, FILE_MIME_TYPE], env, 8):
+        raise ValueError('mime_default_failed')
+
+
+def file_launch_dialog(env, title, detail, ask=False):
+    os.environ.clear()
+    os.environ.update(env)
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+    dialog = Gtk.MessageDialog(
+        modal=True, text=title,
+        message_type=Gtk.MessageType.QUESTION if ask else Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.OK_CANCEL if ask else Gtk.ButtonsType.CLOSE,
+    )
+    dialog.format_secondary_text(detail)
+    response = dialog.run()
+    dialog.destroy()
+    return response == Gtk.ResponseType.OK
+
+
+def open_linux_file(filename, env):
+    path = Path(filename)
+    if not path.is_absolute() or '..' in path.parts or HOME not in path.parents:
+        raise ValueError('Choose a local Linux application in your cloud PC home folder.')
+    with directory(path.parent) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            header = stream.read(64) if stat.S_ISREG(info.st_mode) else b''
+            if (info.st_uid != os.getuid() or info.st_mode & 0o7022 or info.st_nlink != 1
+                    or len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01'
+                    or header[16:18] not in (b'\x02\x00', b'\x03\x00')
+                    or header[18:20] != PROOT_ARTIFACTS[ARCH][2]
+                    or not any(header[24:32])):
+                raise ValueError('Choose a trusted Linux executable built for this cloud PC.')
+            appimage = header[8:11] == b'AI\x02'
+            if path.suffix.lower() == '.appimage' and not appimage:
+                raise ValueError('This file is not a supported type-2 AppImage.')
+            needs_permission = not info.st_mode & stat.S_IXUSR
+            if needs_permission:
+                if not file_launch_dialog(env, 'Run this Linux application?',
+                                          f'{path.name}\n\nOnly run software you trust.', ask=True):
+                    return 0
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if any(getattr(info, key) != getattr(current, key)
+                   for key in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')):
+                raise ValueError('The application changed before launch. Open it again.')
+            if needs_permission:
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode) | stat.S_IXUSR)
+    if appimage:
+        env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
+    os.execve(PROOT, [PROOT, '-r', '/', '-w', str(path.parent), str(path)], env)
+
+
 def interrupted(signum, frame):
     raise RuntimeError('interrupted')
 
@@ -1532,6 +1622,16 @@ def main():
     os.umask(0o077)
     env = environment()
     action, *args = sys.argv[1:]
+    if action == 'open-file' and len(args) == 1:
+        try:
+            return open_linux_file(args[0], env)
+        except (OSError, ValueError) as exc:
+            file_launch_dialog(env, 'Could not open the application',
+                               str(exc) if isinstance(exc, ValueError) else 'Check that the local file is readable and try again.')
+            return 1
+    if action == 'configure' and not args:
+        configure_file_launch(env)
+        action = 'refresh'
     if action == 'probe' and not args:
         return 0 if bounded([PROOT, '-r', '/', '-w', str(HOME), '/usr/bin/true'], env, 8) else 1
     if action == 'bottles-probe' and not args:
@@ -1598,16 +1698,11 @@ if __name__ == '__main__':
         sys.exit(1)
 '''
 
-# Byte-exact prior helper, before optional system launcher sources could be
-# skipped. Only this known generation may be upgraded; unknown edits fail closed.
-PREVIOUS_MANAGED_APP_RUNTIME = MANAGED_APP_RUNTIME.replace(
-    """                except (OSError, ValueError):
-                    # Optional system sources are not trusted when directory
-                    # validation fails. Skip them; never relax permissions.
-                    if personal:
-                        raise
-                    counts['unsupported'] += 1
-""", '', 1)
+# Only byte-exact known generations may be upgraded; unknown edits fail closed.
+PREVIOUS_MANAGED_APP_RUNTIME_SHA256 = {
+    'b6fede4b9cc222433e17cb26cece5bd12a4e13759b6f2ef095bc748ddf32b9b0',
+    'ea7375f5d0bb5416da0b11d4aa8fbac5dab2d453224ae880a27da6a01a3d4458',
+}
 
 
 def proot_installation_identity():
@@ -1660,7 +1755,7 @@ def install_chrome_launcher(user, meta):
     path = ROOT / 'managed-app-runtime.py'
     if path.exists() or path.is_symlink():
         installed = read_private(path)
-        if installed == PREVIOUS_MANAGED_APP_RUNTIME:
+        if hashlib.sha256(installed.encode()).hexdigest() in PREVIOUS_MANAGED_APP_RUNTIME_SHA256:
             replace_private(path, MANAGED_APP_RUNTIME, user.pw_gid)
         elif installed != MANAGED_APP_RUNTIME:
             raise Failure('app_runtime_conflict')
@@ -1699,7 +1794,7 @@ def install_chrome_launcher(user, meta):
             pass
         probe.wait(timeout=2)
     try:
-        command(['/usr/bin/python3', '-I', '-B', str(path), 'refresh'], **options)
+        command(['/usr/bin/python3', '-I', '-B', str(path), 'configure'], **options)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise Failure('app_launcher_refresh_failed')
 

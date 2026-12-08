@@ -31,6 +31,8 @@ prepare_native_tools() (
     command -v flatpak >/dev/null 2>&1 || set -- "$@" flatpak ca-certificates
     command -v gpg >/dev/null 2>&1 || set -- "$@" gpg
     command -v rclone >/dev/null 2>&1 || set -- "$@" rclone
+    command -v xdg-mime >/dev/null 2>&1 || set -- "$@" xdg-utils
+    command -v update-mime-database >/dev/null 2>&1 || set -- "$@" shared-mime-info
     command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 &&
         command -v ar >/dev/null 2>&1 || set -- "$@" build-essential
     command -v curl >/dev/null 2>&1 || set -- "$@" curl
@@ -114,8 +116,9 @@ prepare_native_tools() (
         command -v pipewire-pulse >/dev/null 2>&1 &&
         command -v wireplumber >/dev/null 2>&1 &&
         command -v pactl >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1 &&
-        command -v flatpak >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 &&
-        command -v rclone >/dev/null 2>&1 &&
+         command -v flatpak >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 &&
+         command -v rclone >/dev/null 2>&1 &&
+         command -v xdg-mime >/dev/null 2>&1 && command -v update-mime-database >/dev/null 2>&1 &&
         command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 &&
         command -v ar >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 &&
         command -v xz >/dev/null 2>&1 &&
