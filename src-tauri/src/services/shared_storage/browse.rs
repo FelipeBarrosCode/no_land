@@ -680,12 +680,18 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_helper_preparation_needs_connection_inputs_but_not_repository_secrets() {
+        use crate::models::app_state::{ExecutionBackend, ProvisionedServerState};
+
+        let instance_id = 9_999_981;
         let mut state = PersistedAppState::default();
         state.credentials.vast_api_key = "fixture-account".into();
+        let mut server = ProvisionedServerState::new(instance_id);
+        server.execution_backend = Some(ExecutionBackend::Kvm);
+        state.provisioned_servers.push(server);
         // No SSH identity: reject locally without a provider request, tool
         // installation, a state-file read or creating a repository key.
         let context = context(state);
-        let error = prepare_helper(&context, 9_999_981).await.unwrap_err();
+        let error = prepare_helper(&context, instance_id).await.unwrap_err();
         assert!(error.to_string().contains("SSH identity is unavailable"));
         assert!(context
             .state

@@ -140,6 +140,10 @@ test('Apple Silicon uses a fresh CI relay in packages and a pinned native develo
   assert.match(native, /NOLAND_DOCKER_MACOS_AARCH64_RELAY_SHA256/);
   const workflow = read('.github/workflows/_build.yml');
   assert.match(workflow, /name: Build native Apple Silicon Docker relay[\s\S]*?cargo build --locked[\s\S]*?--features docker-relay --bin noland-docker-relay/);
+  const relaySigning = workflow.split('name: Sign Apple Silicon Docker relay before packaging')[1]
+    .split('name: Build signed/notarized Tauri application')[0];
+  assert.match(relaySigning, /apple-codesign-retry\.mjs .*--sign[\s\S]*?--timestamp --options runtime "\$relay"/u);
+  assert.match(relaySigning, /codesign --verify --strict "\$relay"/u);
   const provisioning = read('src-tauri/src/services/docker_provisioning.rs');
   assert.ok(provisioning.indexOf('artifacts::read_desktop_relay().await?') <
     provisioning.indexOf('job.stage(ProvisionStage::PrepareContainer'));

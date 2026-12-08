@@ -16,6 +16,16 @@ pub struct Store {
     system_images: bool,
 }
 
+pub struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // On Unix a child can briefly retain the open file description between
+        // fork and exec. Unlock now rather than waiting for its copy to close.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 /// Resolves both directories together so a legacy application's private home is
 /// not silently replaced by an empty XDG store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,11 +172,11 @@ impl Store {
         }
         Ok(())
     }
-    pub fn lock(&self) -> Result<File> {
+    pub fn lock(&self) -> Result<StoreLock> {
         let f = private_file(&self.state.join("install.lock"))?;
         f.try_lock_exclusive()
             .context("Another runtime operation is active")?;
-        Ok(f)
+        Ok(StoreLock(f))
     }
     pub fn activation(&self) -> Result<Activation> {
         let mut activation: Activation = read_or_default(&self.data.join("activation.json"))?;
@@ -365,5 +375,25 @@ pub fn read_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> 
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_lock_releases_while_an_inherited_descriptor_is_open() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::from_paths(StorePaths::resolve(home.path(), None, None).unwrap());
+        store.init().unwrap();
+        let lock = store.lock().unwrap();
+        let inherited_descriptor = lock.0.try_clone().unwrap();
+        assert!(store.lock().is_err());
+        drop(lock);
+        let next_lock = store.lock().unwrap();
+        drop(inherited_descriptor);
+        assert!(store.lock().is_err());
+        drop(next_lock);
     }
 }
