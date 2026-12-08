@@ -3,7 +3,7 @@
     "externalBin": ["binaries/noland-net-helper", "binaries/noland-mic-sender"],
     "targets": ["nsis"],
     "resources": [
-      "../streaming-images/vast-docker/bundled/**/*",
+      "../streaming-images/vast-docker/bundled/*/*.gz",
       "binaries/wintun-*-pc-windows-msvc.dll",
       "binaries/wintun-LICENSE.txt",
       "binaries/ssh-[ax]*-pc-windows-msvc.exe",

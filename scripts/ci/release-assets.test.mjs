@@ -21,7 +21,8 @@ function fixture(t) {
     ['windows-x64', 'windows-x86_64', 'Noland Connect_0.1.18_x64-setup.exe'],
     ['windows-arm64', 'windows-aarch64', 'Noland Connect_0.1.18_arm64-setup.exe'],
   ]) {
-    const directory = join(root, 'release-assets', `tauri-${artifact}`);
+    const format = platform.startsWith('linux-') ? 'appimage' : platform.startsWith('darwin-') ? 'macos' : 'nsis';
+    const directory = join(root, 'release-assets', `tauri-${artifact}`, format);
     mkdirSync(directory, { recursive: true });
     const bundle = join(directory, name);
     // Opaque fixture bytes: never invoke installers, compilers or packagers.
@@ -58,6 +59,37 @@ test('curated release metadata contains signed updater assets for all six platfo
   }
   assert.ok(readdirSync(publish).includes('Noland.Connect_x64.app.tar.gz'));
   assert.ok(readdirSync(publish).includes('Noland.Connect_arm64.app.tar.gz'));
+});
+
+test('curation publishes desktop packages and ignores nested rental payloads and updater lookalikes', t => {
+  const { root, run } = fixture(t);
+  const inputs = [
+    ['tauri-linux-x64/deb/Noland Connect_0.1.18_amd64.deb', true],
+    ['tauri-linux-x64/rpm/Noland.Connect-0.1.18-1.x86_64.rpm', true],
+    ['tauri-linux-x64/arch/noland-connect-0.1.18-1-x86_64.pkg.tar.zst', true],
+    ['tauri-macos-x64/dmg/Noland Connect_0.1.18_x64.dmg', true],
+    ['tauri-macos-arm64/macos/Noland Connect_0.1.18_arm64.app.zip', true],
+    ['tauri-windows-x64/nsis/Noland Connect_0.1.18_x64-store-setup.exe', true],
+    ['tauri-linux-x64/appimage/Noland Connect.AppDir/usr/lib/noland-sunshine-x11-fixed.deb', false],
+    ['tauri-linux-x64/appimage/Noland Connect.AppDir/usr/lib/extra.AppImage', false],
+    ['tauri-macos-arm64/macos/Noland Connect.app/Contents/Resources/noland-sunshine-x11-fixed.deb', false],
+    ['tauri-macos-x64/macos/Noland Connect.app/Contents/Resources/noland-sunshine-x11-fixed.deb', false],
+    ['tauri-windows-x64/nsis/unpacked/extra_x64-setup.exe', false],
+  ];
+  for (const [path] of inputs) {
+    const parts = path.split('/');
+    const name = parts.pop();
+    const directory = join(root, 'release-assets', ...parts);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, name), 'fixture');
+  }
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const published = readdirSync(join(root, 'release-publish'));
+  for (const [path, expected] of inputs) {
+    const name = path.split('/').at(-1).replaceAll(' ', '.');
+    assert.equal(published.includes(name), expected, path);
+  }
 });
 
 for (const failure of ['missing bundle', 'missing signature', 'empty signature', 'ambiguous bundle']) {

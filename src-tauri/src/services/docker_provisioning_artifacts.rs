@@ -1,9 +1,11 @@
 //! Pinned rental artifacts and a platform-gated native desktop relay default.
 use std::{
     env,
+    io::Read,
     path::{Path, PathBuf},
 };
 
+use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
@@ -140,17 +142,9 @@ pub(super) async fn read_built_artifact(
                 arch.name()
             ))
         })?;
-    let directory = PathBuf::from(format!("linux-{}", arch.name()));
-    if let Some(root) = env::var_os("NOLAND_TAURI_RESOURCE_DIR") {
-        let path = PathBuf::from(root)
-            .join("_up_/streaming-images/vast-docker/bundled")
-            .join(&directory)
-            .join(filename);
-        match tokio::fs::metadata(&path).await {
-            Ok(_) => return read_verified(&path, pin, filename).await.map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(file_error("inspect", &path, filename, error)),
-        }
+    let directory = format!("linux-{}", arch.name());
+    if let Some(artifact) = read_packaged_artifact(&directory, filename, pin).await? {
+        return Ok(Some(artifact));
     }
     #[cfg(debug_assertions)]
     {
@@ -165,6 +159,25 @@ pub(super) async fn read_built_artifact(
         "The packaged Linux {} artifact {filename} is missing.",
         arch.name()
     )))
+}
+
+async fn read_packaged_artifact(
+    directory: &str,
+    filename: &str,
+    pin: &str,
+) -> AppResult<Option<Artifact>> {
+    let Some(root) = env::var_os("NOLAND_TAURI_RESOURCE_DIR") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(root)
+        .join("_up_/streaming-images/vast-docker/bundled")
+        .join(directory)
+        .join(format!("{filename}.gz"));
+    match tokio::fs::metadata(&path).await {
+        Ok(_) => read_artifact(&path, pin, filename, true).await.map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(file_error("inspect", &path, filename, error)),
+    }
 }
 
 /// Use the same release-built agent bundle shipped for VM installations.
@@ -273,19 +286,32 @@ fn read_agent_bundle(path: &Path) -> AppResult<Artifact> {
 }
 
 pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
-    if cfg!(target_os = "linux")
-        && env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT").is_none()
+    if env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT").is_none()
         && env::var_os("NOLAND_DESKTOP_RELAY_SHA256").is_none()
     {
-        let arch = if cfg!(target_arch = "aarch64") {
-            RentalArch::Aarch64
-        } else {
-            RentalArch::X86_64
-        };
-        if let Some(artifact) = read_built_artifact(arch, Kind::Relay.descriptor().filename).await?
-        {
-            validate_native_executable(&artifact.bytes)?;
-            return Ok(artifact);
+        if cfg!(target_os = "linux") {
+            let arch = if cfg!(target_arch = "aarch64") {
+                RentalArch::Aarch64
+            } else {
+                RentalArch::X86_64
+            };
+            if let Some(artifact) =
+                read_built_artifact(arch, Kind::Relay.descriptor().filename).await?
+            {
+                validate_native_executable(&artifact.bytes)?;
+                return Ok(artifact);
+            }
+        }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            if let Some(pin) = option_env!("NOLAND_DOCKER_MACOS_AARCH64_RELAY_SHA256") {
+                let artifact = read_packaged_artifact("macos-aarch64", "noland-docker-relay", pin)
+                    .await?
+                    .ok_or_else(|| {
+                        failure("The packaged Apple Silicon Docker relay is missing.".into())
+                    })?;
+                validate_native_executable(&artifact.bytes)?;
+                return Ok(artifact);
+            }
         }
     }
     let mut descriptor = Kind::Relay.descriptor();
@@ -300,8 +326,9 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
     }
     let artifact = read_descriptor(
         descriptor,
-        cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        cfg!(debug_assertions)
+            && (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                || cfg!(all(target_os = "macos", target_arch = "aarch64"))),
     )
     .await?;
     validate_native_executable(&artifact.bytes)?;
@@ -309,7 +336,7 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
 }
 
 pub(crate) fn desktop_turn_supported() -> bool {
-    // The CI Linux builds and Apple Silicon snapshot include the TURN adapter.
+    // The CI Linux and Apple Silicon builds include the TURN adapter.
     match (
         env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT"),
         env::var_os("NOLAND_DESKTOP_RELAY_SHA256"),
@@ -321,7 +348,9 @@ pub(crate) fn desktop_turn_supported() -> bool {
                 })
         }
         (None, None) => {
-            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && (cfg!(debug_assertions)
+                    || option_env!("NOLAND_DOCKER_MACOS_AARCH64_RELAY_SHA256").is_some()))
                 || (cfg!(all(target_os = "linux", target_arch = "x86_64"))
                     && option_env!("NOLAND_DOCKER_X86_64_CHECKSUMS").is_some())
                 || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
@@ -469,6 +498,10 @@ async fn read_descriptor(descriptor: Descriptor, allow_default: bool) -> AppResu
 }
 
 async fn read_verified(path: &Path, pin: &str, label: &str) -> AppResult<Artifact> {
+    read_artifact(path, pin, label, false).await
+}
+
+async fn read_artifact(path: &Path, pin: &str, label: &str, compressed: bool) -> AppResult<Artifact> {
     // Check before opening so an accidental FIFO/device selection is rejected.
     let metadata = tokio::fs::metadata(path)
         .await
@@ -502,6 +535,21 @@ async fn read_verified(path: &Path, pin: &str, label: &str) -> AppResult<Artifac
         .map_err(|error| file_error("read", path, label, error))?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_ARTIFACT_BYTES {
         return Err(invalid_size(path, label));
+    }
+    if compressed {
+        bytes = tokio::task::spawn_blocking(move || {
+            let mut decoded = Vec::new();
+            GzDecoder::new(bytes.as_slice())
+                .take(MAX_ARTIFACT_BYTES + 1)
+                .read_to_end(&mut decoded)?;
+            Ok::<_, std::io::Error>(decoded)
+        })
+        .await
+        .map_err(|error| AppError::Command(error.to_string()))?
+        .map_err(|error| file_error("decompress", path, label, error))?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+            return Err(invalid_size(path, label));
+        }
     }
     let digest = hex::encode(Sha256::digest(&bytes));
     if !digest.eq_ignore_ascii_case(pin) {

@@ -125,17 +125,27 @@ jobs:
           index=0
           while IFS= read -r package; do
             index=$((index + 1)); mkdir -p "artifact-scan-root/deb-$index"; dpkg-deb -x "$package" "artifact-scan-root/deb-$index"
-          done < <(find release-assets -type f -name '*.deb' -print)
+          done < <(find release-publish -maxdepth 1 -type f -name '*.deb' -print)
+          # The same two Sunshine packages ship inside every desktop installer.
+          # Scan their contents once, independently of the gzip transport.
+          docker_resources="artifact-scan-root/deb-1/usr/lib/Noland Connect/_up_/streaming-images/vast-docker/bundled"
+          sunshine_deb=$(mktemp)
+          trap 'rm -f "$sunshine_deb"' EXIT
+          for arch in x86_64 aarch64; do
+            gzip -dc "$docker_resources/linux-$arch/noland-sunshine-x11-fixed.deb.gz" > "$sunshine_deb"
+            mkdir -p "artifact-scan-root/sunshine-$arch"
+            dpkg-deb -x "$sunshine_deb" "artifact-scan-root/sunshine-$arch"
+          done
           while IFS= read -r archive; do
             index=$((index + 1)); mkdir -p "artifact-scan-root/mac-$index"; tar --warning=no-unknown-keyword -xzf "$archive" -C "artifact-scan-root/mac-$index"
-          done < <(find release-assets -type f -name '*.app.tar.gz' -print)
+          done < <(find release-publish -maxdepth 1 -type f -name '*.app.tar.gz' -print)
           while IFS= read -r appimage; do
             index=$((index + 1)); extract_dir="$PWD/artifact-scan-root/appimage-$index"; mkdir -p "$extract_dir"
             bash scripts/extract-appimage.sh "$appimage" "$extract_dir"
-          done < <(find release-assets -type f -name '*.AppImage' -print)
+          done < <(find release-publish -maxdepth 1 -type f -name '*.AppImage' -print)
           while IFS= read -r package; do
             index=$((index + 1)); mkdir -p "artifact-scan-root/arch-$index"; tar --zstd -xf "$package" -C "artifact-scan-root/arch-$index"
-          done < <(find release-assets -type f -name '*.pkg.tar.zst' -print)
+          done < <(find release-publish -maxdepth 1 -type f -name '*.pkg.tar.zst' -print)
       - name: Block high and critical packaged dependency findings
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

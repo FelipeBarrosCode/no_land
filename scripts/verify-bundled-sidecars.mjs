@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { verifyPackagedRemoteAgents } from './remote-agent-artifacts.mjs';
+import { verifyPackagedDockerResources } from './docker-bundle-resources.mjs';
 import { basename, dirname, join, normalize, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -61,12 +62,32 @@ function verifyMacBundles(targetTriple, bundleRoot) {
     verifyMacExecutableSmokeTests(mountedApp, targetTriple, label);
   });
 
+  if (requireDistributables) {
+    const macOutput = join(bundleRoot, 'macos');
+    for (const [suffix, command, args] of [
+      ['.app.tar.gz', 'tar', (file, dir) => ['-xzf', file, '-C', dir]],
+      ['.app.zip', 'ditto', (file, dir) => ['-x', '-k', file, dir]],
+    ]) {
+      const archive = findDesktopPackage(macOutput, suffix);
+      if (!archive) fail(`Missing ${suffix} desktop distributable under ${macOutput}`);
+      withExtractedTemp('mac-updater-resources-', (dir) => {
+        run(command, args(archive, dir));
+        verifyPackagedDockerResources(repoRoot, join(dir, `${productName}.app`, 'Contents', 'Resources'),
+          targetTriple, basename(archive));
+      });
+    }
+  }
+
   console.log(`Verified bundled macOS sidecars/runtime/resources for ${targetTriple}`);
 }
 
 function verifyLinuxBundles(targetTriple, bundleRoot) {
-  if (requireDistributables && !findFirstPath(bundleRoot, path => /\.(AppImage|deb|rpm)$/u.test(path))) {
-    fail(`Missing Linux distributable: an AppDir/build-tree helper alone cannot prove bundle inclusion under ${bundleRoot}`);
+  const appImage = findDesktopPackage(join(bundleRoot, 'appimage'), '.AppImage');
+  const deb = findDesktopPackage(join(bundleRoot, 'deb'), '.deb');
+  const rpm = findDesktopPackage(join(bundleRoot, 'rpm'), '.rpm');
+  const arch = findDesktopPackage(join(bundleRoot, 'arch'), '.pkg.tar.zst');
+  if (requireDistributables && (!appImage || !deb || !rpm || (targetTriple.startsWith('x86_64-') && !arch))) {
+    fail(`Missing required Linux desktop distributable under ${bundleRoot}`);
   }
   const appDir = findFirstPath(bundleRoot, (path) => path.endsWith('.AppDir'));
   if (appDir) {
@@ -74,7 +95,6 @@ function verifyLinuxBundles(targetTriple, bundleRoot) {
     verifyLinuxExecutableSmokeTests(appDir, targetTriple, 'linux AppDir');
   }
 
-  const appImage = findFirstPath(bundleRoot, (path) => path.endsWith('.AppImage'));
   if (appImage) {
     if (!isExecutableFile(appImage)) {
       fail(`AppImage is not executable: ${appImage}`);
@@ -96,7 +116,6 @@ function verifyLinuxBundles(targetTriple, bundleRoot) {
   }
 
   let verifiedNativePackage = false;
-  const deb = findFirstPath(bundleRoot, (path) => path.endsWith('.deb'));
   if (deb) {
     verifiedNativePackage = true;
     withExtractedTemp('linux-deb-', (extractRoot) => {
@@ -109,7 +128,6 @@ function verifyLinuxBundles(targetTriple, bundleRoot) {
     });
   }
 
-  const rpm = findFirstPath(bundleRoot, (path) => path.endsWith('.rpm'));
   if (rpm) {
     verifiedNativePackage = true;
     withExtractedTemp('linux-rpm-', (extractRoot) => {
@@ -121,11 +139,26 @@ function verifyLinuxBundles(targetTriple, bundleRoot) {
     });
   }
 
+  if (arch && requireDistributables) {
+    withExtractedTemp('linux-arch-', (extractRoot) => {
+      run('tar', ['--zstd', '-xf', arch, '-C', extractRoot]);
+      verifyPackagedDockerResources(repoRoot, join(extractRoot, 'usr', 'lib', productName), targetTriple, basename(arch));
+    });
+  }
+
   if (!appDir && !appImage && !verifiedNativePackage) {
     fail(`Could not locate any Linux bundle output under ${bundleRoot}`);
   }
 
   console.log(`Verified bundled Linux sidecars/runtime for ${targetTriple}`);
+}
+
+function findDesktopPackage(directory, suffix) {
+  if (!existsSync(directory)) return null;
+  const matches = readdirSync(directory, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith(suffix));
+  if (matches.length > 1) fail(`Multiple ${suffix} desktop distributables in ${directory}`);
+  return matches[0] ? join(directory, matches[0].name) : null;
 }
 
 function verifyWindowsBundles(targetTriple, bundleRoot) {
@@ -173,6 +206,9 @@ function verifyMacBundleTree(root, targetTriple, label) {
 
   verifyBundledMicReceiverSource(root, label);
   verifyBundledNetworkAgentSource(root, label);
+  if (requireDistributables) {
+    verifyPackagedDockerResources(repoRoot, join(root, 'Contents', 'Resources'), targetTriple, label);
+  }
 }
 
 function verifyBundleTree(root, targetTriple, label) {
@@ -181,6 +217,10 @@ function verifyBundleTree(root, targetTriple, label) {
   verifyRequiredRuntimeFiles(root, targetTriple, label);
   verifyBundledMicReceiverSource(root, label);
   verifyBundledNetworkAgentSource(root, label);
+  if (requireDistributables) {
+    const resourceDir = targetTriple.includes('windows') ? dirname(netHelper.appExecutable) : join(root, 'usr', 'lib', productName);
+    verifyPackagedDockerResources(repoRoot, resourceDir, targetTriple, label);
+  }
   return netHelper;
 }
 

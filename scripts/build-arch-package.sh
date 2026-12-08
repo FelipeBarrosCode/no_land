@@ -40,9 +40,10 @@ done
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bundle_dir=$(realpath "$bundle_dir")
-mapfile -d '' deb_packages < <(find "$bundle_dir" -type f -name '*.deb' -print0)
+shopt -s nullglob
+deb_packages=("$bundle_dir"/deb/*.deb)
 if [[ ${#deb_packages[@]} -ne 1 ]]; then
-  echo "Expected exactly one Debian package under $bundle_dir; found ${#deb_packages[@]}." >&2
+  echo "Expected exactly one desktop Debian package in $bundle_dir/deb; found ${#deb_packages[@]}." >&2
   exit 1
 fi
 
