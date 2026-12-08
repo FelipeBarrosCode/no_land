@@ -2,7 +2,7 @@
 name = "noland-net-helper"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MPL-2.0"
 description = "Privileged Noland-managed GotaTun tunnel runtime"
 
@@ -10,7 +10,8 @@ description = "Privileged Noland-managed GotaTun tunnel runtime"
 anyhow = "1.0"
 base64 = "0.22.1"
 fs2 = "0.4.3"
-gotatun = { version = "=0.7.1", default-features = false, features = ["device", "tun", "ring"] }
+# Pin the upstream x25519-dalek 3 upgrade until a release includes it.
+gotatun = { git = "https://github.com/mullvad/gotatun.git", rev = "ad9514b8a6950cc5cb0dd03c276fb6e27d728fb2", default-features = false, features = ["device", "tun", "ring"] }
 ipnetwork = "0.21.1"
 noland-network-contracts = { path = "../../../network-contracts" }
 serde = { version = "1.0", features = ["derive"] }

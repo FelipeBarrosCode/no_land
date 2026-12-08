@@ -118,7 +118,7 @@ impl RuntimeStatus {
     fn starting(args: &Args, config_fingerprint: String) -> Self {
         let identity = current_process_identity();
         Self {
-            engine: "gotatun-embedded-0.7.1".to_string(),
+            engine: "gotatun-embedded-0.10.3".to_string(),
             active: false,
             pid: identity.pid,
             process_start_ticks: identity.process_start_ticks,
@@ -902,7 +902,7 @@ async fn run_tunnel(args: &Args, status_path: &Path, config_fingerprint: &str) -
 
     let identity = current_process_identity();
     let mut status = RuntimeStatus {
-        engine: "gotatun-embedded-0.7.1".to_string(),
+        engine: "gotatun-embedded-0.10.3".to_string(),
         active: true,
         pid: identity.pid,
         process_start_ticks: identity.process_start_ticks,

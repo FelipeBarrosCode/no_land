@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "../../components/ui/Button";
 import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
-import { useLocalization, translate } from "../../lib/i18n";
+import { useLocalization, translate, translateSource } from "../../lib/i18n";
 import { useAppStore } from "../../store/appStore";
 import type {
   LaunchLibraryResponse,
@@ -150,7 +150,7 @@ export function LaunchLibraryModal({
           <p className="mt-2 text-sm text-[#91a9c4]">
             {instanceLabel} {translate("generated.92f7de766fa3c9cf")}
           </p>
-          {profileLabel ? <p className="mt-1 text-sm text-[#91a9c4]">Shared Storage: {profileLabel}</p> : null}
+          {profileLabel ? <p className="mt-1 text-sm text-[#91a9c4]">{translateSource("Shared Storage")}: {profileLabel}</p> : null}
         </div>
         <Button variant="ghost" onClick={onClose}>
           {translate("generated.7d9eb7acb13e2462")}
@@ -210,7 +210,7 @@ export function LaunchLibraryModal({
             ) : instanceLibrary.cloudCatalogState === "empty" ? (
               <p role="status" className="mb-4 border border-[#283252] bg-[#0d132b] p-4 text-sm text-[#a8bed6]">
                 {catalogReadOnly
-                  ? "No software entries were found in the authenticated Shared Storage catalog."
+                  ? translateSource("No software entries were found in the authenticated Shared Storage catalog.")
                   : instanceLibrary.items.length === 0
                     ? translate("generated.9592be79a0699345")
                     : CLOUD_CATALOG_EMPTY}
@@ -222,7 +222,7 @@ export function LaunchLibraryModal({
               </Button>
             ) : null}
             {docker && !pcAvailable && instanceLibrary.items.some((item) => item.launchable) ? (
-              <p role="status" className="mb-4 text-sm text-amber-200">Start and pair this Docker rental before launching software.</p>
+              <p role="status" className="mb-4 text-sm text-amber-200">{translateSource("Start and pair this Docker rental before launching software.")}</p>
             ) : null}
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {filteredItems.map((item) => {

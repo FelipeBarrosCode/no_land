@@ -393,7 +393,10 @@ async fn load_frozen(
     if frozen.docker {
         let params = if let Some(active) = &frozen.active {
             let key = frozen.master.as_ref().expect("cloud key");
-            Some(super::agent_handoff::catalog_browse_params(active, &hex::encode(key.0))?)
+            Some(super::agent_handoff::catalog_browse_params(
+                active,
+                &hex::encode(key.0),
+            )?)
         } else {
             None
         };

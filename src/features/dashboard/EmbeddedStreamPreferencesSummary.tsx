@@ -93,8 +93,8 @@ export function EmbeddedStreamPreferencesSummary({ preferences }: Props) {
             <dd className="text-right text-[#d7e6f7]">
               {row.value}
               <span className="ml-2 text-xs text-[#8fa7c6]">
-                ({translate(row.override != null
-                  ? "moonlight.effective.host" : "moonlight.shared.default")})
+                ({row.override != null
+                  ? translate("moonlight.effective.host") : translate("moonlight.shared.default")})
               </span>
             </dd>
           </div>
