@@ -105,7 +105,9 @@ fn versions(conn: &Connection) -> Vec<(i64, i64)> {
 fn schema_without_new_index(conn: &Connection) -> Vec<(String, String, String)> {
     conn.prepare(
         "SELECT type, name, sql FROM sqlite_master
-         WHERE name NOT LIKE 'sqlite_%' AND name<>?1 ORDER BY type, name",
+         WHERE name NOT LIKE 'sqlite_%'
+           AND name NOT IN (?1, 'idx_operations_recent', 'idx_operations_app_recent')
+         ORDER BY type, name",
     )
     .unwrap()
     .query_map([INDEX], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -171,8 +173,9 @@ fn v6_upgrade_adds_only_the_partial_index_and_receipt_and_is_idempotent() {
         assert_eq!(user_data(&conn), before_data);
         let current_versions = versions(&conn);
         assert_eq!(&current_versions[..6], before_versions);
-        assert_eq!(current_versions.len(), 7);
-        assert_eq!(current_versions[6].0, SCHEMA_VERSION);
+        assert_eq!(current_versions.len(), SCHEMA_VERSION as usize);
+        assert_eq!(current_versions[6].0, 7);
+        assert_eq!(current_versions.last().unwrap().0, SCHEMA_VERSION);
         let rootpage: i64 = conn
             .query_row(
                 "SELECT rootpage FROM sqlite_master WHERE name=?1",
@@ -297,7 +300,7 @@ fn v6_sql_remains_read_write_compatible_after_the_additive_upgrade() {
     assert_eq!(conn.execute(INVALIDATE, [app]).unwrap(), 1);
     assert_eq!(conn.execute(INVALIDATE, [app]).unwrap(), 0);
     assert!(index_exists(&conn));
-    assert_eq!(versions(&conn).last().unwrap().0, 7);
+    assert_eq!(versions(&conn).last().unwrap().0, SCHEMA_VERSION);
 }
 
 fn noop_update_work(conn: &Connection, app: &str) -> i32 {

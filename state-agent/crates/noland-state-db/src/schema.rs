@@ -369,3 +369,10 @@ CREATE TABLE IF NOT EXISTS operation_runtime (
     FOREIGN KEY(operation_id) REFERENCES operations(operation_id) ON DELETE CASCADE
 );
 "#;
+
+pub const MIGRATION_V8: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_operations_recent
+    ON operations(updated_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operations_app_recent
+    ON operations(app_id, updated_at DESC, created_at DESC);
+"#;

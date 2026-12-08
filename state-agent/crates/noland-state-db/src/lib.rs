@@ -14,7 +14,7 @@ pub use metadata_cache::CachedMetadata;
 pub use monitoring::OperationMonitoringSnapshot;
 pub use store::{DbContentionSnapshot, RestoredPathAssociationInput, StateDb};
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 #[cfg(test)]
 mod verification_index_tests;
