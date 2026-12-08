@@ -419,10 +419,10 @@ export function ServerPickerModal({
       <ModalBody className="px-5 py-4">
         {(pendingCountry || busy || marketSearching) && (
           <p
-            className="mb-4 text-[1.1rem] text-[#9ec4df]"
-            aria-live="polite"
-            aria-busy="true"
+            className="mb-4 flex items-center gap-2 text-[1.1rem] text-[#9ec4df]"
+            role="status"
           >
+            <span aria-hidden="true" className="h-5 w-5 shrink-0 rounded-full border-2 border-neon-cyan border-t-transparent motion-safe:animate-spin" />
             {marketSearching
               ? translate("generated.bbe907781f630060")
               : translate("generated.4a0663e7879751f8")}

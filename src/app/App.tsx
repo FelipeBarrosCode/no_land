@@ -12,7 +12,7 @@ import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ModalBody, ModalFrame } from "../components/ui/ModalFrame";
 import { SocialLinks } from "../components/ui/SocialLinks";
-import { FeedbackProgramEntry } from "../features/feedback/FeedbackProgramEntry";
+import { FeedbackStatusMonitor } from "../features/feedback/FeedbackProgramEntry";
 import { StreamWindowScreen } from "../features/moonlight/StreamWindowScreen";
 import { McpApprovals } from "../features/settings/McpApprovals";
 import { useMcpUiBridge } from "../lib/useMcpUiBridge";
@@ -1048,7 +1048,7 @@ export function App() {
 
       <CloudStorageActivity />
 
-      <FeedbackProgramEntry onboardingComplete={appState?.onboardingCompleted === true} />
+      <FeedbackStatusMonitor />
       <McpApprovals />
       <HashRouter>
         <Suspense fallback={<div role="status" aria-busy="true" className="flex min-h-dvh items-center justify-center">

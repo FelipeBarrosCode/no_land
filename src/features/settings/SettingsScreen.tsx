@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { FeedbackProgramEntry } from "../feedback/FeedbackProgramEntry";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { errorMessage } from "../../lib/errorMessage";
 import { platformUsernameError, platformPasswordError } from "../../lib/platformCredentials";
@@ -680,6 +681,7 @@ export function SettingsScreen({
           <p>{translate("generated.f4bd0220e25db120")}</p>
         </div>
       </div>
+      <FeedbackProgramEntry />
 
       <div className="mt-4 rounded-md border border-[#35506e] bg-[#0d1630]/80 p-4 text-[1.05rem] text-[#b4d7f4]">
         <h3 className="font-display text-[10px] uppercase tracking-[0.12em] text-neon-cyan">

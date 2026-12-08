@@ -171,6 +171,7 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   let resolveRental;
   let enrollment = 'required';
   let dockerPage = 1;
+  let searchingDocker = false;
   let pricedStorage = 100;
   let quoteRequest;
   let preferredCountry = 'GLOBAL';
@@ -201,7 +202,7 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
     '../feedback/feedbackStore': { useFeedbackStore: (select) => select({ status: { rentalEnrollment: enrollment } }) },
     '../feedback/useFeedbackSummaries': { useFeedbackSummaries: () => ({ summaries: {} }) },
     './useDockerTestOffers': {
-      useDockerTestOffers: () => ({ available: true, page: dockerPage, setPage: (next) => { dockerPage = next; }, refresh() {},
+      useDockerTestOffers: () => ({ available: true, loading: searchingDocker, page: dockerPage, setPage: (next) => { dockerPage = next; }, refresh() {},
         market: { ...market, page: dockerPage, hasNextPage: dockerPage === 1,
           offers: [{ hourlyMicrousd: 185_000, offer: candidate('docker', 41 + dockerPage) }] } }),
       useDockerStorageQuote: (request) => {
@@ -216,9 +217,9 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
       return new Promise((resolve) => { resolveRental = resolve; });
     } },
   }, { window: { addEventListener() {}, removeEventListener() {} } });
-  const render = () => {
+  const render = (searchingOffers = false) => {
     cursor = 0;
-    return ServerPickerModal({ open: true, offers: [candidate('kvm')],
+    return ServerPickerModal({ open: true, searchingOffers, offers: [candidate('kvm')],
       availableCountries: [{ code: 'IS', offerCount: 2 }, { code: 'US', offerCount: 0 }], offersPage: 1,
       serverPreferences: { dockerTemplateHash: 'template', storageGb: 100, geolocationCountryCode: preferredCountry }, busy: false,
       onManualLocationSave: async () => {}, onUpdateServerPreferences: async ({ geolocationCountryCode }) => { preferredCountry = geolocationCountryCode; selectedCountries.push(geolocationCountryCode); },
@@ -237,6 +238,10 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
     find(node.props.children, (child) => child?.type === 'span' && child.props.children === label));
   const review = 'generated.8187bebd12c29bf6';
   const approve = 'offers.rental.confirm';
+  const spinner = (tree) => find(tree, (node) => node?.type === 'span' &&
+    (node.props.className ?? '').includes('motion-safe:animate-spin'));
+  assert.ok(spinner(render(true)));
+  assert.equal(spinner(render()), undefined);
   assert.ok(badge(render(), 'runtime.kvm'));
   await new Promise(setImmediate);
   const dropdown = (tree) => find(tree, (node) => node?.type === 'dropdown');
@@ -255,6 +260,10 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   assert.deepEqual(calls, [{ key: 'vast:kvm:42:on-demand', disk: 100 }]);
 
   button(render(), 'runtime.docker').onClick();
+  searchingDocker = true;
+  assert.ok(spinner(render()));
+  searchingDocker = false;
+  assert.equal(spinner(render()), undefined);
   assert.ok(badge(render(), 'runtime.docker'));
   assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'BR'));
   assert.equal(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'IS'), undefined);
