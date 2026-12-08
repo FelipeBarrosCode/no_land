@@ -1,4 +1,5 @@
 """Private service recovery; no live accounts, services or remote mutations."""
+from contextlib import ExitStack
 import importlib.util
 from pathlib import Path
 import socket
@@ -103,14 +104,16 @@ class StaleSupervisorTests(unittest.TestCase):
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.bind(str(self.sockpath))
         self.addCleanup(self.socket.close)
-        self.enterContext(patch.object(startup, "ROOT", self.root))
-        self.enterContext(patch.object(startup, "Path", side_effect=lambda *p:
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch.object(startup, "ROOT", self.root))
+        patches.enter_context(patch.object(startup, "Path", side_effect=lambda *p:
             self.proc.joinpath(*p[1:]) if p[0] == "/proc" else Path(*p)))
-        self.enterContext(patch.object(startup, "read_private", side_effect=lambda p: p.read_text()))
-        self.enterContext(patch.object(startup, "session_env", return_value={}))
-        self.enterContext(patch.object(startup, "validate_privileged_paths"))
-        self.enterContext(patch.object(startup, "control_idle"))
-        self.command = self.enterContext(patch.object(startup, "command"))
+        patches.enter_context(patch.object(startup, "read_private", side_effect=lambda p: p.read_text()))
+        patches.enter_context(patch.object(startup, "session_env", return_value={}))
+        patches.enter_context(patch.object(startup, "validate_privileged_paths"))
+        patches.enter_context(patch.object(startup, "control_idle"))
+        self.command = patches.enter_context(patch.object(startup, "command"))
 
     def test_stale_socket_and_dead_pid_are_replaced(self):
         self.socket.close()

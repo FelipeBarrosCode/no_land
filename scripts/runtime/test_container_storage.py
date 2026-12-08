@@ -62,7 +62,9 @@ class ProvisionedDirectoryTests(unittest.TestCase):
             prefix = "import os\nos.setgroups=lambda _:None\nos.setgid=lambda _:None\nos.setuid=lambda _:None\n"
             return run([*args[:3], prefix + args[3], *args[4:]], **kwargs, capture_output=True)
 
-        self.enterContext(patch.object(installer.subprocess, "run", side_effect=as_current_user))
+        run_patch = patch.object(installer.subprocess, "run", side_effect=as_current_user)
+        run_patch.start()
+        self.addCleanup(run_patch.stop)
 
     def test_provisioning_creates_owned_games_and_reuses_existing_files(self):
         installer.ensure_games_directory(self.user)

@@ -1778,6 +1778,7 @@ mod offer_search_tests {
         let mut state = PersistedAppState::default();
         state.credentials.vast_api_key = "not-a-real-key".into();
         state.server_preferences.storage_gb = 30;
+        state.server_preferences.geolocation_country_code = "US".into();
         let template_hash = state.server_preferences.docker_template_hash.clone();
         let mut context = AppContext::new(config, store, state);
         context.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1796,9 +1797,9 @@ mod offer_search_tests {
                 &listener,
                 "200 OK",
                 r#"{"truncated":false,"offers":[
-                {"id":10,"machine_id":9,"disk_space":200,"dph_total":0.125},
-                {"id":11,"machine_id":20,"disk_space":200,"dph_total":0.25},
-                {"id":12,"machine_id":77,"disk_space":200,"dph_total":0.3125}
+                {"id":10,"machine_id":9,"disk_space":200,"dph_total":0.125,"geolocation":"US"},
+                {"id":11,"machine_id":20,"disk_space":200,"dph_total":0.25,"geolocation":"US"},
+                {"id":12,"machine_id":77,"disk_space":200,"dph_total":0.3125,"geolocation":"US"}
             ]}"#,
             )
             .await;
@@ -1806,7 +1807,7 @@ mod offer_search_tests {
             assert_eq!(request, "POST /api/v0/bundles/ HTTP/1.1");
             assert_eq!(market["limit"], 10_000);
             assert_eq!(market["allocated_storage"], 32);
-            assert_eq!(market["geolocation"], json!({"in": ["US"]}));
+            assert_eq!(market["geolocation"], json!({"in": ["US", "CA"]}));
             assert_eq!(market["compute_cap"], json!({"gte": 750}));
             assert_eq!(market["disk_space"], json!({"gte": 32}));
             assert_eq!(market["type"], "ondemand");
@@ -1814,14 +1815,16 @@ mod offer_search_tests {
             assert_eq!(market["machine_id"], json!({"gte": 1, "lte": tail}));
             assert!(market.get("vms_enabled").is_none());
 
-            let tail_offer =
-                json!({"id":14,"machine_id":tail.to_string(),"disk_space":200,"dph_total":0.5});
+            let tail_offer = json!({
+                "id":14,"machine_id":tail.to_string(),"disk_space":200,"dph_total":0.5,
+                "geolocation":"US",
+            });
             for (machine_filter, reply) in [
                 (
                     json!({"gte": 77, "lte": tail}),
                     json!({"limit":3,"truncated":false,"offers":[
-                        {"id":12,"machine_id":77,"disk_space":200,"dph_total":0.3125},
-                        {"id":13,"machine_id":77,"disk_space":200,"dph_total":0.375},
+                        {"id":12,"machine_id":77,"disk_space":200,"dph_total":0.3125,"geolocation":"US"},
+                        {"id":13,"machine_id":77,"disk_space":200,"dph_total":0.375,"geolocation":"US"},
                         tail_offer.clone(),
                     ]}),
                 ),
@@ -1845,8 +1848,8 @@ mod offer_search_tests {
                 &listener,
                 "200 OK",
                 r#"{"offers":[
-                {"id":99,"machine_id":9,"disk_space":200,"dph_total":0.0625},
-                {"id":10,"machine_id":9,"disk_space":200,"dph_total":0.1875}
+                {"id":99,"machine_id":9,"disk_space":200,"dph_total":0.0625,"geolocation":"US"},
+                {"id":10,"machine_id":9,"disk_space":200,"dph_total":0.1875,"geolocation":"US"}
             ]}"#,
             )
             .await;
@@ -1855,7 +1858,7 @@ mod offer_search_tests {
             assert_eq!(quote["machine_id"], json!({"eq": 9, "gte": 1, "lte": tail}));
             assert_eq!(quote["allocated_storage"], 175);
             assert_eq!(quote["order"], json!([["dph_total", "asc"]]));
-            assert_eq!(quote["geolocation"], market["geolocation"]);
+            assert_eq!(quote["geolocation"], json!({"in": ["US"]}));
             assert_eq!(quote["compute_cap"], market["compute_cap"]);
             assert_eq!(quote["disk_space"], market["disk_space"]);
             assert_eq!(quote["num_gpus"], json!({"eq": 1}));

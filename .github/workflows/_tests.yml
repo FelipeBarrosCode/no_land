@@ -2,6 +2,7 @@ name: Reusable full test suite
 
 on:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
