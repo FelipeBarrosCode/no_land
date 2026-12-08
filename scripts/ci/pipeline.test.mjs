@@ -22,7 +22,10 @@ test('package extraction tools are installed in each consuming job before filesy
   assert.ok(packages.indexOf('Install package extraction tools') < packages.indexOf('Extract scannable package filesystems'));
   assert.doesNotMatch(job(release, 'validation'), /Install package extraction tools/u);
   const build = job(workflow('_build'), 'build-unix');
-  assert.match(step(build, 'Install Linux build and package dependencies'), /apt-get install .*squashfs-tools/u);
+  const linuxInstall = step(build, 'Install Linux build and package dependencies');
+  assert.match(linuxInstall, /packages=\([\s\S]*?\bsquashfs-tools\b[\s\S]*?\)/u);
+  assert.match(linuxInstall, /apt-get .* install -y "\$\{packages\[@\]\}"/u);
+  assert.match(linuxInstall, /for attempt in 1 2 3; do[\s\S]*?APT::Update::Error-Mode=any update &&/u);
   assert.ok(build.indexOf('Install Linux build and package dependencies') < build.indexOf('Repair and re-sign portable AppImage metadata'));
 });
 
