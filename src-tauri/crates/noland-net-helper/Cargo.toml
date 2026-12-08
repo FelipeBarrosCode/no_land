@@ -2,7 +2,7 @@
 name = "noland-net-helper"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MPL-2.0"
 description = "Privileged Noland-managed GotaTun tunnel runtime"
 
@@ -10,7 +10,7 @@ description = "Privileged Noland-managed GotaTun tunnel runtime"
 anyhow = "1.0"
 base64 = "0.22.1"
 fs2 = "0.4.3"
-gotatun = { version = "=0.7.1", default-features = false, features = ["device", "tun", "ring"] }
+gotatun = { version = "=0.10.3", default-features = false, features = ["device", "tun", "ring"] }
 ipnetwork = "0.21.1"
 noland-network-contracts = { path = "../../../network-contracts" }
 serde = { version = "1.0", features = ["derive"] }
