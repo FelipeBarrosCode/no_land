@@ -122,6 +122,11 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
                     .as_ref()
                     .zip(audit.as_ref())
                     .map(|(companion, audit)| (companion.bytes.as_slice(), audit.bytes.as_slice()));
+                if !cfg!(debug_assertions) && binaries.is_none() {
+                    return Err(AppError::Provisioning(
+                        "The desktop installer is missing the bundled Docker runtime companion or PRoot audit binary.".into(),
+                    ));
+                }
                 let bytes = super::runtime_manager::docker_source_bundle(binaries)?;
                 Some(Artifact {
                     digest: hex::encode(Sha256::digest(&bytes)),
@@ -279,14 +284,14 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     })
     .await?;
     job.stage(ProvisionStage::StartSunshine, async {
-        let startup = desktop_command(&configuration, &edid, "start");
+        let startup = desktop_command(&configuration, &edid, "replace-start");
         run_scoped_step(
             &remote,
             &known_hosts,
             instance_id,
             "NOLAND_SUNSHINE_STARTUP_V1",
             &startup,
-            Duration::from_secs(115),
+            Duration::from_secs(230),
         )
         .await
     })
@@ -379,7 +384,8 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
 }
 
 fn desktop_command(configuration: &str, edid: &str, phase: &str) -> String {
-    format!("timeout --kill-after=3s 100s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
+    let timeout = if phase == "replace-start" { 215 } else { 100 };
+    format!("timeout --kill-after=3s {timeout}s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
 }
 
 struct RelayCleanup(Option<super::docker_stream_transport::RelaySession>);
@@ -622,6 +628,7 @@ async fn run_scoped_step(
             Some("replacement_required" | "incomplete_replacement" | "supervisor_shutdown_timeout") => Err(AppError::Provisioning("Replacing the previous managed display did not complete safely. Its configuration and pairing data are retained.".into())),
             Some("unsafe_runtime_path" | "incomplete_runtime" | "account_changed" | "account_exists" | "invalid_account") => Err(AppError::Provisioning("The managed desktop directory or account conflicts with existing state. Existing files and services were retained.".into())),
             Some("supervisor_unreachable" | "startup_busy" | "no_free_display") => Err(AppError::Provisioning("The managed desktop supervisor or display is unavailable. No existing desktop was stopped.".into())),
+            Some("stream_active") => Err(AppError::Provisioning("Stop the Sunshine session before provisioning a different display output. No existing desktop was stopped.".into())),
             Some("invalid_config" | "invalid_arguments" | "invalid_nonce") => Err(AppError::Provisioning("The shared Sunshine configuration could not be applied to the container.".into())),
             Some("invalid_scope") => Err(AppError::Provisioning("Docker setup could not confirm the container scope.".into())),
             Some("unavailable") => Err(AppError::Provisioning("Vast's NVIDIA runtime is not usable in this container. No VM driver repair or reboot was attempted.".into())),

@@ -168,10 +168,16 @@ pub(crate) struct DockerLegacyWorkspace {
 
 impl DockerLegacyWorkspace {
     pub(crate) fn from_catalog(record: &AgentCatalogAppRecord) -> Option<Self> {
-        let path = record.canonical_executable.as_deref()?;
+        Self::from_backup(
+            &record.app_id,
+            &record.display_name,
+            record.canonical_executable.as_deref()?,
+        )
+    }
+
+    pub(crate) fn from_backup(app_id: &str, name: &str, path: &str) -> Option<Self> {
         let (_, anchor) = path.rsplit_once("/noland-runtime/app-data/")?;
         let (source_id, tail) = anchor.split_once('/')?;
-        let name = record.display_name.as_str();
         if !path.starts_with('/')
             || uuid::Uuid::parse_str(source_id).ok()?.to_string() != source_id
             || noland_runtime_contracts::storage::validate_relative(tail).is_err()
@@ -185,7 +191,7 @@ impl DockerLegacyWorkspace {
         }
         Some(Self {
             name: name.into(),
-            archive_id: blake3::hash(record.app_id.as_bytes()).to_hex().to_string(),
+            archive_id: blake3::hash(app_id.as_bytes()).to_hex().to_string(),
             source_executable: path.into(),
         })
     }

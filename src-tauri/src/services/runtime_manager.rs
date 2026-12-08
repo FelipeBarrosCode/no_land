@@ -324,10 +324,11 @@ trap 'rm -rf -- "$work"' EXIT
 cat > "$work/source.tgz"
 printf '%s  %s\n' {digest} "$work/source.tgz" | sha256sum --check --status
 tar -xzf "$work/source.tgz" -C "$work"
-bash "$work/scripts/runtime/install-cloud-runtime.sh" {user} {digest}
+ NOLAND_REQUIRE_PREBUILT={require_prebuilt} bash "$work/scripts/runtime/install-cloud-runtime.sh" {user} {digest}
 "#,
         digest = quote(&digest),
-        user = quote(user)
+        user = quote(user),
+        require_prebuilt = u8::from(!cfg!(debug_assertions))
     );
     let command = format!(
         "{}sh -c {}",

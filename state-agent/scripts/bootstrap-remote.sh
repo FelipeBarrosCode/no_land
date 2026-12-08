@@ -91,6 +91,9 @@ if [[ -f "$PREBUILT/SHA256SUMS" ]]; then
   (cd "$PREBUILT" && sha256sum -c SHA256SUMS)
   install -m 0755 "$PREBUILT/noland-state-agent" "$BIN"
   export NOLAND_BPF_OBJECT="$PREBUILT/noland_observer.bpf.o"
+elif [[ ${NOLAND_REQUIRE_PREBUILT:-0} = 1 ]]; then
+  echo "Bundled state agent and eBPF object missing for $(uname -m)." >&2
+  exit 1
 else
 if ! command -v clang >/dev/null 2>&1 \
   || ! command -v cc >/dev/null 2>&1 \

@@ -431,6 +431,24 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                             serde_json::json!(error.to_string());
                 }
                 progress.detail_json["restored_all_manifest_files"] = serde_json::json!(restored_all_files);
+                if let Some(session) = agent.config.docker_session.as_ref() {
+                    // The verified restore roots distinguish a runtime archive from a
+                    // normal native install. Use this manifest, even for retained backups.
+                    let archive = crate::docker_upload::runtime_archive_path(
+                        session, &manifest_app.app_id, &manifest_app.display_name,
+                    );
+                    progress.detail_json["runtime_import"] = if restored_all_files
+                        && mode == RestoreMode::CompleteApplication
+                        && roots.xdg_data_home.as_ref() == Some(&archive)
+                    {
+                        serde_json::json!({
+                            "display_name": manifest_app.display_name,
+                            "source_executable": manifest_app.canonical_executable,
+                        })
+                    } else {
+                        serde_json::Value::Null
+                    };
+                }
                 Ok(())
             }
             .await;

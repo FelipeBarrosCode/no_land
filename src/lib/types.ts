@@ -537,6 +537,7 @@ export interface InstanceDisplayStatus {
   outputName: string | null;
   activeMode: DisplayModeSpec | null;
   selectedMode: DisplayModeSpec | null;
+  availableModes?: DisplayModeSpec[];
   xorgActive: boolean;
   sunshineActive: boolean;
   profileUpdateRequired: boolean;

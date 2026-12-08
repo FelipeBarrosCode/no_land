@@ -39,6 +39,7 @@ struct Observation {
     output_name: Option<String>,
     active_mode: Option<DisplayModeSpec>,
     selected_mode: Option<DisplayModeSpec>,
+    available_modes: Vec<DisplayModeSpec>,
     xorg_active: bool,
     sunshine_active: bool,
 }
@@ -209,9 +210,36 @@ async fn control_request(
                 drop(input);
                 Ok::<_, AppError>(())
             };
-            let (_, bytes, _) = tokio::try_join!(send, bounded_output(stdout), bounded_output(stderr))?;
+            // SSH can close its stdin early on a connection/authentication error.
+            // Collect the exit status before reporting that as a protocol failure.
+            let (sent, bytes, diagnostics) =
+                tokio::join!(send, bounded_output(stdout), bounded_output(stderr));
             let exit = child.wait().await.map_err(|_| invalid_report())?;
-            let report: Report = serde_json::from_slice(&bytes).map_err(|_| invalid_report())?;
+            if exit.code() == Some(255) {
+                let diagnostics = diagnostics?;
+                let diagnostic = String::from_utf8_lossy(&diagnostics);
+                let reason = if diagnostic.contains("Host key verification failed")
+                    || diagnostic.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+                {
+                    "The rental SSH host key could not be verified."
+                } else if diagnostic.contains("Permission denied") {
+                    "The rental rejected the managed SSH authentication."
+                } else {
+                    "The managed SSH connection closed before Docker control completed."
+                };
+                return Err(AppError::Provisioning(reason.into()));
+            }
+            sent?;
+            diagnostics?;
+            let bytes = bytes?;
+            let report: Report = serde_json::from_slice(&bytes).map_err(|error| {
+                AppError::Provisioning(format!(
+                    "Docker control returned an invalid JSON response (line {}, column {}, SSH exit {}).",
+                    error.line(),
+                    error.column(),
+                    exit.code().map_or_else(|| "signal".to_owned(), |code| code.to_string())
+                ))
+            })?;
             if report.nonce != nonce { return Err(invalid_report()); }
             if report.result != "ok" || !exit.success() {
                 let message = match report.result.as_str() {
@@ -282,7 +310,7 @@ pub(crate) async fn sunshine_settings(
 }
 
 fn display_status(
-    observation: Observation,
+    mut observation: Observation,
     profile: DisplayProfile,
     edid: &str,
 ) -> AppResult<InstanceDisplayStatus> {
@@ -310,6 +338,8 @@ fn display_status(
         .decode(edid)
         .map_err(|_| AppError::InvalidInput("Invalid desired EDID".into()))?;
     let desired_hash = hex::encode(Sha256::digest(bytes));
+    observation.available_modes.retain(|mode| mode.validate().is_ok());
+    observation.available_modes.dedup();
     Ok(InstanceDisplayStatus {
         desired_profile: profile,
         profile_update_required: desired_hash != observation.installed_profile_hash,
@@ -318,6 +348,7 @@ fn display_status(
         output_name: observation.output_name,
         active_mode: observation.active_mode,
         selected_mode: observation.selected_mode,
+        available_modes: Some(observation.available_modes),
         xorg_active: observation.xorg_active,
         sunshine_active: observation.sunshine_active,
     })
@@ -345,11 +376,7 @@ pub(crate) async fn apply(
 ) -> AppResult<ApplyDisplayModeResult> {
     mode.validate()
         .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-    if !profile.advertised_modes.contains(&mode) {
-        return Err(AppError::InvalidInput(
-            "The requested mode is not in the desired display profile".into(),
-        ));
-    }
+    // The pinned remote control checks Xorg's current mode list before applying.
     let (observation, key) = control(context, id, "apply", Some(mode), None).await?;
     let status = display_status(observation, profile, edid)?;
     context

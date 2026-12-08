@@ -245,7 +245,7 @@ pub(super) fn legacy_runtime_import_root(
     )))
 }
 
-pub(super) fn runtime_archive_path(
+pub(crate) fn runtime_archive_path(
     session: &LogicalSessionPaths,
     app_id: &AppId,
     name: &str,

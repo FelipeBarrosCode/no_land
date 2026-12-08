@@ -20,7 +20,7 @@ mod legacy_runtime;
 mod restore;
 #[cfg(target_os = "linux")]
 pub(crate) mod tracking;
-pub(crate) use restore::restore_roots;
+pub(crate) use restore::{restore_roots, runtime_archive_path};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod filesystem;

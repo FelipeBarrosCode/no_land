@@ -61,7 +61,7 @@ test('manual Linux retries select exactly two architectures and reuse matching a
   assert.match(unix, /needs\.remote-agents\.result == 'skipped' && inputs\.linux-retry-run-id != ''/u);
   assert.equal([...unix.matchAll(/run-id: \$\{\{ inputs\.linux-retry-run-id \|\| github\.run_id \}\}/gu)].length, 2);
   const verify = step(unix, 'Verify reused remote-agent source revision');
-  assert.match(verify, /git diff --quiet "\$agent_sha" HEAD -- state-agent network-agent network-contracts vm-cloud-mic-agent scripts\/ci\/build-remote-agents\.sh/u);
+  assert.match(verify, /git diff --quiet "\$agent_sha" HEAD -- state-agent network-agent network-contracts vm-cloud-mic-agent runtime-agent runtime-contracts runtime-images scripts\/ci\/build-remote-agents\.sh/u);
   assert.ok(unix.indexOf('Verify reused remote-agent source revision') < unix.indexOf('Install dependencies and stage managed tools'));
 });
 

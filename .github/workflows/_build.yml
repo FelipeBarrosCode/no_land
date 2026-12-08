@@ -60,6 +60,7 @@ jobs:
             state-agent
             network-agent
             vm-cloud-mic-agent
+            runtime-agent
       - name: Install agent build dependencies
         run: |
           sudo apt-get update
@@ -136,7 +137,7 @@ jobs:
           agent_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" --jq .head_sha)
           [[ "$agent_sha" =~ ^[0-9a-f]{40}$ ]]
           git fetch --no-tags --depth=1 origin "$agent_sha"
-          if ! git diff --quiet "$agent_sha" HEAD -- state-agent network-agent network-contracts vm-cloud-mic-agent scripts/ci/build-remote-agents.sh; then
+          if ! git diff --quiet "$agent_sha" HEAD -- state-agent network-agent network-contracts vm-cloud-mic-agent runtime-agent runtime-contracts runtime-images scripts/ci/build-remote-agents.sh; then
             echo 'Remote-agent sources differ from the artifact-producing run.' >&2
             exit 1
           fi

@@ -18,7 +18,7 @@ docker run --rm -i -e DEBIAN_FRONTEND=noninteractive \
   -v "$root:/source:ro" -v "$work:/work" \
   nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66 bash -se <<'BUILD'
 apt-get update
-apt-get install -y ca-certificates curl git dpkg-dev
+apt-get install -y ca-certificates curl git dpkg-dev patchelf
 mkdir /work/upstream
 git -C /work/upstream init
 git -C /work/upstream fetch --depth 1 https://github.com/LizardByte/Sunshine.git 14ffa6fdaa53f7b51512be2b3d24f3939695403c

@@ -823,7 +823,9 @@ def hardware(encoded_edid, requested_gpu):
             'edid': base64.b64encode(edid).decode(), 'modules': modules}
 
 
-def xorg_config(hw):
+def xorg_config(hw, output='DFP-0'):
+    if not re.fullmatch(r'DFP-[0-9]{1,2}', output):
+        raise Failure('invalid_display_output')
     return f'''Section "ServerFlags"
     Option "AutoAddDevices" "False"
     Option "AutoAddGPU" "False"
@@ -838,9 +840,9 @@ Section "Device"
     BusID "{hw['gpu_bus_id']}"
     Option "ProbeAllGpus" "False"
     Option "AllowEmptyInitialConfiguration" "True"
-    Option "ConnectedMonitor" "DFP-0"
-    Option "UseDisplayDevice" "DFP-0"
-    Option "CustomEDID" "DFP-0:{ROOT}/monitor.edid"
+    Option "ConnectedMonitor" "{output}"
+    Option "UseDisplayDevice" "{output}"
+    Option "CustomEDID" "{output}:{ROOT}/monitor.edid"
 EndSection
 Section "Screen"
     Identifier "Screen0"
@@ -852,6 +854,44 @@ Section "Screen"
     EndSubSection
 EndSection
 '''
+
+
+def configured_xorg_output(hw):
+    config = read_private(ROOT / 'xorg.conf')
+    match = re.search(r'^    Option "ConnectedMonitor" "(DFP-[0-9]{1,2})"$', config, re.M)
+    if not match or config != xorg_config(hw, match[1]):
+        raise Failure('configuration_changed')
+    return match[1]
+
+
+def higher_clock_output(log, current, required_mhz):
+    limits = {}
+    pattern = re.compile(
+        r'NVIDIA\(GPU-0\): (?:[^\r\n]* \()?(DFP-[0-9]{1,2})(?:\))?: '
+        r'(\d+(?:\.\d+)?) MHz maximum pixel clock$')
+    for line in log.splitlines():
+        match = pattern.search(line)
+        if match:
+            limits[match[1]] = float(match[2])
+    if current not in limits or limits[current] >= required_mhz:
+        return None
+    candidates = sorted(limits, key=lambda output: (-limits[output], int(output[4:])))
+    return candidates[0] if limits[candidates[0]] >= required_mhz else None
+
+
+def preferred_edid_timing(hw):
+    timing = base64.b64decode(hw['edid'])[54:72]
+    clock = int.from_bytes(timing[:2], 'little') * 10000
+    if not clock:
+        return None
+    width = timing[2] + ((timing[4] & 0xf0) << 4)
+    height = timing[5] + ((timing[7] & 0xf0) << 4)
+    htotal = width + timing[3] + ((timing[4] & 0x0f) << 8)
+    vtotal = height + timing[6] + ((timing[7] & 0x0f) << 8)
+    if not htotal or not vtotal or timing[17] & 0x80:
+        return None
+    return (dict(width=width, height=height, refreshMillihz=round(clock * 1000 / (htotal * vtotal))),
+            clock / 1000000)
 
 
 def install_xorg(hw, gid):
@@ -1010,7 +1050,7 @@ def provision(config, hw, replacement=False, plasma_migration=False):
               (expected + fixed_config(), config + fixed_config(blank_audio=True)) or
               read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
               read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
-              read_private(ROOT / 'xorg.conf') != xorg_config(hw) or
+              not configured_xorg_output(hw) or
               read_private(ROOT / 'monitor.edid', binary=True) != base64.b64decode(hw['edid']) or
               any(not (ROOT / 'modules' / name).is_symlink() or
                   os.readlink(ROOT / 'modules' / name) != target
@@ -1903,12 +1943,15 @@ def start(config, phase='start', encoded_edid='', requested_gpu=''):
         while time.monotonic() < deadline:
             try:
                 status = command(ctl + ['status'], **options).stdout.decode()
-                if (all(re.search(r'^' + name + r'\s+RUNNING\s', status, re.M)
-                        for name in ('xorg', 'desktop')) and healthy(meta)):
-                    control_restore_selection(user, meta)
-                    return 'started'
             except subprocess.CalledProcessError:
                 pass
+            else:
+                if (all(re.search(r'^' + name + r'\s+RUNNING\s', status, re.M)
+                        for name in ('xorg', 'desktop')) and healthy(meta)):
+                    if phase == 'replace-start':
+                        prefer_high_clock_output(user, meta, hw)
+                    control_restore_selection(user, meta)
+                    return 'started'
             time.sleep(.5)
         return 'session_not_ready'
 
@@ -1986,7 +2029,7 @@ def control_validate():
             read_private(ROOT / 'worker.py') != WORKER or
             read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
             read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
-            read_private(ROOT / 'xorg.conf') != xorg_config(hw) or
+            not configured_xorg_output(hw) or
             read_private(ROOT / 'monitor.edid', binary=True) != base64.b64decode(hw['edid']) or
             any(not (ROOT / 'modules' / name).is_symlink() or
                 os.readlink(ROOT / 'modules' / name) != target for name, target in hw['modules'].items())):
@@ -2214,16 +2257,70 @@ def control_matching(mode, candidates):
     return min(matches, key=lambda candidate: abs(candidate['refreshMillihz'] - mode['refreshMillihz']))
 
 
+def prefer_high_clock_output(user, meta, hw):
+    preferred = preferred_edid_timing(hw)
+    if preferred is None:
+        return
+    mode, clock = preferred
+    try:
+        control_matching(mode, control_modes(user, meta)[1])
+        return
+    except Failure as exc:
+        if str(exc) != 'mode_unavailable':
+            raise
+    current = configured_xorg_output(hw)
+    log = ROOT / 'control/Xorg.log'
+    fd = os.open(log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise Failure('unsafe_runtime_path')
+        stream.seek(max(info.st_size - 65536, 0))
+        candidate = higher_clock_output(stream.read(65536).decode('utf-8', errors='replace'), current, clock)
+    if candidate is None:
+        return
+    ctl, options, processes = control_supervisor(user, meta)
+    control_idle(user, meta, processes)
+
+    def stop_running():
+        _, _, processes = control_supervisor(user, meta)
+        for name in ('desktop', 'xorg'):
+            if processes[name]['statename'] not in ('STOPPED', 'EXITED', 'FATAL'):
+                command(ctl + ['stop', name], **options)
+
+    def start_and_wait():
+        for name in ('xorg', 'desktop'):
+            command(ctl + ['start', name], **options)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            _, _, processes = control_supervisor(user, meta)
+            if control_health(user, meta, processes) is not None:
+                return
+            time.sleep(.5)
+        raise Failure('session_not_ready')
+
+    xorg = ROOT / 'xorg.conf'
+    try:
+        stop_running()
+        replace_private(xorg, xorg_config(hw, candidate), user.pw_gid)
+        start_and_wait()
+        control_matching(mode, control_modes(user, meta)[1])
+    except (Failure, OSError, subprocess.SubprocessError):
+        stop_running()
+        replace_private(xorg, xorg_config(hw, current), user.pw_gid)
+        start_and_wait()
+
+
 def control_switch(user, meta, mode):
     output, available, _ = control_modes(user, meta)
     selected = control_matching(mode, available)
-    command(['xrandr', '--output', output, '--mode', f"{selected['width']}x{selected['height']}",
-             '--rate', f"{selected['refreshMillihz'] / 1000:.3f}"], **control_options(user, meta))
-    _, _, active = control_modes(user, meta)
     try:
+        command(['xrandr', '--output', output, '--mode', f"{selected['width']}x{selected['height']}",
+                 '--rate', f"{selected['refreshMillihz'] / 1000:.3f}"], **control_options(user, meta))
+        _, _, active = control_modes(user, meta)
         control_matching(mode, [active])
-    except Failure:
-        raise Failure('mode_apply_failed')
+    except (Failure, subprocess.CalledProcessError) as exc:
+        raise Failure('mode_apply_failed') from exc
 
 
 def control_restore_selection(user, meta):
@@ -2443,9 +2540,9 @@ def control_run(action, instance_id, mode):
                 raise Failure('session_not_ready')
         _, _, processes = control_supervisor(user, meta)
         xorg_active = processes['xorg']['statename'] == 'RUNNING'
-        output, active = None, None
+        output, available, active = None, [], None
         if xorg_active:
-            output, _, active = control_modes(user, meta)
+            output, available, active = control_modes(user, meta)
         sunshine_active = control_health(user, meta, processes) is not None
         if action != 'status' and not sunshine_active:
             raise Failure('session_not_ready')
@@ -2458,7 +2555,8 @@ def control_run(action, instance_id, mode):
                 'token': meta['token'], 'digest': meta['digest'], 'mode': mode}), user.pw_gid)
             selected = mode
         return dict(installedProfileHash=edid_hash, outputName=output, activeMode=active,
-                    selectedMode=selected, xorgActive=xorg_active, sunshineActive=sunshine_active)
+                    selectedMode=selected, availableModes=available, xorgActive=xorg_active,
+                    sunshineActive=sunshine_active)
 
 
 def control_main():

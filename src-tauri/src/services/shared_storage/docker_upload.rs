@@ -11,6 +11,7 @@ use crate::{
     models::app_state::{BackupPerformanceMode, SharedStorageObjectEntry},
     services::{
         app_context::{ActiveAgentOperation, AppContext},
+        launch_library::DockerLegacyWorkspace,
         remote_exec::RemoteExec,
     },
 };
@@ -580,6 +581,7 @@ pub(crate) async fn restore_bundles(
         }
         context.storage_catalog_epoch.load(Ordering::SeqCst)
     };
+    let mut registration_errors = Vec::new();
     for (app, bundle) in selections {
         let mut params = profile_credentials(context, profile_id).await?;
         params["app_id"] = json!(app);
@@ -614,7 +616,7 @@ pub(crate) async fn restore_bundles(
                     .await?;
                 agent_handoff::emit_operation_progress(context, rental, "restore", &id, &status);
                 match status["state"].as_str() {
-                    Some("COMPLETED") => return Ok(()),
+                    Some("COMPLETED") => return Ok(status),
                     Some("FAILED" | "INTERRUPTED" | "ROLLED_BACK") => {
                         return Err(AppError::Provisioning(
                             status["last_error"]
@@ -629,15 +631,88 @@ pub(crate) async fn restore_bundles(
             }
         })
         .await;
-        if !matches!(&outcome, Ok(Ok(()))) {
+        if !matches!(&outcome, Ok(Ok(_))) {
             let _ = agent
                 .call("CancelOperation", json!({"operation_id": id}))
                 .await;
         }
         context.clear_agent_operation(rental, &id).await;
-        outcome.map_err(|_| AppError::Timeout("Docker restore timed out".into()))??;
+        let status = outcome.map_err(|_| AppError::Timeout("Docker restore timed out".into()))??;
+        // Restore and Play already handles registration, including old completed
+        // restores. Download Games needs the same import without launching.
+        if profile_id.is_none() {
+            let registration = register_downloaded_workspace(
+                context, remote, rental, &app, &bundle, &status, epoch,
+            )
+            .await;
+            match registration {
+                Ok(()) => {}
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(error) => registration_errors.push(format!("{app}: {error}")),
+            }
+        }
+    }
+    if !registration_errors.is_empty() {
+        return Err(AppError::Provisioning(format!(
+            "Files were restored, but No Land Runtime could not register: {}",
+            registration_errors.join("; ")
+        )));
     }
     Ok("Selected backup bundles synced to the Docker desktop".into())
+}
+
+async fn register_downloaded_workspace(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    app: &str,
+    bundle: &str,
+    status: &Value,
+    epoch: u64,
+) -> AppResult<()> {
+    let details = &status["progress"]["detail_json"];
+    let workspace = match details.get("runtime_import") {
+        Some(Value::Null) => None,
+        Some(import) => {
+            if details["bundle_id"].as_str() != Some(bundle)
+                || status["app_id"].as_str() != Some(app)
+            {
+                return Err(AppError::State(
+                    "Runtime import belongs to a different restore".into(),
+                ));
+            }
+            let workspace = import["display_name"].as_str().and_then(|name| {
+                DockerLegacyWorkspace::from_backup(app, name, import["source_executable"].as_str()?)
+            });
+            Some(
+                workspace
+                    .ok_or_else(|| AppError::State("Invalid runtime import metadata".into()))?,
+            )
+        }
+        // Older agents don't include the manifest's import information. Their
+        // catalog only exposes the latest app identity; never guess for an older bundle.
+        None => launch_catalog_records(context, remote, rental)
+            .await
+            .unwrap_or_default()
+            .and_then(|records| {
+                records.into_iter().find(|record| {
+                    record.app_id == app
+                        && record.latest_complete_bundle_id.as_deref() == Some(bundle)
+                })
+            })
+            .and_then(|record| DockerLegacyWorkspace::from_catalog(&record)),
+    };
+    if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+        return Err(AppError::Cancelled);
+    }
+    if let Some(workspace) = workspace {
+        if !workspace.register(context, remote, rental).await? {
+            return Err(AppError::State(
+                "Restored runtime workspace was not found".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn start_or_resume_library_restore(

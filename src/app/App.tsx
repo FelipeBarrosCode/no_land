@@ -156,8 +156,15 @@ function RootRoute() {
       return;
     }
 
-    const interval = window.setInterval(() => {
-      void loadEmbeddedMoonlightStatus(embeddedMoonlightStatus.instanceId);
+    let checking = false;
+    const interval = window.setInterval(async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        await loadEmbeddedMoonlightStatus(embeddedMoonlightStatus.instanceId, { background: true });
+      } finally {
+        checking = false;
+      }
     }, 1000);
 
     return () => {

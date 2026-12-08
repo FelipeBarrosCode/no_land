@@ -19,6 +19,7 @@ import { DockerSunshineSettings } from "./DockerSunshineSettings";
 import { LOCALE_OPTIONS, translateSource, useLocalization, type LocalePreference, translate } from "../../lib/i18n";
 import { BudgetSettings } from "../spend/BudgetSettings";
 import {
+  getAppState,
   getInstanceConnectionStatus,
   moonlightGetDecoderSelectionSupport,
   repairInstanceConnection,
@@ -425,6 +426,26 @@ export function SettingsScreen({
     setTurnEnabled(cloudflareTurnSettings?.enabled ?? appState.cloudflareTurn.enabled);
   }, [appState.cloudflareTurn.enabled, cloudflareTurnSettings]);
 
+  const [connectionInventory, setConnectionInventory] = useState<{
+    source: PersistedAppState;
+    servers: PersistedAppState["provisionedServers"];
+  } | null>(null);
+  const connectionServers = connectionInventory?.source === appState
+    ? connectionInventory.servers
+    : appState.provisionedServers;
+
+  useEffect(() => {
+    if (section !== "connection") return;
+    let cancelled = false;
+    // A native or MCP launch can register a rental without refreshing the webview.
+    void getAppState().then((current) => {
+      if (!cancelled && current.credentials.vastApiKey === appState.credentials.vastApiKey) {
+        setConnectionInventory({ source: appState, servers: current.provisionedServers });
+      }
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [section, appState]);
+
   useEffect(() => {
     setConnectionStatuses({});
     setConnectionStatusReceivedAt({});
@@ -435,7 +456,7 @@ export function SettingsScreen({
     let cancelled = false;
     let inFlight = false;
     let initialLoad = true;
-    const dockerServers = appState.provisionedServers.filter(
+    const dockerServers = connectionServers.filter(
       (server) => server.executionBackend === "docker",
     );
     async function loadStatuses() {
@@ -443,7 +464,7 @@ export function SettingsScreen({
       // Age the displayed sample even if a previous IPC request is still pending.
       setConnectionStatusNow(performance.now());
       if (inFlight) return;
-      const servers = initialLoad ? appState.provisionedServers : dockerServers;
+      const servers = initialLoad ? connectionServers : dockerServers;
       if (servers.length === 0) return;
       inFlight = true;
       try {
@@ -497,7 +518,7 @@ export function SettingsScreen({
       if (timer !== undefined) window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [section, appState.provisionedServers, appState.credentials.vastApiKey]);
+  }, [section, connectionServers, appState.credentials.vastApiKey]);
 
   async function changeConnectionPreference(
     instanceId: number,
@@ -1460,10 +1481,10 @@ export function SettingsScreen({
           {translateSource("Choose the route each rental uses on its next connection. Changing the preference leaves the current stream running.")}
         </p>
         <div className="mt-4 grid gap-3">
-          {appState.provisionedServers.length === 0 ? (
+          {connectionServers.length === 0 ? (
             <p className="text-[1rem] text-[#8fb4d4]">{translate("generated.317c3454ab9a1050")}</p>
           ) : (
-            appState.provisionedServers.map((server) => {
+            connectionServers.map((server) => {
               const status = connectionStatuses[server.instanceId];
               if (server.executionBackend === "docker") {
                 const relay = status?.dockerRelay;
@@ -1649,7 +1670,7 @@ export function SettingsScreen({
         {connectionStatusError ? (
           <p className="mt-3 text-[1rem] text-[#ff9aae]">{connectionStatusError}</p>
         ) : null}
-        {appState.provisionedServers.some(
+        {connectionServers.some(
           (server) => server.executionBackend !== "docker"
             && !connectionStatuses[server.instanceId]?.manualTurnSwitchingEnabled,
         ) ? (

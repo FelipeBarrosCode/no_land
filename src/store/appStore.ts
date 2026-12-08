@@ -339,6 +339,7 @@ interface AppStore {
   ) => Promise<void>;
   loadEmbeddedMoonlightStatus: (
     instanceId: number,
+    options?: { background?: boolean },
   ) => Promise<EmbeddedMoonlightInstanceStatus | null>;
   prepareEmbeddedMoonlightPairing: (
     instanceId: number,
@@ -1767,7 +1768,14 @@ export const useAppStore = create<AppStore>((set, get) => {
         const rentedInstances = await enrichRentedInstancesWithEmbeddedStatus(
           await getRentedInstances(),
         );
-        set(background ? { rentedInstances, instancesStatus: "known" } : { rentedInstances, instancesStatus: "known", busy: false });
+        set((state) => ({
+          rentedInstances,
+          instancesStatus: "known",
+          ...(background ? {} : { busy: false }),
+          embeddedMoonlightStatus: rentedInstances.some(
+            (rental) => rental.instanceId === state.embeddedMoonlightStatus?.instanceId,
+          ) ? state.embeddedMoonlightStatus : null,
+        }));
       } catch (error) {
         set({ instancesStatus: "unavailable" });
         if (!background) {
@@ -2705,24 +2713,45 @@ export const useAppStore = create<AppStore>((set, get) => {
       );
     },
 
-    loadEmbeddedMoonlightStatus: async (instanceId) => {
+    loadEmbeddedMoonlightStatus: async (instanceId, options) => {
+      const refresh = async () => {
+        const embeddedMoonlightStatus = await getInstanceMoonlightPipelineStatus(instanceId);
+        set((state) => {
+          if (options?.background && state.embeddedMoonlightStatus?.instanceId !== instanceId) {
+            return state;
+          }
+          return {
+            embeddedMoonlightStatus,
+            rentedInstances: applyEmbeddedMoonlightStatusToInstances(
+              state.rentedInstances,
+              embeddedMoonlightStatus,
+            ),
+          };
+        });
+        return embeddedMoonlightStatus;
+      };
+      if (options?.background) {
+        if (get().embeddedMoonlightStatus?.instanceId !== instanceId) return null;
+        try {
+          return await refresh();
+        } catch (error) {
+          if (typeof error === "object" && error !== null && Reflect.get(error, "code") === "not_found") {
+            set((state) => ({
+              embeddedMoonlightStatus: state.embeddedMoonlightStatus?.instanceId === instanceId
+                ? null : state.embeddedMoonlightStatus,
+              error: state.error === mapError(error) ? null : state.error,
+            }));
+          }
+          return null;
+        }
+      }
       return await runInstanceTask(
         {
           key: "instance.moonlight.status",
           label: translate("generated.0358066e035e3c63"),
           detail: translate("generated.70ede56625b44c42"),
         },
-        async () => {
-          const embeddedMoonlightStatus = await getInstanceMoonlightPipelineStatus(instanceId);
-          set((state) => ({
-            embeddedMoonlightStatus,
-            rentedInstances: applyEmbeddedMoonlightStatusToInstances(
-              state.rentedInstances,
-              embeddedMoonlightStatus,
-            ),
-          }));
-          return embeddedMoonlightStatus;
-        },
+        refresh,
         null,
       );
     },
