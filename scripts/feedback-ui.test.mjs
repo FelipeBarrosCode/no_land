@@ -435,7 +435,7 @@ test('rental eligibility is a native v2 verdict, not inferred from active or pau
   assert.equal(model.canJoinFeedback(paused, publishedProgram()), false);
 });
 
-test('feedback settings open explicitly and the global monitor does not show an enrollment reminder', async () => {
+test('the feedback button opens explicitly and the global monitor does not show an enrollment reminder', async () => {
   const state = { status: notEnrolled(), refreshStatus: async () => {}, invalidate: () => {}, warning: null, setWarning: () => {} };
   const ProgramDialog = () => null;
   const events = { addEventListener: () => {}, removeEventListener: () => {} };

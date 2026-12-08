@@ -9,14 +9,14 @@ export function FeedbackProgramEntry() {
   const status = useFeedbackStore((s) => s.status);
   const pending = status.pendingControlAction !== null || status.enrollmentStatus === "pending" || status.receiptStatus === "pending";
   return (
-    <div className="mt-4 border-t border-[#3b4067] pt-4">
+    <>
       <Button variant="ghost" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
         {translate("feedback.program")}
         <span className="ml-2 text-xs normal-case">{pending ? translate("feedback.pending") :
           status.enabled ? translate("feedback.on") : translate("feedback.off")}</span>
       </Button>
       {open && <FeedbackProgramModal onClose={() => setOpen(false)} />}
-    </div>
+    </>
   );
 }
 

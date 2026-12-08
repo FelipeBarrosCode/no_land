@@ -16,6 +16,7 @@ import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import { SpriteIcon } from "../../components/ui/SpriteIcon";
 import { StatusPill } from "../../components/ui/StatusPill";
 import { SocialLinks } from "../../components/ui/SocialLinks";
+import { FeedbackProgramEntry } from "../feedback/FeedbackProgramEntry";
 import {
   VAST_BILLING_URL,
   VAST_API_KEY_URL,
@@ -482,6 +483,7 @@ export function DashboardScreen({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2">
+            <FeedbackProgramEntry />
             <SocialLinks />
             <Button
               variant={systemHealth?.ok === false ? "danger" : "secondary"}
