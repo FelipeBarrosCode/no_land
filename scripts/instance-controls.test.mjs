@@ -751,7 +751,7 @@ test('both quit paths use one native batch with a post-delete inventory check', 
   const coordinator = read('src-tauri/src/services/app_exit.rs');
   assert.match(coordinator, /destroy_rentals_and_quit\(&handle, Some\(generation\)\)\.await/);
   assert.match(coordinator, /destroy_rentals_and_quit\(&app, None\)\.await/);
-  assert.match(coordinator, /let rentals = list_for_quit\(&api\)\.await\?;[\s\S]*?for id in rentals[\s\S]*?reserve_destroy\(context\.inner\(\), id, true\)[\s\S]*?let remaining = list_for_quit\(&api\)\.await\?;[\s\S]*?if !remaining\.is_empty\(\)[\s\S]*?exit_state\.approve\(\)/);
+  assert.match(coordinator, /let rentals = list_for_quit\(&api\)\.await\?;[\s\S]*?for id in rentals[\s\S]*?reserve_destroy\(context\.inner\(\), id\)[\s\S]*?let remaining = list_for_quit\(&api\)\.await\?;[\s\S]*?if !remaining\.is_empty\(\)[\s\S]*?exit_state\.approve\(\)/);
 });
 
 test('Manage cloud PCs cancels the pending native quit and navigates without exiting', async () => {

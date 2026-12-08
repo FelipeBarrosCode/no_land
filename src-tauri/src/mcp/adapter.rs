@@ -411,7 +411,7 @@ impl Backend for DesktopBackend {
                 )
             }
             "instance_destroy" => pack(
-                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?, None)
+                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?)
                     .await,
             ),
             "instance_power" => {

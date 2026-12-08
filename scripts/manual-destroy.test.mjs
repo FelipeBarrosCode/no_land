@@ -9,15 +9,14 @@ const backupStart = lifecycle.indexOf('async fn maybe_run_backup_first(', destro
 const destroy = lifecycle.slice(destroyStart, backupStart);
 const pause = lifecycle.slice(lifecycle.indexOf('pub async fn pause_instance('), destroyStart);
 
-test('manual destruction defaults to skipping backup while retaining the guarded optional backup route', () => {
+test('confirmed destruction calls the provider without starting a backup or seal', () => {
   assert.ok(destroyStart > 0 && backupStart > destroyStart);
   assert.match(destroy, /vast\.destroy_instance\(instance_id\)\.await\?/);
-  assert.match(destroy, /if !action\.skip_backup \{\s*Self::maybe_run_backup_first\(context, instance_id\)\.await\?;/);
-  assert.doesNotMatch(destroy, /SharedStorageManager::|start_agent_(?:backup|seal)\(|seal_before_stop\(/);
+  assert.doesNotMatch(destroy, /maybe_run_backup_first\(|SharedStorageManager::|start_agent_(?:backup|seal)\(|seal_before_stop\(/);
   assert.doesNotMatch(destroy, /shared_storage\.settings|shared_storage_profiles/);
   assert.match(destroy, /action: DestroyActionGuard/);
-  assert.match(read('src-tauri/src/commands/mod.rs'), /skip_backup\.unwrap_or\(true\)/);
-  assert.match(read('src/store/appStore.ts'), /destroyInstance: async \(instanceId, skipBackup = true\)/);
+  assert.doesNotMatch(lifecycle, /skip_backup/);
+  assert.match(read('src/lib/backend.ts'), /"destroy_instance", \{ instanceId \}\)/);
   assert.match(destroy, /api_key\.trim\(\)\.is_empty\(\)/);
   assert.match(destroy, /provisioned_servers\.retain\(\|record\| record\.instance_id != instance_id\)/);
   assert.match(destroy, /if state\.credentials\.vast_api_key\.trim\(\) != api_key\.trim\(\) \{ return; \}/);

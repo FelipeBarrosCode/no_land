@@ -1042,7 +1042,7 @@ export function App() {
               : undefined
           }
           stopRequested={provisioningStopRequested}
-          onDestroyWithoutBackup={(id) => destroyInstance(id, true)}
+          onDestroyWithoutBackup={destroyInstance}
         />
       )}
 

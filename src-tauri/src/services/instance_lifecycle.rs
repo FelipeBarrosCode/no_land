@@ -100,12 +100,7 @@ impl LifecycleReservations {
         Ok(())
     }
 
-    fn reserve_destroy(
-        &mut self,
-        instance_id: u64,
-        provisioning_target: bool,
-        skip_backup: bool,
-    ) -> AppResult<()> {
+    fn reserve_destroy(&mut self, instance_id: u64) -> AppResult<()> {
         self.check_not_destroying(instance_id)?;
         if self
             .actions
@@ -114,11 +109,6 @@ impl LifecycleReservations {
             return Err(AppError::Command(
                 "Cloud deletion is in progress. Wait for it to finish before destroying this rental.".into(),
             ));
-        }
-        if !skip_backup
-            && (provisioning_target || self.actions.keys().any(|(id, _)| *id == instance_id))
-        {
-            return Err(AppError::Command("This instance has active work. Confirm Destroy without backup to interrupt it, or wait for it to finish.".into()));
         }
         self.destroying.insert(instance_id);
         Ok(())
@@ -135,22 +125,13 @@ mod reservation_tests {
         locks
             .reserve(42, "storage backup", ActionAccess::Exclusive)
             .unwrap();
-        assert!(locks.reserve_destroy(42, false, false).is_err());
-        assert!(locks.reserve_destroy(42, false, true).is_ok());
-        assert!(locks.reserve_destroy(42, false, true).is_err());
+        assert!(locks.reserve_destroy(42).is_ok());
+        assert!(locks.reserve_destroy(42).is_err());
         locks.actions.remove(&(42, ActionAccess::Exclusive));
         assert!(locks.check_not_destroying(42).is_err());
         assert!(locks.check_not_destroying(43).is_ok());
         locks.destroying.remove(&42);
         assert!(locks.check_not_destroying(42).is_ok());
-    }
-
-    #[test]
-    fn provisioning_protects_its_exact_target_but_not_another_rental() {
-        let mut locks = LifecycleReservations::default();
-        assert!(locks.reserve_destroy(42, true, false).is_err());
-        assert!(locks.reserve_destroy(43, false, false).is_ok());
-        assert!(locks.reserve_destroy(42, true, true).is_ok());
     }
 
     #[test]
@@ -167,7 +148,7 @@ mod reservation_tests {
                     .reserve(42, "backup", ActionAccess::Exclusive)
                     .is_err());
                 assert!(locks.reserve(42, "duplicate", compatible).is_err());
-                assert!(locks.reserve_destroy(42, false, true).is_err());
+            assert!(locks.reserve_destroy(42).is_err());
                 locks.actions.remove(&(42, compatible));
                 assert!(locks
                     .reserve(42, "backup", ActionAccess::Exclusive)
@@ -216,7 +197,6 @@ fn get_lifecycle_actions() -> &'static std::sync::Mutex<LifecycleReservations> {
 
 pub(crate) struct DestroyActionGuard {
     instance_id: u64,
-    skip_backup: bool,
 }
 
 impl Drop for DestroyActionGuard {
@@ -784,7 +764,6 @@ impl InstanceLifecycleService {
     pub(crate) async fn reserve_destroy(
         context: &AppContext,
         instance_id: u64,
-        skip_backup: bool,
     ) -> AppResult<DestroyActionGuard> {
         if instance_id == 0 {
             return Err(AppError::InvalidInput(
@@ -797,11 +776,8 @@ impl InstanceLifecycleService {
         get_lifecycle_actions()
             .lock()
             .map_err(|_| AppError::State("Instance action lock is unavailable".into()))?
-            .reserve_destroy(instance_id, same_target, skip_backup)?;
-        let reservation = DestroyActionGuard {
-            instance_id,
-            skip_backup,
-        };
+            .reserve_destroy(instance_id)?;
+        let reservation = DestroyActionGuard { instance_id };
         if same_target {
             context.cancel_requested.store(true, Ordering::SeqCst);
             // Do not immediately restart the stopped setup or start a queued rental.
@@ -840,10 +816,6 @@ impl InstanceLifecycleService {
         .await;
 
         let result = async {
-            if !action.skip_backup {
-                Self::maybe_run_backup_first(context, instance_id).await?;
-            }
-
             let state = context.load_state().await;
             let wireguard_config_path = state.provisioned_servers.iter()
                 .find(|record| record.instance_id == instance_id)

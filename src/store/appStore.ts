@@ -354,7 +354,7 @@ interface AppStore {
   ) => Promise<void>;
   rebootInstanceServices: (instanceId: number) => Promise<string | null>;
   destroyingInstanceId: number | null;
-  destroyInstance: (instanceId: number, skipBackup?: boolean) => Promise<void>;
+  destroyInstance: (instanceId: number) => Promise<void>;
 
   micConfig: InstanceMicConfig | null;
   micStatus: InstanceMicRuntimeStatus | null;
@@ -2796,7 +2796,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
 
-    destroyInstance: async (instanceId, skipBackup = true) => {
+    destroyInstance: async (instanceId) => {
       if (get().destroyingInstanceId !== null) {
         throw new Error("A rental destruction is already in progress.");
       }
@@ -2804,7 +2804,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       // operation remains responsible for publishing its own terminal state.
       set({ destroyingInstanceId: instanceId, error: null });
       try {
-        await destroyInstance(instanceId, skipBackup);
+        await destroyInstance(instanceId);
         const appState = await getAppState().catch(() => null);
         set((state) => ({
           ...(appState ? { appState } : {}),
