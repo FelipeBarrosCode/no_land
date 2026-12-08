@@ -1020,7 +1020,9 @@ async fn upload(
             .hosted
             .as_ref()
             .filter(|_| parent_path.as_ref() == Some(&file.source));
-        if parent_payload.is_some_and(|title| title.build() != summary.file_hash) {
+        if parent_payload
+            .is_some_and(|title| summary.file_hash.strip_prefix("blake3:") != Some(title.build()))
+        {
             return Err(StateError::Integrity(
                 "Dolphin AppImage does not match its registered BLAKE3 build hash".into(),
             ));

@@ -1048,11 +1048,11 @@ export function SettingsScreen({
               </SettingHelp>
               {decoderSelectionSupported !== true && (
                 <SettingHelp>
-                  {translate(decoderSupportError
-                    ? "moonlight.shared.decoderSupportError"
+                  {decoderSupportError
+                    ? translate("moonlight.shared.decoderSupportError")
                     : decoderSelectionSupported === null
-                      ? "moonlight.shared.decoderSupportChecking"
-                      : "moonlight.shared.decoderUnsupported")}
+                      ? translate("moonlight.shared.decoderSupportChecking")
+                      : translate("moonlight.shared.decoderUnsupported")}
                   {decoderSupportError && ` ${decoderSupportError}`}
                 </SettingHelp>
               )}

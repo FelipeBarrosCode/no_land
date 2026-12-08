@@ -5733,7 +5733,8 @@ pub async fn destroy_instance(
     moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
 ) -> Result<(), FrontendError> {
-    let reservation = InstanceLifecycleService::reserve_destroy(context.inner(), instance_id).await?;
+    let reservation =
+        InstanceLifecycleService::reserve_destroy(context.inner(), instance_id).await?;
     teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
 
     InstanceLifecycleService::destroy_instance(context.inner(), reservation, None)

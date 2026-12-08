@@ -981,8 +981,8 @@ export function App() {
                 ? `${restore.displayName}: ${restore.error}`
                 : `${restore.displayName} is restored and ready to launch.`}</p>
               <div className="mt-2 flex gap-4 text-sm">
-                {!restore.error && <button type="button" className="text-neon-lime" onClick={() => void launchRestoredSoftware(key)}>Launch</button>}
-                <button type="button" className="text-[#a8bed6]" onClick={() => dismissLibraryRestore(key)}>Dismiss</button>
+                {!restore.error && <button type="button" className="text-neon-lime" onClick={() => void launchRestoredSoftware(key)}>{translateSource("Launch")}</button>}
+                <button type="button" className="text-[#a8bed6]" onClick={() => dismissLibraryRestore(key)}>{translateSource("Dismiss")}</button>
               </div>
             </div>
           ))}

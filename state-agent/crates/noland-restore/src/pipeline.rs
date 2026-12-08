@@ -85,8 +85,7 @@ const DURABILITY_QUEUE_BYTES: u64 = MAX_UNPUBLISHED_FILES as u64 * 4096;
 fn durability_workers(verification_workers: usize) -> usize {
     verification_workers
         .saturating_add(verification_workers / 2)
-        .min(PUBLICATION_BATCH)
-        .max(1)
+        .clamp(1, PUBLICATION_BATCH)
 }
 const ASSEMBLY_WORKING_BYTES: u64 = FASTCDC_MAX
     + WORKER_STACK_BYTES

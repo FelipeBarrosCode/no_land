@@ -637,7 +637,8 @@ pub(crate) async fn restore_bundles(
                 .await;
         }
         context.clear_agent_operation(rental, &id).await;
-        let status = outcome.map_err(|_| AppError::Timeout("Docker restore timed out".into()))??;
+        let status =
+            outcome.map_err(|_| AppError::Timeout("Docker restore timed out".into()))??;
         // Restore and Play already handles registration, including old completed
         // restores. Download Games needs the same import without launching.
         if profile_id.is_none() {

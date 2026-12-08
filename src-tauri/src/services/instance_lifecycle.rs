@@ -148,7 +148,7 @@ mod reservation_tests {
                     .reserve(42, "backup", ActionAccess::Exclusive)
                     .is_err());
                 assert!(locks.reserve(42, "duplicate", compatible).is_err());
-            assert!(locks.reserve_destroy(42).is_err());
+                assert!(locks.reserve_destroy(42).is_err());
                 locks.actions.remove(&(42, compatible));
                 assert!(locks
                     .reserve(42, "backup", ActionAccess::Exclusive)

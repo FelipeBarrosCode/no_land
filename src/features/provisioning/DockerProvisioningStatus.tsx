@@ -54,6 +54,13 @@ const stageStatusLabels = {
   pending: "provisioning.docker.stagePending",
 };
 
+function provisioningStageStatus(completed: boolean, current: boolean, failed: boolean, stopped: boolean) {
+  if (completed) return "completed";
+  if (!current) return "pending";
+  if (failed) return "failed";
+  return stopped ? "stopped" : "current";
+}
+
 export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { ownedInstanceId?: string; checkViaSsh: boolean }) {
   const [dismissed, setDismissed] = useState(false);
   const [startedAt] = useState(() => Date.now());
@@ -132,7 +139,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
           {dismissed && <Button variant="ghost" onClick={() => setDismissed(false)}>{translate("provisioning.reopen")}</Button>}
         </div>}
         {instanceId && <p>{translate("generated.3ea36adcd1e02c94")} {instanceId}</p>}
-        {job?.rentalArchitecture && <p>{translateSource("Rental CPU architecture")}: {isArm ? "ARM64" : "x86-64"}</p>}
+        {job?.rentalArchitecture && <p>{translateSource("Rental CPU architecture")}: {isArm ? translateSource("ARM64") : translateSource("x86-64")}</p>}
         {allocating && <p role="status">{translate("provisioning.docker.allocating")}</p>}
         {instanceId && !job && !error && <p role="status">{translateSource("Loading saved provisioning status…")}</p>}
         {!instanceId && !allocating && !allocationFailure && <p>{translateSource("Choose an owned Docker rental to view its provisioning status.")}</p>}
@@ -148,9 +155,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
             </div>
             <ol aria-label={translate("provisioning.docker.stages")} className="space-y-2" aria-live="polite">
               {applicableStages.map((name) => {
-                const status = completed.has(name) ? "completed"
-                  : job.stage === name ? (job.status === "failed" ? "failed" : stopped ? "stopped" : "current")
-                  : "pending";
+                const status = provisioningStageStatus(completed.has(name), job.stage === name, job.status === "failed", stopped);
                 return (
                   <li key={name} aria-current={status === "current" || status === "failed" ? "step" : undefined}
                     data-stage={name} data-status={status}

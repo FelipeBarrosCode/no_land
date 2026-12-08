@@ -338,7 +338,9 @@ fn display_status(
         .decode(edid)
         .map_err(|_| AppError::InvalidInput("Invalid desired EDID".into()))?;
     let desired_hash = hex::encode(Sha256::digest(bytes));
-    observation.available_modes.retain(|mode| mode.validate().is_ok());
+    observation
+        .available_modes
+        .retain(|mode| mode.validate().is_ok());
     observation.available_modes.dedup();
     Ok(InstanceDisplayStatus {
         desired_profile: profile,

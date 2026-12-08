@@ -71,7 +71,7 @@ test('desktop MCP diagnostics stay within the read-only instance grant', {
 test('verified deletion progress strings and placeholders exist in every locale', () => {
   const english = JSON.parse(read('src/locales/en-US.json'));
   const keys = Object.keys(english).filter(key => /^storage\.delete\.(progress|quotaNote|lastProgress|phase\.)/u.test(key));
-  assert.equal(keys.length, 10);
+  assert.equal(keys.length, 13);
   for (const name of readdirSync(new URL('../src/locales/', import.meta.url)).filter(name => name.endsWith('.json'))) {
     const locale = JSON.parse(read(`src/locales/${name}`));
     for (const key of keys) {

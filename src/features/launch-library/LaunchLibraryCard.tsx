@@ -1,4 +1,4 @@
-import { translate } from "../../lib/i18n";
+import { translate, translateSource } from "../../lib/i18n";
 import { useEffect, useState } from "react";
 import clsx from "clsx";
 import { SpriteIcon } from "../../components/ui/SpriteIcon";
@@ -209,16 +209,16 @@ export function SoftwareLaunchCard({
 
       <div className="flex flex-1 flex-col p-4">
         <div className="flex flex-wrap gap-2">
-          {item.installed ? <Badge>{"Detected on this PC"}</Badge> : null}
+          {item.installed ? <Badge>{translateSource("Detected on this PC")}</Badge> : null}
           {item.inSharedStorage ? <Badge>{translate("generated.9644abb4fc9584d2")}</Badge> : null}
-          {needsRestore ? <Badge tone="amber">{restoring ? "Restoring…" : "Needs restore"}</Badge> : null}
+          {needsRestore ? <Badge tone="amber">{restoring ? translateSource("Restoring…") : translateSource("Needs restore")}</Badge> : null}
         </div>
 
         <h3 className="mt-4 font-display text-base text-white">{item.displayName}</h3>
         <p className="mt-2 text-xs uppercase tracking-wider text-[#7890ae]">
           {item.launchMethod && item.launchMethod !== "unavailable"
             ? item.launchMethod
-            : item.inSharedStorage ? "Shared Storage catalog" : "Detected software"}
+            : item.inSharedStorage ? translateSource("Shared Storage catalog") : translateSource("Detected software")}
         </p>
 
         {item.sourceLabels.length > 0 ? (
