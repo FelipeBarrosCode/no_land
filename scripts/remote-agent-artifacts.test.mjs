@@ -105,8 +105,32 @@ test('remote bootstrap expands resources before checking or installing agents', 
   const script = readFileSync(new URL('../state-agent/scripts/bootstrap-remote.sh', import.meta.url), 'utf8');
   const unpack = script.indexOf('tar --no-same-owner --no-same-permissions -xzf "$PREBUILT/agents.tar.gz"');
   const verify = script.indexOf('sha256sum -c SHA256SUMS');
+  const compatibility = script.indexOf('check_prebuilt_compatibility "$ARCH"');
   const install = script.indexOf('install -m 0755 "$PREBUILT/noland-state-agent"');
-  assert.ok(unpack >= 0 && verify > unpack && install > verify);
+  assert.ok(unpack >= 0 && verify > unpack && compatibility > verify && install > compatibility);
+});
+
+test('VM bootstrap rejects a correctly checksummed bundle that requires newer glibc', (t) => {
+  const dir = join(fixture(t), 'prebuilt', 'x86_64');
+  const bootstrap = readFileSync(new URL('../state-agent/scripts/bootstrap-remote.sh', import.meta.url), 'utf8');
+  const compatibility = bootstrap.match(/^check_prebuilt_compatibility\(\) \{[\s\S]*?^\}/mu)?.[0];
+  assert.ok(compatibility);
+  const loader = join(dir, 'fixture-loader');
+  writeFileSync(loader, `#!/bin/sh
+[ "$1" = --list ] || exit 2
+if [ "$2" = "$PREBUILT/$REJECT_BINARY" ]; then
+  echo "version GLIBC_2.39 not found" >&2
+  exit 1
+fi
+`, { mode: 0o700 });
+  const script = `getconf() { printf '%s\\n' 'glibc 2.35'; }\n${compatibility.replace(/loader=\/[^ ;]+/gu, 'loader="$FAKE_LOADER"')}\ncheck_prebuilt_compatibility "$1"`;
+  for (const arch of ['x86_64', 'aarch64']) {
+    const env = { ...process.env, PREBUILT: dir, FAKE_LOADER: loader };
+    execFileSync('bash', ['-c', script, 'compatibility', arch], { env });
+    assert.throws(() => execFileSync('bash', ['-c', script, 'compatibility', arch], {
+      env: { ...env, REJECT_BINARY: 'noland-state-agent' },
+    }), /noland-state-agent is incompatible[\s\S]*glibc 2\.35[\s\S]*GLIBC_2\.39 not found/u);
+  }
 });
 
 test('remote archive extraction strips writable build-machine permissions', (t) => {

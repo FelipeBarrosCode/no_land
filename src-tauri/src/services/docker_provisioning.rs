@@ -483,7 +483,15 @@ async fn wait_for_ssh(
         job.check_boundary().await?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let id = job.instance_id;
-        let line = format!("if {{ [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }} && {{ [ -z \"${{CONTAINER_ID:-}}\" ] || [ \"$CONTAINER_ID\" = '{id}' ]; }}; then printf 'NOLAND_SSH_READY {nonce} %s %s\\n' \"$(uname -m)\" \"$(dpkg --print-architecture)\"; fi");
+        let line = format!(
+            r#"if {{ [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }} && {{ [ -z "${{CONTAINER_ID:-}}" ] || [ "$CONTAINER_ID" = '{id}' ]; }}; then
+  distro=$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  version=$(sed -n 's/^VERSION_ID=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+  case "$libc" in 'glibc '*) libc=${{libc#glibc }} ;; *) libc=unknown ;; esac
+  printf 'NOLAND_SSH_READY {nonce} %s %s %s %s\n' "$(uname -m)" "$(dpkg --print-architecture)" "${{distro:-linux}}-${{version:-unknown}}" "$libc"
+fi"#
+        );
         let mut command = remote.automation_command(&line, known_hosts)?;
         command
             .stdin(Stdio::null())
@@ -500,13 +508,11 @@ async fn wait_for_ssh(
             let status = child.wait().await.map_err(|_| invalid_report())?;
             if status.success() {
                 let report = String::from_utf8_lossy(&output);
-                if let Some(arch) = report
+                if let Some(host) = report
                     .trim_end()
                     .strip_prefix(&format!("NOLAND_SSH_READY {nonce} "))
                 {
-                    if let Some((kernel, userspace)) = arch.split_once(' ') {
-                        return RentalArch::detect(kernel, userspace).map(Some);
-                    }
+                    return artifacts::docker_rental_architecture(host).map(Some);
                 }
                 return Err(AppError::Provisioning(
                     "SSH answered but did not confirm this container's scope".into(),

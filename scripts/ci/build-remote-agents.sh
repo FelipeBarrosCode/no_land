@@ -5,6 +5,11 @@ case "$(uname -m)" in
   x86_64|aarch64) arch="$(uname -m)" ;;
   *) echo "Unsupported remote-agent architecture" >&2; exit 1 ;;
 esac
+libc="$(getconf GNU_LIBC_VERSION)"
+if [[ "$libc" != "glibc 2.35" ]]; then
+  echo "Remote agents must be built on the Ubuntu 22.04 glibc 2.35 baseline; found $libc." >&2
+  exit 1
+fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 dest="$root/state-agent/prebuilt/$arch"
 mkdir -p "$dest"

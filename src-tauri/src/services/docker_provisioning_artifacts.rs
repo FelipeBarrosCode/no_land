@@ -93,6 +93,38 @@ impl RentalArch {
     }
 }
 
+pub(super) fn docker_rental_architecture(report: &str) -> AppResult<RentalArch> {
+    let fields: Vec<_> = report.split_ascii_whitespace().collect();
+    let [kernel, userspace, distro, libc] = fields.as_slice() else {
+        return Err(failure(
+            "SSH answered but did not confirm the rental architecture and libc.".into(),
+        ));
+    };
+    let arch = RentalArch::detect(kernel, userspace)?;
+    let version = libc.split_once('.').and_then(|(major, minor)| {
+        Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+    });
+    if version.is_none_or(|version| version < (2, 39)) {
+        let distro = if distro.len() <= 48
+            && distro
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        {
+            distro
+        } else {
+            "Linux"
+        };
+        let detected = match version {
+            Some((major, minor)) => format!("glibc {major}.{minor}"),
+            None => "glibc not detected".into(),
+        };
+        return Err(failure(format!(
+            "Docker rental {distro} ({detected}) is incompatible with the streaming bundle. Select an Ubuntu 24.04-compatible Docker image with glibc 2.39 or newer."
+        )));
+    }
+    Ok(arch)
+}
+
 pub(super) async fn read(kind: Kind, arch: RentalArch) -> AppResult<Artifact> {
     let descriptor = kind.descriptor();
     let artifact = match (env::var_os(descriptor.path_var), env::var_os(descriptor.pin_var)) {
@@ -612,6 +644,24 @@ mod tests {
         ] {
             assert!(RentalArch::detect(kernel, userspace).is_err());
         }
+    }
+
+    #[test]
+    fn docker_provisioning_checks_glibc_before_selecting_the_bundle() {
+        assert_eq!(
+            docker_rental_architecture("x86_64 amd64 ubuntu-24.04 2.39").unwrap(),
+            RentalArch::X86_64
+        );
+        assert_eq!(
+            docker_rental_architecture("aarch64 arm64 ubuntu-26.04 2.41").unwrap(),
+            RentalArch::Aarch64
+        );
+        let error = docker_rental_architecture("x86_64 amd64 ubuntu-22.04 2.35")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ubuntu-22.04 (glibc 2.35)"));
+        assert!(docker_rental_architecture("aarch64 arm64 alpine-3.23 unknown").is_err());
+        assert!(docker_rental_architecture("x86_64 arm64 ubuntu-24.04 2.39").is_err());
     }
 
     #[cfg(any(
