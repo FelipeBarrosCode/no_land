@@ -125,7 +125,7 @@ test('tracked Sunshine and Linux relay match compiled pins and use the developme
   assert.ok(source.indexOf('match (env::var_os') < source.indexOf('let mut candidates'));
 });
 
-test('Apple Silicon desktop relay is native, pinned, bundled and independent of rental overrides', () => {
+test('Apple Silicon uses a fresh CI relay in packages and a pinned native development fallback', () => {
   const source = read('src-tauri/src/services/docker_provisioning_artifacts.rs');
   const bytes = readFileSync(new URL('../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay', import.meta.url));
   assert.equal(bytes.readUInt32LE(0), 0xfeedfacf);
@@ -136,8 +136,10 @@ test('Apple Silicon desktop relay is native, pinned, bundled and independent of 
   assert.match(native, /NOLAND_DESKTOP_RELAY_ARTIFACT/);
   assert.match(native, /validate_native_executable/);
   const resources = JSON.parse(read('src-tauri/tauri.conf.json')).bundle.resources;
-  assert.ok(resources.includes('../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay'));
-  assert.ok(resources.includes('../streaming-images/vast-docker/artifacts/linux-x86_64/noland-docker-relay-diagnostics'));
+  assert.ok(resources.includes('../streaming-images/vast-docker/bundled/*/*.gz'));
+  assert.match(native, /NOLAND_DOCKER_MACOS_AARCH64_RELAY_SHA256/);
+  const workflow = read('.github/workflows/_build.yml');
+  assert.match(workflow, /name: Build native Apple Silicon Docker relay[\s\S]*?cargo build --locked[\s\S]*?--features docker-relay --bin noland-docker-relay/);
   const provisioning = read('src-tauri/src/services/docker_provisioning.rs');
   assert.ok(provisioning.indexOf('artifacts::read_desktop_relay().await?') <
     provisioning.indexOf('job.stage(ProvisionStage::PrepareContainer'));

@@ -19,14 +19,16 @@ const targets = [
   'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc',
 ];
 const tools = ['ssh', 'scp', 'ssh-keygen'];
-const relayResources = [
+const developmentArtifacts = [
   '../streaming-images/vast-docker/artifacts/linux-x86_64/noland-sunshine-x11-fixed.deb',
   '../streaming-images/vast-docker/artifacts/linux-x86_64/noland-docker-relay-diagnostics',
   '../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay',
 ];
-const dockerResources = ['x86_64', 'aarch64'].flatMap((arch) =>
-  ['noland-sunshine-x11-fixed.deb', 'noland-docker-relay-diagnostics', 'proot', 'noland-runtime', 'proot-audit', 'SHA256SUMS']
+const rawDockerResources = ['x86_64', 'aarch64'].flatMap((arch) =>
+  ['noland-sunshine-x11-fixed.deb', 'noland-docker-relay-diagnostics', 'proot', 'noland-runtime', 'proot-audit']
     .map((name) => `../streaming-images/vast-docker/bundled/linux-${arch}/${name}`));
+const dockerResources = rawDockerResources.map(path => `${path}.gz`);
+const macRelay = '../streaming-images/vast-docker/bundled/macos-aarch64/noland-docker-relay.gz';
 const runtimeFiles = [
   ...tools.map((tool) => `${tool}.exe`), 'ssh-sk-helper.exe',
   'libcrypto.dll', 'vcruntime140.dll', 'LICENSE.txt', 'ThirdPartyNotices.txt',
@@ -109,7 +111,8 @@ function expandResources(patterns, files) {
 function fixture(target) {
   const windows = target.includes('windows');
   const files = tools.map((tool) => `binaries/${tool}-${target}${windows ? '.exe' : ''}`);
-  files.push(...relayResources, ...dockerResources);
+  files.push(...developmentArtifacts, ...rawDockerResources, ...dockerResources);
+  if (target === 'aarch64-apple-darwin') files.push(macRelay);
   for (const crate of ['vm-cloud-mic-agent', 'network-agent', 'network-contracts']) {
     files.push(`../${crate}/Cargo.toml`, `../${crate}/Cargo.lock`,
       `../${crate}/src/main.rs`, `../${crate}/src/nested/module.rs`);
@@ -140,6 +143,9 @@ function checkBundle(config, target) {
   const bundled = expandResources(config.bundle.resources, fixture(target));
   for (const resource of dockerResources) {
     assert.ok(bundled.has(destination(resource)), `${target}: Missing ${resource}`);
+  }
+  for (const resource of [...developmentArtifacts, ...rawDockerResources]) {
+    assert.ok(!bundled.has(destination(resource)), `${target}: Raw Docker build input is shipping: ${resource}`);
   }
   const windows = target.includes('windows');
   for (const tool of tools) {
@@ -205,7 +211,7 @@ test('regression guard detects overlapping ssh/keygen and duplicate plugin desti
 for (const target of targets.filter((target) => !target.includes('windows'))) {
   test(`${target}: base resources match a single staged target exactly once without a Windows runtime`, () => {
     const bundled = checkBundle(effectiveConfig(), target);
-    for (const resource of relayResources) assert.ok(bundled.has(destination(resource)));
+    assert.equal(bundled.has(destination(macRelay)), target === 'aarch64-apple-darwin');
   });
 }
 

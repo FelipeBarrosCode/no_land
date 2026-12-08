@@ -128,4 +128,8 @@ test('Windows and Linux net-helper tests gate real native bundles before artifac
   for (const target of ['x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc']) assert.ok(windows.includes(`target: ${target}`));
   const arch = readFileSync(new URL('../build-arch-package.sh', import.meta.url), 'utf8');
   assert.match(arch, /pacman -Qlp "\$package" \| grep -Eq .*noland-net-helper/u);
+  assert.match(arch, /deb_packages=\("\$bundle_dir"\/deb\/\*\.deb\)/u);
+  assert.ok(unix.indexOf('Build and validate Arch Linux package') < unix.indexOf('Verify bundled sidecars and runtime'));
+  const deb = readFileSync(new URL('../validate-deb.sh', import.meta.url), 'utf8');
+  assert.match(deb, /packages=\("\$bundle_dir"\/deb\/\*\.deb\)/u);
 });

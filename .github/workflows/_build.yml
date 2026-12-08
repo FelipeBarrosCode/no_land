@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Semver from the original release run
+        description: Semver to embed in the installers
         type: string
         required: true
       linux-retry-run-id:
-        description: Rebuild only Linux using this run's verified remote-agent artifacts
+        description: Optional run ID for a Linux-only retry; leave blank to build all six targets
         type: string
-        required: true
+        required: false
       retain-artifacts:
-        description: Retain the two Linux build outputs
+        description: Retain the signed build outputs
         type: boolean
         default: true
   workflow_call:
@@ -155,6 +155,7 @@ jobs:
           workspaces: |
             src-tauri
             mic-sidecar
+            network-agent
 
       - name: Install macOS build dependencies
         if: matrix.platform == 'macos'
@@ -177,7 +178,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ca-certificates curl openssh-client xdg-utils xvfb dbus-x11 cpio file binutils squashfs-tools libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev pkg-config libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-gl gstreamer1.0-vaapi gstreamer1.0-x gstreamer1.0-pipewire rpm2cpio libssl-dev libopus-dev libpulse-dev patchelf lintian
+          sudo apt-get install -y ca-certificates curl openssh-client xdg-utils xvfb dbus-x11 cpio file binutils squashfs-tools zstd libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev pkg-config libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-gl gstreamer1.0-vaapi gstreamer1.0-x gstreamer1.0-pipewire rpm2cpio libssl-dev libopus-dev libpulse-dev patchelf lintian
 
       - name: Require Apple production credentials
         if: matrix.platform == 'macos'
@@ -257,6 +258,16 @@ jobs:
         if: matrix.platform == 'linux'
         run: node --test scripts/net-helper-bundle.test.mjs scripts/bundle-resources.test.mjs
 
+      - name: Build native Apple Silicon Docker relay
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          cargo build --locked --release --manifest-path network-agent/Cargo.toml \
+            --target "${{ matrix.target }}" --target-dir network-agent/target \
+            --features docker-relay --bin noland-docker-relay
+          directory=streaming-images/vast-docker/bundled/macos-aarch64
+          mkdir -p "$directory"
+          install -m 755 "network-agent/target/${{ matrix.target }}/release/noland-docker-relay" "$directory/"
+
       - name: Build signed/notarized Tauri application
         shell: bash
         timeout-minutes: 60
@@ -320,9 +331,6 @@ jobs:
           spctl -a -vvv -t exec "$updater_dir/${product_name}.app"
           rm -rf "$extract_dir" "$updater_dir"
 
-      - name: Verify bundled sidecars and runtime
-        run: node scripts/verify-bundled-sidecars.mjs --target "${{ matrix.target }}" --require-distributables
-
       - name: Validate Debian package
         if: matrix.platform == 'linux'
         run: bash scripts/validate-deb.sh --bundle-dir "src-tauri/target/${{ matrix.target }}/release/bundle"
@@ -330,6 +338,9 @@ jobs:
       - name: Build and validate Arch Linux package
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
         run: bash scripts/build-arch-package.sh --bundle-dir "src-tauri/target/${{ matrix.target }}/release/bundle" --arch "${{ matrix.arch }}"
+
+      - name: Verify bundled sidecars and runtime
+        run: node scripts/verify-bundled-sidecars.mjs --target "${{ matrix.target }}" --require-distributables
 
       - name: Generate local artifact checksums
         run: node scripts/ci/hash-artifacts.mjs "src-tauri/target/${{ matrix.target }}/release/bundle" "${{ runner.temp }}/SHA256SUMS-${{ matrix.platform }}-${{ matrix.arch }}"

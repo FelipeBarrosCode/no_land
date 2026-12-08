@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { dockerResourceGlob } from './docker-bundle-resources.mjs';
 
 const optional = new Map([
   ['../state-agent/prebuilt/*/agents.tar.gz', 'agents.tar.gz'],
@@ -32,7 +33,9 @@ export function devResourceConfig(root, target, args = [], mode = 'dev') {
   if (!resources) return null;
   const prebuilt = join(root, 'state-agent', 'prebuilt');
   const arches = existsSync(prebuilt) ? readdirSync(prebuilt, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name) : [];
-  const keep = (path) => !optional.has(path) || arches.some((arch) => existsSync(join(prebuilt, arch, optional.get(path))));
+  // Debug code reads the verified raw Docker artifacts from the checkout.
+  const keep = (path) => path !== dockerResourceGlob
+    && (!optional.has(path) || arches.some((arch) => existsSync(join(prebuilt, arch, optional.get(path)))));
   const keys = Array.isArray(resources) ? resources : Object.keys(resources);
   if (keys.every(keep)) return null;
   return { bundle: { resources: Array.isArray(resources) ? resources.filter(keep)

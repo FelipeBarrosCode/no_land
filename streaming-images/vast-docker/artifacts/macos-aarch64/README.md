@@ -1,7 +1,8 @@
 # Native Apple Silicon desktop relay
 
-`noland-docker-relay` is the local macOS arm64 QUIC client with Cloudflare TURN support. It is **not** uploaded
-to Linux rentals; those continue to use the separately pinned Linux x86-64 relay.
+This pinned development snapshot is the local macOS arm64 QUIC client with Cloudflare TURN support.
+Signed desktop packages build the relay from the current locked dependencies on the Apple Silicon runner.
+Linux rentals use their own architecture-specific relay.
 
 Built from this repository's `network-agent` using its locked dependencies:
 
