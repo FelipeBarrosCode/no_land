@@ -501,7 +501,12 @@ async fn read_verified(path: &Path, pin: &str, label: &str) -> AppResult<Artifac
     read_artifact(path, pin, label, false).await
 }
 
-async fn read_artifact(path: &Path, pin: &str, label: &str, compressed: bool) -> AppResult<Artifact> {
+async fn read_artifact(
+    path: &Path,
+    pin: &str,
+    label: &str,
+    compressed: bool,
+) -> AppResult<Artifact> {
     // Check before opening so an accidental FIFO/device selection is rejected.
     let metadata = tokio::fs::metadata(path)
         .await
