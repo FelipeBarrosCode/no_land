@@ -12,14 +12,19 @@ use std::{
 use anyhow::{anyhow, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use noland_network_agent::docker_relay::{
-    client_config, run_container_endpoint, run_desktop_with_diagnostics, server_config,
-    RelayDiagnostics, TlsIdentity, SERVER_NAME,
+    client_config, desktop_client_config, run_container_endpoint, run_desktop_with_diagnostics,
+    server_config, RelayDiagnostics, TlsIdentity, SERVER_NAME,
 };
 use noland_network_contracts::docker_stream::{
-    DockerRelayFailure, DOCKER_RELAY_DIAGNOSTICS_FILE, DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES,
+    DockerRelayFailure, DockerRelayRoute, DOCKER_RELAY_DIAGNOSTICS_FILE,
+    DOCKER_RELAY_DIAGNOSTICS_MAX_BYTES,
 };
 use quinn::Endpoint;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::time::{sleep, timeout};
+use webrtc_util::Conn;
+
+mod docker_turn;
 
 const MAX_DER_BYTES: u64 = 32 * 1024;
 
@@ -54,6 +59,9 @@ enum Side {
         remote: SocketAddr,
         #[arg(long)]
         moonlight_loopback: Ipv4Addr,
+        /// Read a disposable TURN credential and session lease from stdin.
+        #[arg(long)]
+        turn_stdin: bool,
     },
 }
 
@@ -166,11 +174,25 @@ async fn relay(args: Args, diagnostics: Arc<RelayDiagnostics>) -> Result<()> {
         Side::Desktop {
             remote,
             moonlight_loopback,
+            turn_stdin,
         } => {
             ensure!(
                 moonlight_loopback.is_loopback(),
                 "Moonlight relay must bind loopback"
             );
+            if turn_stdin {
+                diagnostics.set_route(DockerRelayRoute::CloudflareTurn);
+                return relay_through_turn(
+                    remote,
+                    moonlight_loopback,
+                    identity,
+                    issuer,
+                    leaf,
+                    diagnostics,
+                    Duration::from_secs(args.lifetime_seconds.into()),
+                )
+                .await;
+            }
             ensure!(
                 remote.port() != 0 && !remote.ip().is_unspecified(),
                 "An explicit remote UDP endpoint is required"
@@ -186,6 +208,71 @@ async fn relay(args: Args, diagnostics: Arc<RelayDiagnostics>) -> Result<()> {
             run_desktop_with_diagnostics(connection, &leaf, moonlight_loopback, diagnostics).await
         }
     }
+}
+
+async fn relay_through_turn(
+    remote: SocketAddr,
+    moonlight_loopback: Ipv4Addr,
+    identity: TlsIdentity,
+    issuer: CertificateDer<'static>,
+    leaf: CertificateDer<'static>,
+    diagnostics: Arc<RelayDiagnostics>,
+    lifetime: Duration,
+) -> Result<()> {
+    let allocation = async {
+        ensure!(
+            remote.is_ipv4(),
+            "Docker TURN requires an IPv4 rental endpoint"
+        );
+        let (credentials, closed) = docker_turn::handoff().await?;
+        let remaining = credentials.remaining()?;
+        let deadline = tokio::time::Instant::now()
+            + remaining.min(lifetime.saturating_sub(Duration::from_secs(3)));
+        Ok::<_, anyhow::Error>((credentials.client().await?, closed, deadline))
+    }
+    .await;
+    let (client, mut closed, deadline) = allocation.inspect_err(|_| {
+        diagnostics.finish(Some(DockerRelayFailure::TurnAllocationFailed));
+    })?;
+    let lease = async {
+        client.listen().await?;
+        let relay = client.allocate().await?;
+        Ok::<_, anyhow::Error>(relay)
+    };
+    let lease = tokio::select! {
+        result = timeout(Duration::from_secs(12), lease) => result.ok().and_then(Result::ok),
+        _ = &mut closed => None,
+    };
+    let Some(relay) = lease else {
+        let _ = timeout(Duration::from_secs(1), client.close()).await;
+        diagnostics.finish(Some(DockerRelayFailure::TurnAllocationFailed));
+        anyhow::bail!("Cloudflare TURN allocation failed or its lease closed");
+    };
+    let result = async {
+        let (mut endpoint, proxy) = docker_turn::quic_endpoint().await?;
+        endpoint.set_default_client_config(desktop_client_config(identity, issuer, true)?);
+        let connection = endpoint.connect(proxy.local_addr()?, SERVER_NAME)?;
+        tokio::select! {
+            result = run_desktop_with_diagnostics(connection, &leaf, moonlight_loopback, diagnostics.clone()) => {
+                if result.is_err() && diagnostics.snapshot().state == noland_network_contracts::docker_stream::DockerRelayState::Starting {
+                    diagnostics.finish(Some(DockerRelayFailure::QuicSetupFailed));
+                }
+                result
+            },
+            result = docker_turn::forward(&relay, &proxy, remote) => {
+                diagnostics.finish(Some(DockerRelayFailure::TurnTransportFailed));
+                result
+            },
+            _ = sleep(deadline.saturating_duration_since(tokio::time::Instant::now())) => {
+                diagnostics.finish(Some(DockerRelayFailure::LifetimeExpired));
+                anyhow::bail!("TURN session or credentials expired");
+            },
+            _ = &mut closed => Ok(()),
+        }
+    }.await;
+    let _ = timeout(Duration::from_secs(1), relay.close()).await;
+    let _ = timeout(Duration::from_secs(1), client.close()).await;
+    result
 }
 
 #[tokio::main]

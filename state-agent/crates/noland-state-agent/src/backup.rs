@@ -813,12 +813,26 @@ pub async fn run_backup(
     master: &MasterKey,
     operation_id: Option<Uuid>,
 ) -> Result<BundleManifest> {
-    if agent.config.docker_session.is_some() {
-        crate::docker_upload::preparation(agent, app_id, mode)?;
-    }
     let id = operation_id.unwrap_or_else(Uuid::new_v4);
     let before = provider.operation_metrics();
     let metadata_before = provider.metadata_read_metrics();
+    let scoped_snapshot =
+        if agent.config.docker_session.is_some() || crate::hosted::is_hosted(app_id) {
+            Some(
+                crate::docker_upload::prepare_upload(
+                    agent,
+                    app_id,
+                    mode,
+                    performance,
+                    provider,
+                    master,
+                    id,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
     let mut network = agent
         .db
         .get_operation(id)?
@@ -827,14 +841,9 @@ pub async fn run_backup(
         .unwrap_or_default();
     let repository_guard = crate::repository::acquire(agent, provider, master, id).await?;
     let result = async {
-        if agent.config.docker_session.is_some() {
+        if let Some(snapshot) = scoped_snapshot {
             return crate::docker_upload::run_backup(
-                agent,
-                app_id,
-                mode,
-                provider,
-                master,
-                Some(id),
+                agent, app_id, mode, provider, master, snapshot,
             )
             .await;
         }
@@ -892,6 +901,19 @@ pub async fn run_backup(
         crate::operation_diagnostics::complete_after_repository_release(agent, id)?;
     }
     result
+}
+
+pub(crate) fn docker_capture_workers(
+    agent: &StateAgent,
+    mode: BackupPerformanceMode,
+) -> Result<usize> {
+    let budget = preparation::Budget::detect(agent, mode)?;
+    let max = if agent.has_latency_sensitive_sessions()? {
+        2
+    } else {
+        8
+    };
+    Ok(budget.hashing.clamp(1, max))
 }
 
 async fn run_backup_inner(
@@ -1575,6 +1597,7 @@ async fn run_backup_inner(
                         &parent_manifest,
                         op_id,
                         &crate::repository::owner(agent, master)?,
+                        noland_storage::BackupRetention::ReplaceAncestors,
                     )
                     .await?;
                     report.finish();
@@ -2250,6 +2273,7 @@ async fn finish_prepared_backup(
             &manifest,
             op_id,
             &crate::repository::owner(agent, master)?,
+            noland_storage::BackupRetention::ReplaceAncestors,
         )
         .await;
         crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);

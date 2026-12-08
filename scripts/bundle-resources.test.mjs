@@ -24,6 +24,9 @@ const relayResources = [
   '../streaming-images/vast-docker/artifacts/linux-x86_64/noland-docker-relay-diagnostics',
   '../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay',
 ];
+const dockerResources = ['x86_64', 'aarch64'].flatMap((arch) =>
+  ['noland-sunshine-x11-fixed.deb', 'noland-docker-relay-diagnostics', 'proot', 'noland-runtime', 'proot-audit', 'SHA256SUMS']
+    .map((name) => `../streaming-images/vast-docker/bundled/linux-${arch}/${name}`));
 const runtimeFiles = [
   ...tools.map((tool) => `${tool}.exe`), 'ssh-sk-helper.exe',
   'libcrypto.dll', 'vcruntime140.dll', 'LICENSE.txt', 'ThirdPartyNotices.txt',
@@ -106,7 +109,7 @@ function expandResources(patterns, files) {
 function fixture(target) {
   const windows = target.includes('windows');
   const files = tools.map((tool) => `binaries/${tool}-${target}${windows ? '.exe' : ''}`);
-  files.push(...relayResources);
+  files.push(...relayResources, ...dockerResources);
   for (const crate of ['vm-cloud-mic-agent', 'network-agent', 'network-contracts']) {
     files.push(`../${crate}/Cargo.toml`, `../${crate}/Cargo.lock`,
       `../${crate}/src/main.rs`, `../${crate}/src/nested/module.rs`);
@@ -135,6 +138,9 @@ function checkBundle(config, target) {
       `${target}: ${stem} must remain a Tauri external binary in the effective shipping config`);
   }
   const bundled = expandResources(config.bundle.resources, fixture(target));
+  for (const resource of dockerResources) {
+    assert.ok(bundled.has(destination(resource)), `${target}: Missing ${resource}`);
+  }
   const windows = target.includes('windows');
   for (const tool of tools) {
     assert.ok(bundled.has(`binaries/${tool}-${target}${windows ? '.exe' : ''}`), `Missing ${tool} for ${target}`);

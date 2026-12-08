@@ -1,5 +1,26 @@
 # Pinned local Docker provisioning and desktop relay artifacts
 
+Release CI builds the Docker artifacts on native Ubuntu 24.04 x86-64 and ARM64
+runners. It bundles both sets of Sunshine, relay and PRoot artifacts with the
+desktop. The existing remote-agent CI job supplies state-agent archives for
+both architectures. The desktop build verifies the Docker build outputs and
+embeds their checksums.
+
+Provision checks the scoped rental's `uname -m` and `dpkg --print-architecture`
+over SSH, then validates the corresponding local artifacts before configuring
+the rental. The x86-64 private application runtime uses the precompiled runtime
+companion and PRoot audit binary from CI; its Ubuntu userspace is still prepared
+on the rental. ARM64 provisions the managed desktop, native PRoot, Shared
+Storage and streaming, but skips Steam and the x86-64 portable app profile.
+Cloudflare TURN and the native desktop relay remain separate from selecting
+the remote CPU architecture.
+
+The compiled snapshot pins described below are also used for the tracked
+development fallback and the existing desktop relay snapshots. To stage CI
+outputs locally, use `scripts/ci/build-docker-artifacts.sh` on matching Linux
+hosts and place both output directories under `bundled/` before building the
+desktop. Prepare the remote-agent resources separately.
+
 `src-tauri/src/services/docker_provisioning_artifacts.rs` owns the approved local
 snapshot descriptors for **rental installation** and the **Linux x86-64 desktop
 relay** used by Provision and Play. Resolution happens in Rust, not in an npm
@@ -9,7 +30,7 @@ Nothing is uploaded until the existing Provision workflow authorizes installatio
 
 ## Resolution order (independently for each artifact read)
 
-Rental installation uses the Linux artifact descriptors regardless of desktop OS.
+The tracked development fallback uses Linux artifact descriptors regardless of desktop OS.
 The native desktop relay loader shares the resolver through `read_desktop_relay()`:
 complete explicit env pairs are supported on every platform, but default lookup
 uses separate compiled descriptors for **Linux x86-64** and **macOS Apple Silicon**.
@@ -51,7 +72,7 @@ release provisioning is supported.
 ## Prepared Sunshine package
 
 The approved Sunshine snapshot is an `amd64` Debian package, version
-`2026.516.143833+noland.1` (12,485,170 bytes). It targets **Ubuntu 24.04-compatible
+`2026.516.143833+noland.2` (12,600,258 bytes). It targets **Ubuntu 24.04-compatible
 userspace**, not every x86-64 distribution: dependencies include `libc6 >= 2.38`,
 Ubuntu t64 library names, and `libicu74`. Stock Ubuntu 22.04 and 32-bit x86 are not
 supported by these bytes. Rental NVIDIA driver/runtime access is still required.
@@ -83,7 +104,7 @@ against a live rental. It is also usable as the desktop relay only on Linux x86-
 The project-owned snapshot pins are:
 
 ```text
-41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb  noland-sunshine-x11-fixed.deb
+768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39  noland-sunshine-x11-fixed.deb
 66ea89e10a7d1385e49aabca7833be711d32eb7ae0cf67a4c4a3f8f1e6d9143d  noland-docker-relay-diagnostics
 ```
 
@@ -117,8 +138,8 @@ streaming-artifacts/macos-aarch64/noland-docker-relay
 Use Tauri `bundle.resources` source-to-destination mappings rather than bundling
 `target/host-dev-tools` wholesale. The compiled descriptor remains the trust pin;
 a packaged sidecar manifest cannot silently change it. Target paths refer to the
-**Linux x86-64 artifact target**. The relay also serves as the desktop default only
-on that matching OS/architecture. No ARM rental artifact is supplied here.
+**Linux x86-64 snapshot target**. The snapshot relay also serves as the desktop
+default on that matching OS/architecture. ARM rental artifacts come from CI.
 A fresh debug checkout resolves both included artifacts automatically.
 The resolver neither fetches nor rebuilds either artifact.
 

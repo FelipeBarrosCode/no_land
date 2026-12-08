@@ -2,12 +2,13 @@
 use std::{path::Path, process::Stdio, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[path = "docker_provisioning_artifacts.rs"]
 pub(super) mod artifacts;
 #[path = "docker_provisioning_jobs.rs"]
 pub(crate) mod jobs;
-use artifacts::Artifact;
+use artifacts::{Artifact, RentalArch};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,6 +35,8 @@ const SUNSHINE_STARTUP: &str =
     include_str!("../../../streaming-images/vast-docker/startup-sunshine-x11.py");
 const INSTALL_DEFAULT_APPS: &str =
     include_str!("../../../streaming-images/vast-docker/install-default-apps.py");
+const INSTALL_SHARED_STORAGE: &str =
+    include_str!("../../../scripts/runtime/install-container-storage.py");
 const DEFAULT_APPS_TIMEOUT: Duration = Duration::from_secs(1530);
 
 const ARTIFACT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(330);
@@ -67,22 +70,20 @@ pub(crate) enum ProvisionStage {
     PairMoonlight,
     Complete,
     InstallDefaultApps,
+    InstallSharedStorage,
+    InstallAppRuntime,
+    SelectRentalArtifacts,
 }
 
 async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     let context = &job.context;
     let snapshot = &job.initial;
     let instance_id = job.instance_id;
-    let (instance, sunshine, relay) = job
+    let instance = job
         .stage(ProvisionStage::VerifyRental, async {
-            // Fail before remote setup if approved precompiled uploads are missing.
-            // Never compile Sunshine on a paid runtime container.
-            let sunshine = read_artifact(artifacts::Kind::Sunshine).await?;
-            let relay = read_artifact(artifacts::Kind::Relay).await?;
             // Validate the local client before spending time changing the rental.
             artifacts::read_desktop_relay().await?;
-            let instance = wait_for_rental(job).await?;
-            Ok((instance, sunshine, relay))
+            wait_for_rental(job).await
         })
         .await?;
     let key = &snapshot.ssh.private_key_path;
@@ -99,11 +100,45 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
         private_key_path: key.clone(),
         ssh_password: String::new(),
     };
-    job.stage(
-        ProvisionStage::WaitForSsh,
-        wait_for_ssh(job, &remote, &known_hosts),
-    )
-    .await?;
+    let architecture = job
+        .stage(
+            ProvisionStage::WaitForSsh,
+            wait_for_ssh(job, &remote, &known_hosts),
+        )
+        .await?;
+    job.update(|snapshot| snapshot.rental_architecture = Some(architecture))
+        .await?;
+    let (sunshine, relay, storage, proot, runtime) = job
+        .stage(ProvisionStage::SelectRentalArtifacts, async {
+            let sunshine = artifacts::read(artifacts::Kind::Sunshine, architecture).await?;
+            let relay = artifacts::read(artifacts::Kind::Relay, architecture).await?;
+            let storage = artifacts::read_state_agent(architecture).await?;
+            let proot = artifacts::read_built_artifact(architecture, "proot").await?;
+            let runtime = if architecture == RentalArch::X86_64 {
+                let companion =
+                    artifacts::read_built_artifact(architecture, "noland-runtime").await?;
+                let audit = artifacts::read_built_artifact(architecture, "proot-audit").await?;
+                let binaries = companion
+                    .as_ref()
+                    .zip(audit.as_ref())
+                    .map(|(companion, audit)| (companion.bytes.as_slice(), audit.bytes.as_slice()));
+                if !cfg!(debug_assertions) && binaries.is_none() {
+                    return Err(AppError::Provisioning(
+                        "The desktop installer is missing the bundled Docker runtime companion or PRoot audit binary.".into(),
+                    ));
+                }
+                let bytes = super::runtime_manager::docker_source_bundle(binaries)?;
+                Some(Artifact {
+                    digest: hex::encode(Sha256::digest(&bytes)),
+                    bytes,
+                })
+            } else {
+                // The private Ubuntu image and portable app profile are currently x86-64.
+                None
+            };
+            Ok((sunshine, relay, storage, proot, runtime))
+        })
+        .await?;
     job.stage(ProvisionStage::PrepareContainer, async {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let script = format!("{PREPARE_TOOLS}\n{SCRIPT}");
@@ -139,7 +174,7 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     .await?;
     job.stage(ProvisionStage::InstallCompatibilityRuntime, async {
         job.check_boundary().await?;
-        install_compatibility_runtime(&remote, &known_hosts, instance_id).await
+        install_compatibility_runtime(&remote, &known_hosts, instance_id, proot).await
     })
     .await?;
     job.stage(ProvisionStage::PrepareNvidia, async {
@@ -229,30 +264,82 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
             Ok((configuration, edid))
         })
         .await?;
+    job.stage(ProvisionStage::InstallSharedStorage, async {
+        job.check_authorization().await?;
+        let uploaded = upload_artifact(
+            &remote,
+            &known_hosts,
+            instance_id,
+            "state-agent",
+            storage,
+            job,
+        )
+        .await?;
+        job.check_authorization().await?;
+        measure(
+            "docker_install_shared_storage",
+            install_artifact(&remote, &known_hosts, instance_id, uploaded),
+        )
+        .await
+    })
+    .await?;
     job.stage(ProvisionStage::StartSunshine, async {
-        let startup = desktop_command(&configuration, &edid, "start");
+        let startup = desktop_command(&configuration, &edid, "replace-start");
         run_scoped_step(
             &remote,
             &known_hosts,
             instance_id,
             "NOLAND_SUNSHINE_STARTUP_V1",
             &startup,
-            Duration::from_secs(115),
+            Duration::from_secs(230),
         )
         .await
     })
     .await?;
-    job.stage(ProvisionStage::InstallDefaultApps, async {
-        job.check_authorization().await?;
-        let script = format!("timeout --kill-after=5s 1500s python3 -I -B - \"$1\" <<'NOLAND_DEFAULT_APPS_PY'\n{INSTALL_DEFAULT_APPS}\nNOLAND_DEFAULT_APPS_PY");
-        run_scoped_step(
-            &remote, &known_hosts, instance_id, "NOLAND_DEFAULT_APPS_V1",
-            &script, DEFAULT_APPS_TIMEOUT,
-        ).await.map_err(|error| match error {
-            AppError::Timeout(message) => AppError::Timeout(format!("Installing Steam timed out: {message}")),
-            other => AppError::Provisioning(format!("Installing Steam failed: {other}")),
+    if let Some(runtime) = runtime {
+        job.stage(ProvisionStage::InstallAppRuntime, async {
+            job.check_authorization().await?;
+            let uploaded = upload_artifact(
+                &remote,
+                &known_hosts,
+                instance_id,
+                "runtime-sources",
+                runtime,
+                job,
+            )
+            .await?;
+            job.check_authorization().await?;
+            measure(
+                "docker_install_app_runtime",
+                install_artifact(&remote, &known_hosts, instance_id, uploaded),
+            )
+            .await
         })
-    }).await?;
+        .await?;
+        job.stage(ProvisionStage::InstallDefaultApps, async {
+            job.check_authorization().await?;
+            let script = format!(
+                "timeout --kill-after=5s 1500s python3 -I -B - \"$1\" \
+                 <<'NOLAND_DEFAULT_APPS_PY'\n{INSTALL_DEFAULT_APPS}\nNOLAND_DEFAULT_APPS_PY"
+            );
+            run_scoped_step(
+                &remote,
+                &known_hosts,
+                instance_id,
+                "NOLAND_DEFAULT_APPS_V1",
+                &script,
+                DEFAULT_APPS_TIMEOUT,
+            )
+            .await
+            .map_err(|error| match error {
+                AppError::Timeout(message) => {
+                    AppError::Timeout(format!("Installing Steam timed out: {message}"))
+                }
+                other => AppError::Provisioning(format!("Installing Steam failed: {other}")),
+            })
+        })
+        .await?;
+    }
     let mut cleanup = job.stage(ProvisionStage::StartRelay, async {
     let mapped_port = instance.docker_relay_udp_port.ok_or_else(|| AppError::Provisioning(
         "Vast has no explicit mapping for 6240/UDP. Sunshine is installed and running; the relay cannot connect until that port is mapped.".into()
@@ -297,7 +384,8 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
 }
 
 fn desktop_command(configuration: &str, edid: &str, phase: &str) -> String {
-    format!("timeout --kill-after=3s 100s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
+    let timeout = if phase == "replace-start" { 215 } else { 100 };
+    format!("timeout --kill-after=3s {timeout}s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
 }
 
 struct RelayCleanup(Option<super::docker_stream_transport::RelaySession>);
@@ -380,7 +468,11 @@ async fn wait_between_probes(job: &jobs::Run) -> AppResult<()> {
     Ok(())
 }
 
-async fn wait_for_ssh(job: &jobs::Run, remote: &RemoteExec, known_hosts: &Path) -> AppResult<()> {
+async fn wait_for_ssh(
+    job: &jobs::Run,
+    remote: &RemoteExec,
+    known_hosts: &Path,
+) -> AppResult<RentalArch> {
     if remote.private_key_path.trim().is_empty() || !Path::new(&remote.private_key_path).is_file() {
         return Err(AppError::InvalidInput(
             "The managed SSH private key is unavailable".into(),
@@ -391,7 +483,7 @@ async fn wait_for_ssh(job: &jobs::Run, remote: &RemoteExec, known_hosts: &Path) 
         job.check_boundary().await?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let id = job.instance_id;
-        let line = format!("if {{ [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }} && {{ [ -z \"${{CONTAINER_ID:-}}\" ] || [ \"$CONTAINER_ID\" = '{id}' ]; }}; then printf 'NOLAND_SSH_READY {nonce}\\n'; fi");
+        let line = format!("if {{ [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }} && {{ [ -z \"${{CONTAINER_ID:-}}\" ] || [ \"$CONTAINER_ID\" = '{id}' ]; }}; then printf 'NOLAND_SSH_READY {nonce} %s %s\\n' \"$(uname -m)\" \"$(dpkg --print-architecture)\"; fi");
         let mut command = remote.automation_command(&line, known_hosts)?;
         command
             .stdin(Stdio::null())
@@ -407,8 +499,14 @@ async fn wait_for_ssh(job: &jobs::Run, remote: &RemoteExec, known_hosts: &Path) 
                 tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
             let status = child.wait().await.map_err(|_| invalid_report())?;
             if status.success() {
-                if String::from_utf8_lossy(&output).trim() == format!("NOLAND_SSH_READY {nonce}") {
-                    return Ok(true);
+                let report = String::from_utf8_lossy(&output);
+                if let Some(arch) = report
+                    .trim_end()
+                    .strip_prefix(&format!("NOLAND_SSH_READY {nonce} "))
+                {
+                    if let Some((kernel, userspace)) = arch.split_once(' ') {
+                        return RentalArch::detect(kernel, userspace).map(Some);
+                    }
                 }
                 return Err(AppError::Provisioning(
                     "SSH answered but did not confirm this container's scope".into(),
@@ -423,12 +521,12 @@ async fn wait_for_ssh(job: &jobs::Run, remote: &RemoteExec, known_hosts: &Path) 
                     ssh_failure_hint(&diagnostics).into(),
                 ));
             }
-            Ok(false)
+            Ok(None)
         })
         .await;
         job.check_boundary().await?;
         match result {
-            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(Some(arch))) => return Ok(arch),
             Ok(Err(error)) => return Err(error),
             _ => {}
         }
@@ -530,6 +628,7 @@ async fn run_scoped_step(
             Some("replacement_required" | "incomplete_replacement" | "supervisor_shutdown_timeout") => Err(AppError::Provisioning("Replacing the previous managed display did not complete safely. Its configuration and pairing data are retained.".into())),
             Some("unsafe_runtime_path" | "incomplete_runtime" | "account_changed" | "account_exists" | "invalid_account") => Err(AppError::Provisioning("The managed desktop directory or account conflicts with existing state. Existing files and services were retained.".into())),
             Some("supervisor_unreachable" | "startup_busy" | "no_free_display") => Err(AppError::Provisioning("The managed desktop supervisor or display is unavailable. No existing desktop was stopped.".into())),
+            Some("stream_active") => Err(AppError::Provisioning("Stop the Sunshine session before provisioning a different display output. No existing desktop was stopped.".into())),
             Some("invalid_config" | "invalid_arguments" | "invalid_nonce") => Err(AppError::Provisioning("The shared Sunshine configuration could not be applied to the container.".into())),
             Some("invalid_scope") => Err(AppError::Provisioning("Docker setup could not confirm the container scope.".into())),
             Some("unavailable") => Err(AppError::Provisioning("Vast's NVIDIA runtime is not usable in this container. No VM driver repair or reboot was attempted.".into())),
@@ -548,10 +647,18 @@ async fn install_compatibility_runtime(
     remote: &RemoteExec,
     known_hosts: &Path,
     instance_id: u64,
+    packaged: Option<Artifact>,
 ) -> AppResult<()> {
     // Unlike nonce-based stages, this installer requires the allocation ID. Rental
     // verification and pinned SSH supply authorization; the ID only checks scope.
-    let line = format!("python3 -I -B - {instance_id}");
+    let line = if packaged.is_some() {
+        format!(
+            "python3 -I -B -c '{}' {instance_id} packaged",
+            INSTALL_COMPATIBILITY_RUNTIME.replace('\'', "'\\''")
+        )
+    } else {
+        format!("python3 -I -B - {instance_id}")
+    };
     let mut command = remote.pinned_automation_command(&line, known_hosts)?;
     command
         .stdin(Stdio::piped())
@@ -565,7 +672,8 @@ async fn install_compatibility_runtime(
         let stdout = child.stdout.take().ok_or_else(invalid_report)?;
         let stderr = child.stderr.take().ok_or_else(invalid_report)?;
         let transmit = async move {
-            let result = stdin.write_all(INSTALL_COMPATIBILITY_RUNTIME.as_bytes()).await;
+            let bytes = packaged.as_ref().map_or(INSTALL_COMPATIBILITY_RUNTIME.as_bytes(), |artifact| artifact.bytes.as_slice());
+            let result = stdin.write_all(bytes).await;
             let closed = stdin.shutdown().await;
             Ok::<_, AppError>(result.and(closed))
         };
@@ -596,7 +704,7 @@ fn parse_compatibility_runtime_result(
         Some("proot_next_ready") if transmitted && success => return Ok(()),
         Some("total_timeout") => return Err(AppError::Timeout("PRoot Next reached its installation deadline. Check HTTPS access and disk space, then Resume to revalidate.".into())),
         Some("invalid_scope" | "wrong_rental" | "root_required") => "the authorized container identity or root SSH account could not be confirmed",
-        Some("unsupported_arch") => "only Linux x86_64 has a reviewed PRoot Next artifact; use a supported rental",
+        Some("unsupported_arch") => "the rental does not match a supported Linux PRoot Next architecture",
         Some("artifact_unverified" | "artifact_mismatch" | "size_limit") => "the artifact failed the pinned size, SHA256 or architecture checks; no alternate binary was trusted",
         Some("download_failed") => "the pinned GitHub release could not be downloaded; check system CA trust and HTTPS access to GitHub and release-assets.githubusercontent.com",
         Some("unsafe_path" | "manifest_invalid" | "managed_runtime_required" | "account_changed" | "existing_install_conflict") => "managed paths, ownership records or the desktop account conflict with existing state; review /opt/noland/tools/proot-next and /opt/noland/runtime without relaxing safeguards",
@@ -610,10 +718,6 @@ fn parse_compatibility_runtime_result(
     Err(AppError::Provisioning(format!(
         "PRoot Next installation failed: {reason}."
     )))
-}
-
-async fn read_artifact(kind: artifacts::Kind) -> AppResult<Artifact> {
-    artifacts::read(kind).await
 }
 
 struct UploadedArtifact {
@@ -789,12 +893,19 @@ async fn artifact_phase(
     let phase = if bytes.is_some() { "upload" } else { "install" };
     let deadline = if bytes.is_some() {
         ARTIFACT_UPLOAD_TIMEOUT
+    } else if artifact.kind == "runtime-sources" {
+        Duration::from_secs(2730)
     } else {
         ARTIFACT_INSTALL_TIMEOUT
     };
+    let script = if artifact.kind == "state-agent" && bytes.is_none() {
+        format!("install_state_agent() {{\npython3 -I - \"$@\" <<'NOLAND_STORAGE_INSTALLER'\n{INSTALL_SHARED_STORAGE}\nNOLAND_STORAGE_INSTALLER\n}}\n{INSTALL_ARTIFACT}")
+    } else {
+        INSTALL_ARTIFACT.to_owned()
+    };
     let line = format!(
         "sh -c '{}' noland-install {} {instance_id} {} {} {} {phase}",
-        INSTALL_ARTIFACT.replace('\'', "'\\''"),
+        script.replace("\r\n", "\n").replace('\'', "'\\''"),
         artifact.nonce,
         artifact.kind,
         artifact.byte_len,
@@ -909,6 +1020,8 @@ fn parse_artifact_result(
         Some("missing_binary") => "the installed package did not provide /opt/noland/sunshine-x11/bin/sunshine",
         Some("temp_failed" | "relay_install") => "could not write the container installation files",
         Some("staging_missing") => "the verified upload staging file is missing or unsafe; Resume to upload it again",
+        Some("storage_install") => "Shared Storage installation or its live health check failed; check the managed state-agent service and wait for active storage operations before resuming",
+        Some("runtime_install") => "the application runtime image, companion, or live doctor checks failed; inspect /opt/noland/runtime/control/runtime-install.log and Resume to reuse verified downloads",
         _ => "no verified installation result was returned",
     };
     Err(AppError::Provisioning(format!(

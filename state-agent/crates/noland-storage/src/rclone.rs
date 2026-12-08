@@ -39,6 +39,11 @@ struct StorageCounters {
     bytes_uploaded: AtomicU64,
     bytes_downloaded: AtomicU64,
     metadata_reads: fetch::MetadataReadCounters,
+    deletion_attempts: AtomicU64,
+    deletion_command_ms: AtomicU64,
+    deletion_retry_wait_ms: AtomicU64,
+    deletion_retries: AtomicU64,
+    deletion_requests: AtomicU64,
 }
 
 impl StorageCounters {
@@ -641,8 +646,27 @@ impl RcloneStorage {
         }
         let max_attempts = self.tuning.max_attempts.max(1);
         for attempt in 1..=max_attempts {
+            let waiting = std::time::Instant::now();
             self.retry_gate.wait_for_turn().await;
             let started = std::time::Instant::now();
+            if deadline.is_some() {
+                self.metrics
+                    .deletion_retry_wait_ms
+                    .fetch_add(waiting.elapsed().as_millis() as u64, Ordering::Relaxed);
+                self.metrics
+                    .deletion_attempts
+                    .fetch_add(1, Ordering::Relaxed);
+                if attempt > 1 {
+                    self.metrics
+                        .deletion_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if args.first().map(String::as_str) == Some("deletefile") {
+                    self.metrics
+                        .deletion_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
             self.metrics
                 .rclone_invocations
                 .fetch_add(1, Ordering::Relaxed);
@@ -656,18 +680,23 @@ impl RcloneStorage {
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let output = match deadline {
-                Some(deadline) => match tokio::time::timeout(deadline, reaped_output(&mut cmd)).await {
-                    Ok(output) => output,
-                    // The child future is killed/reaped before this return. A
-                    // provider may already have accepted the DELETE: do not
-                    // overlap a retry or claim rollback of its remote effects.
-                    Err(_) => return Err(RcloneFailure {
-                        class: RemoteErrorClass::Retryable,
-                        message: "deletion control request timed out; cloud outcome is unknown; resume only the same confirmed deletion plan".into(),
-                    }),
-                },
-                None => reaped_output(&mut cmd).await,
+            let timed = match deadline {
+                Some(deadline) => tokio::time::timeout(deadline, reaped_output(&mut cmd)).await,
+                None => Ok(reaped_output(&mut cmd).await),
+            };
+            if deadline.is_some() {
+                self.metrics
+                    .deletion_command_ms
+                    .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            let output = match timed {
+                Ok(output) => output,
+                // A timed-out DELETE may already have been accepted. Do not
+                // overlap a retry or claim rollback of its remote effects.
+                Err(_) => return Err(RcloneFailure {
+                    class: RemoteErrorClass::Retryable,
+                    message: "deletion control request timed out; cloud outcome is unknown; resume only the same confirmed deletion plan".into(),
+                }),
             };
             let output = match output {
                 Ok(output) => output,
@@ -678,7 +707,8 @@ impl RcloneStorage {
                     };
                     self.record_remote_error(failure.class);
                     if failure.class.is_retryable() && attempt < max_attempts {
-                        self.retry_gate.wait_for_retry(attempt, failure.class).await;
+                        self.wait_for_control_retry(attempt, failure.class, deadline.is_some())
+                            .await;
                         continue;
                     }
                     return Err(failure);
@@ -697,12 +727,23 @@ impl RcloneStorage {
             };
             self.record_remote_error(failure.class);
             if failure.class.is_retryable() && attempt < max_attempts {
-                self.retry_gate.wait_for_retry(attempt, failure.class).await;
+                self.wait_for_control_retry(attempt, failure.class, deadline.is_some())
+                    .await;
                 continue;
             }
             return Err(failure);
         }
         unreachable!("rclone retry count is always at least one")
+    }
+
+    async fn wait_for_control_retry(&self, attempt: u32, class: RemoteErrorClass, control: bool) {
+        let started = std::time::Instant::now();
+        self.retry_gate.wait_for_retry(attempt, class).await;
+        if control {
+            self.metrics
+                .deletion_retry_wait_ms
+                .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
     }
 
     async fn stat_inner(&self, key: &RemoteKey, control: bool) -> Result<Option<RemoteMeta>> {
@@ -1724,6 +1765,16 @@ impl SharedStorageProvider for RcloneStorage {
 
     fn operation_metrics(&self) -> StorageOperationMetrics {
         self.metrics.snapshot()
+    }
+
+    fn deletion_command_metrics(&self) -> crate::DeletionCommandMetrics {
+        crate::DeletionCommandMetrics {
+            attempts: self.metrics.deletion_attempts.load(Ordering::Relaxed),
+            command_ms: self.metrics.deletion_command_ms.load(Ordering::Relaxed),
+            retry_wait_ms: self.metrics.deletion_retry_wait_ms.load(Ordering::Relaxed),
+            retries: self.metrics.deletion_retries.load(Ordering::Relaxed),
+            deletes: self.metrics.deletion_requests.load(Ordering::Relaxed),
+        }
     }
 
     fn metadata_read_metrics(&self) -> crate::MetadataReadMetrics {

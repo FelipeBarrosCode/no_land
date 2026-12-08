@@ -218,6 +218,7 @@ impl Backend for DesktopBackend {
         // is running. The cache is memory-only, like the existing secure store.
         let _ = self.sanitize(Value::Null).await;
         let app = &self.app;
+        use crate::services::instance_lifecycle::{ActionAccess, InstanceLifecycleService};
         let _action = if matches!(
             tool,
             "ssh_exec"
@@ -236,10 +237,17 @@ impl Backend for DesktopBackend {
         ) || (tool == "instance_power" && args["action"] == "start")
         {
             Some(
-                crate::services::instance_lifecycle::InstanceLifecycleService::begin_action(
+                InstanceLifecycleService::begin_compatible_action(
                     &self.context,
                     id(&args)?,
                     tool,
+                    if remote::workspace_transfer(tool, &args) {
+                        ActionAccess::WorkspaceTransfer
+                    } else if matches!(tool, "files_upload" | "files_download") {
+                        ActionAccess::FileTransfer
+                    } else {
+                        ActionAccess::Exclusive
+                    },
                 )
                 .await
                 .map_err(|e| e.to_string())?,
@@ -403,7 +411,7 @@ impl Backend for DesktopBackend {
                 )
             }
             "instance_destroy" => pack(
-                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?, None)
+                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?)
                     .await,
             ),
             "instance_power" => {

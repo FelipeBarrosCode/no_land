@@ -19,6 +19,7 @@ const DETAIL_KEYS: &[&str] = &[
     "terminal_pack_cache_cleanup",
     "repository_admission",
     "completion",
+    "deletion",
 ];
 
 pub(crate) fn retain(agent: &StateAgent, operation: &mut OperationRecord) -> Result<()> {
@@ -55,7 +56,11 @@ pub(crate) fn clear_completed_progress(
     operation: &OperationRecord,
 ) -> Result<()> {
     let admission = &operation.detail_json["repository_admission"];
-    if admission["cleanup_required"] != true {
+    let deletion = operation
+        .detail_json
+        .get("deletion")
+        .filter(|_| operation.kind == "delete");
+    if admission["cleanup_required"] != true && deletion.is_none() {
         return agent
             .db
             .set_operation_progress(operation.operation_id, None);
@@ -66,11 +71,16 @@ pub(crate) fn clear_completed_progress(
         .unwrap_or_else(|| OperationProgress::new(&operation.state, 0));
     progress.phase = operation.state.clone();
     progress.updated_at = chrono::Utc::now();
-    progress.message = Some("Operation completed; repository claim cleanup is required".into());
+    if admission["cleanup_required"] == true {
+        progress.message = Some("Operation completed; repository claim cleanup is required".into());
+    }
     if !progress.detail_json.is_object() {
         progress.detail_json = serde_json::json!({});
     }
     progress.detail_json["repository_admission"] = admission.clone();
+    if let Some(deletion) = deletion {
+        progress.detail_json["deletion"] = deletion.clone();
+    }
     agent
         .db
         .set_operation_progress(operation.operation_id, Some(&progress))

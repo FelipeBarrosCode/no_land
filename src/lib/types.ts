@@ -263,7 +263,9 @@ export interface DockerRelaySnapshot {
   sequence: number;
   elapsed_ms: number;
   state: "starting" | "active" | "stopped" | "failed";
-  failure: "session_failed" | "datagrams_unavailable" | "capacity_below_budget" | "lifetime_expired" | null;
+  failure: "session_failed" | "datagrams_unavailable" | "capacity_below_budget" | "lifetime_expired"
+    | "turn_allocation_failed" | "turn_transport_failed" | "quic_setup_failed" | null;
+  route?: "direct" | "cloudflare_turn";
   rtt_us: number | null;
   sampled_rtt_change_us: number | null;
   max_datagram_bytes: number | null;
@@ -294,6 +296,7 @@ export interface InstanceConnectionStatusResponse {
   network: InstanceNetworkState;
   manualTurnSwitchingEnabled: boolean;
   automaticSelectionEnabled: boolean;
+  dockerPreference?: ConnectionPreference | null;
   dockerRelay?: DockerRelaySessionDiagnostics | null;
 }
 
@@ -534,6 +537,7 @@ export interface InstanceDisplayStatus {
   outputName: string | null;
   activeMode: DisplayModeSpec | null;
   selectedMode: DisplayModeSpec | null;
+  availableModes?: DisplayModeSpec[];
   xorgActive: boolean;
   sunshineActive: boolean;
   profileUpdateRequired: boolean;
@@ -575,6 +579,7 @@ export interface ProvisionedServerState {
   micAutoConnect: boolean;
   display: RemoteDisplayState;
   network: InstanceNetworkState;
+  dockerConnectionPreference?: ConnectionPreference;
   lastState: OrchestrationState;
   lastError: string | null;
   steps: ProvisionedServerSteps;
@@ -734,8 +739,22 @@ export interface LaunchLibraryResponse {
   launchPcAvailable: boolean;
   cloudCatalogState: "notChecked" | "available" | "empty" | "failed";
   catalogUnavailableReason?: string;
+  inventoryUnavailableReason?: string;
   catalogReadOnly?: boolean;
   items: LaunchLibraryItem[];
+}
+
+export interface LaunchLibraryRestore {
+  requestId: string;
+  instanceId: number;
+  appId: string;
+  displayName: string;
+  bundleId: string;
+  profileId: string;
+  job: LaunchSoftwareJob | null;
+  progress: SharedStorageProgressEvent | null;
+  error: string | null;
+  dismissed: boolean;
 }
 
 export interface LaunchSoftwareJob {
@@ -1174,6 +1193,7 @@ export interface StorageDeletionProgress {
   validated_packs: number;
   completed_objects: number;
   total_objects: number;
+  verified_objects?: number;
   completed_packs: number;
   total_packs: number;
   verified_absent_bytes: number;
@@ -1185,7 +1205,21 @@ export interface StorageDeletionProgress {
     rclone_invocations: number;
     remote_stat_calls: number;
     remote_list_calls: number;
+    remote_download_calls?: number;
+    bytes_downloaded?: number;
   };
+  phases?: {
+    phase: string;
+    elapsed_ms: number;
+    storage: StorageDeletionProgress["storage_metrics"];
+    commands: {
+      attempts: number;
+      command_ms: number;
+      retry_wait_ms: number;
+      retries: number;
+      deletes: number;
+    };
+  }[];
 }
 
 export type BackupFinalizationStage =

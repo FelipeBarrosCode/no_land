@@ -10,6 +10,7 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -38,6 +39,7 @@ struct Observation {
     output_name: Option<String>,
     active_mode: Option<DisplayModeSpec>,
     selected_mode: Option<DisplayModeSpec>,
+    available_modes: Vec<DisplayModeSpec>,
     xorg_active: bool,
     sunshine_active: bool,
 }
@@ -47,11 +49,11 @@ struct Observation {
 struct Report {
     nonce: String,
     result: String,
-    status: Option<Observation>,
+    status: Option<Value>,
 }
 
 fn invalid_report() -> AppError {
-    AppError::Provisioning("Docker control failed or returned an invalid report. Check the pinned SSH connection and managed runtime; no automatic repair was attempted.".into())
+    AppError::Provisioning("Docker control failed or returned an invalid report. Check the pinned SSH connection and managed runtime.".into())
 }
 
 async fn check_scope(context: &AppContext, key: &str, id: u64) -> AppResult<()> {
@@ -112,9 +114,26 @@ async fn control(
     id: u64,
     action: &str,
     mode: Option<DisplayModeSpec>,
+    play_key: Option<&str>,
 ) -> AppResult<(Observation, String)> {
+    let (status, key) = control_request(context, id, action, mode, play_key, None).await?;
+    Ok((
+        serde_json::from_value(status).map_err(|_| invalid_report())?,
+        key,
+    ))
+}
+
+async fn control_request(
+    context: &AppContext,
+    id: u64,
+    action: &str,
+    mode: Option<DisplayModeSpec>,
+    play_key: Option<&str>,
+    sunshine_request: Option<Value>,
+) -> AppResult<(Value, String)> {
     require_docker_test_build()?;
-    let _orchestration = if action != "status" {
+    let read_only = matches!(action, "status" | "sunshine-read");
+    let _orchestration = if !read_only && action != "recover" {
         let guard = context.orchestration_guard.try_lock().map_err(|_| AppError::Provisioning(
             "Stop Docker Play/provisioning and wait for current operations before changing the display or restarting services.".into()))?;
         if *guard || context.is_stream_network_active() || docker_play::ensure_play_idle().is_err()
@@ -130,11 +149,14 @@ async fn control(
     };
     let snapshot = context.load_state().await;
     let key = snapshot.credentials.vast_api_key;
+    if play_key.is_some_and(|expected| expected != key) {
+        return Err(AppError::Cancelled);
+    }
     if id == 0 || key.trim().is_empty() {
         return Err(AppError::Authentication);
     }
     let ssh_started = AtomicBool::new(false);
-    let drain_started = (action != "status").then_some(&ssh_started);
+    let drain_started = (!read_only).then_some(&ssh_started);
     let observation = scoped(context, &key, id, drain_started, async {
         let vast = VastApiClient::new(context.http_client.clone(), context.config.vast_base_url.clone(), key.clone());
         let instances = tokio::time::timeout(Duration::from_secs(10), vast.list_instances()).await
@@ -161,10 +183,12 @@ async fn control(
             ssh_password: String::new(),
         };
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let encoded = STANDARD.encode(serde_json::to_vec(&mode)?);
+        let encoded = if sunshine_request.is_some() { String::new() } else {
+            STANDARD.encode(serde_json::to_vec(&mode)?)
+        };
         // Only fixed code and validated, non-secret identifiers enter argv. The
         // script travels on stdin and cannot install anything in control-v1 mode.
-        let line = format!("/usr/bin/python3 -I -B - control-v1 {nonce} {action} {id} {encoded}");
+        let line = format!("/usr/bin/python3 -I -B - control-v1 {nonce} {action} {id} '{encoded}'");
         let mut command = remote.pinned_automation_command(&line, &known_hosts)?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         check_scope(context, &key, id).await?;
@@ -176,14 +200,46 @@ async fn control(
             let stdout = child.stdout.take().ok_or_else(invalid_report)?;
             let stderr = child.stderr.take().ok_or_else(invalid_report)?;
             let send = async {
+                if let Some(payload) = sunshine_request {
+                    let encoded = STANDARD.encode(serde_json::to_vec(&payload)?);
+                    let prefix = format!("import base64, json\nSUNSHINE_REQUEST = json.loads(base64.b64decode('{encoded}', validate=True))\n");
+                    input.write_all(prefix.as_bytes()).await.map_err(|_| invalid_report())?;
+                }
                 input.write_all(SCRIPT.as_bytes()).await.map_err(|_| invalid_report())?;
                 input.shutdown().await.map_err(|_| invalid_report())?;
                 drop(input);
                 Ok::<_, AppError>(())
             };
-            let (_, bytes, _) = tokio::try_join!(send, bounded_output(stdout), bounded_output(stderr))?;
+            // SSH can close its stdin early on a connection/authentication error.
+            // Collect the exit status before reporting that as a protocol failure.
+            let (sent, bytes, diagnostics) =
+                tokio::join!(send, bounded_output(stdout), bounded_output(stderr));
             let exit = child.wait().await.map_err(|_| invalid_report())?;
-            let report: Report = serde_json::from_slice(&bytes).map_err(|_| invalid_report())?;
+            if exit.code() == Some(255) {
+                let diagnostics = diagnostics?;
+                let diagnostic = String::from_utf8_lossy(&diagnostics);
+                let reason = if diagnostic.contains("Host key verification failed")
+                    || diagnostic.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+                {
+                    "The rental SSH host key could not be verified."
+                } else if diagnostic.contains("Permission denied") {
+                    "The rental rejected the managed SSH authentication."
+                } else {
+                    "The managed SSH connection closed before Docker control completed."
+                };
+                return Err(AppError::Provisioning(reason.into()));
+            }
+            sent?;
+            diagnostics?;
+            let bytes = bytes?;
+            let report: Report = serde_json::from_slice(&bytes).map_err(|error| {
+                AppError::Provisioning(format!(
+                    "Docker control returned an invalid JSON response (line {}, column {}, SSH exit {}).",
+                    error.line(),
+                    error.column(),
+                    exit.code().map_or_else(|| "signal".to_owned(), |code| code.to_string())
+                ))
+            })?;
             if report.nonce != nonce { return Err(invalid_report()); }
             if report.result != "ok" || !exit.success() {
                 let message = match report.result.as_str() {
@@ -192,6 +248,11 @@ async fn control(
                     "startup_busy" => "The managed runtime is busy. Wait for provisioning or another display/service operation to finish.",
                     "session_not_ready" => "The managed desktop/audio/Sunshine did not become healthy. No host or container reboot was attempted; bounded supervisor logs remain in /opt/noland/runtime/control/.",
                     "mode_apply_failed" => "The requested display mode could not be verified. Read display status again before retrying; the saved selection was not updated.",
+                    "sunshine_auth" => "Sunshine rejected the management credentials.",
+                    "sunshine_api_unavailable" => "The authenticated Sunshine API on the rental's loopback did not return a valid response.",
+                    "invalid_sunshine_settings" => "Docker Sunshine settings support only NVENC preset (1–7) and FEC percentage (0–100).",
+                    "sunshine_settings_rolled_back" => "The new Sunshine settings could not be verified. The previous configuration was restored.",
+                    "sunshine_settings_recovery_required" => "Sunshine did not recover after applying settings. Use managed service recovery before retrying.",
                     "configuration_changed" | "unsafe_runtime_path" | "account_changed" => "Managed Docker runtime ownership or configuration checks failed. Existing state was preserved; explicit repair/re-provisioning is required.",
                     _ => "Docker control could not verify the managed runtime, private supervisor, or idle Sunshine state. No automatic installation, provisioning, or trust enrollment was attempted.",
                 };
@@ -203,8 +264,53 @@ async fn control(
     Ok((observation, key))
 }
 
+pub(crate) async fn sunshine_settings(
+    context: &AppContext,
+    id: u64,
+    action: &str,
+    username: &str,
+    password: &str,
+    settings: &std::collections::HashMap<String, Value>,
+) -> AppResult<std::collections::HashMap<String, Value>> {
+    if username.is_empty()
+        || username.len() > 1024
+        || username.contains(':')
+        || password.is_empty()
+        || password.len() > 4096
+        || settings.len() > 2
+        || settings.iter().any(|(key, value)| {
+            !matches!(key.as_str(), "nvenc_preset" | "fec_percentage")
+                || !(value.is_u64() || value.as_str().is_some_and(|text| text.len() <= 3))
+        })
+    {
+        return Err(AppError::InvalidInput(
+            "Invalid Docker Sunshine credentials or settings.".into(),
+        ));
+    }
+    let _action = if action == "sunshine-read" {
+        None
+    } else {
+        Some(InstanceLifecycleService::begin_action(context, id, "docker-sunshine-settings").await?)
+    };
+    let request = serde_json::json!({"username":username,"password":password,"settings":settings});
+    let (status, _) = control_request(context, id, action, None, None, Some(request)).await?;
+    let values: std::collections::HashMap<String, Value> =
+        serde_json::from_value(status).map_err(|_| invalid_report())?;
+    if values.iter().any(|(key, value)| {
+        let range = match key.as_str() {
+            "nvenc_preset" => 1..=7,
+            "fec_percentage" => 0..=100,
+            _ => return true,
+        };
+        !value.as_u64().is_some_and(|number| range.contains(&number))
+    }) {
+        return Err(invalid_report());
+    }
+    Ok(values)
+}
+
 fn display_status(
-    observation: Observation,
+    mut observation: Observation,
     profile: DisplayProfile,
     edid: &str,
 ) -> AppResult<InstanceDisplayStatus> {
@@ -232,6 +338,8 @@ fn display_status(
         .decode(edid)
         .map_err(|_| AppError::InvalidInput("Invalid desired EDID".into()))?;
     let desired_hash = hex::encode(Sha256::digest(bytes));
+    observation.available_modes.retain(|mode| mode.validate().is_ok());
+    observation.available_modes.dedup();
     Ok(InstanceDisplayStatus {
         desired_profile: profile,
         profile_update_required: desired_hash != observation.installed_profile_hash,
@@ -240,6 +348,7 @@ fn display_status(
         output_name: observation.output_name,
         active_mode: observation.active_mode,
         selected_mode: observation.selected_mode,
+        available_modes: Some(observation.available_modes),
         xorg_active: observation.xorg_active,
         sunshine_active: observation.sunshine_active,
     })
@@ -251,7 +360,11 @@ pub(crate) async fn status(
     profile: DisplayProfile,
     edid: &str,
 ) -> AppResult<InstanceDisplayStatus> {
-    display_status(control(context, id, "status", None).await?.0, profile, edid)
+    display_status(
+        control(context, id, "status", None, None).await?.0,
+        profile,
+        edid,
+    )
 }
 
 pub(crate) async fn apply(
@@ -263,12 +376,8 @@ pub(crate) async fn apply(
 ) -> AppResult<ApplyDisplayModeResult> {
     mode.validate()
         .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-    if !profile.advertised_modes.contains(&mode) {
-        return Err(AppError::InvalidInput(
-            "The requested mode is not in the desired display profile".into(),
-        ));
-    }
-    let (observation, key) = control(context, id, "apply", Some(mode)).await?;
+    // The pinned remote control checks Xorg's current mode list before applying.
+    let (observation, key) = control(context, id, "apply", Some(mode), None).await?;
     let status = display_status(observation, profile, edid)?;
     context
         .update_state(|state| {
@@ -300,6 +409,18 @@ pub(crate) async fn apply(
 }
 
 pub(crate) async fn restart(context: &AppContext, id: u64) -> AppResult<String> {
-    control(context, id, "restart", None).await?;
-    Ok("Managed Docker KDE desktop, audio, and Sunshine restarted and verified. Xorg, the relay, container, and host were not restarted.".into())
+    control(context, id, "restart", None, None).await?;
+    Ok("Managed Docker desktop, audio, and Sunshine restarted and verified. Missing private supervisor and Xorg services were recovered.".into())
+}
+
+/// Play holds lifecycle and orchestration admission throughout recovery and relay
+/// setup. Reacquiring those locks here would deadlock or reject our own Play.
+pub(crate) async fn recover_for_play(
+    context: &AppContext,
+    id: u64,
+    api_key: &str,
+    _admission: &tokio::sync::MutexGuard<'_, bool>,
+) -> AppResult<()> {
+    control(context, id, "recover", None, Some(api_key)).await?;
+    Ok(())
 }

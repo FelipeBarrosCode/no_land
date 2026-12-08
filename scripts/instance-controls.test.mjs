@@ -17,6 +17,61 @@ function compile(source, mocks = {}, globals = {}) {
   return exports;
 }
 
+test('the Play picker restores cloud software on the first click and only launches a verified app', () => {
+  const calls = [];
+  const store = {
+    libraryRestores: {},
+    startLibraryRestore: (id, item) => { calls.push(['restore', id, item.appId]); },
+  };
+  const { LaunchLibraryModal } = compile(read('src/features/launch-library/LaunchLibraryModal.tsx'), {
+    react: {
+      useEffect() {},
+      useMemo: (compute) => compute(),
+      useState: (initial) => [initial === false ? true : initial, () => {}],
+    },
+    'react-router-dom': { useNavigate: () => () => {} },
+    '../../components/ui/Button': { Button: 'Button' },
+    '../../components/ui/ModalFrame': { ModalBody: 'ModalBody', ModalFrame: 'ModalFrame' },
+    '../../lib/i18n': { translate: (key) => key, useLocalization: () => ({ t: (key) => key }) },
+    '../../store/appStore': { useAppStore: (selector) => selector(store) },
+    './LaunchLibraryCard': { LaunchPcCard: 'LaunchPcCard', SoftwareLaunchCard: 'SoftwareLaunchCard' },
+  });
+  const item = {
+    appId: 'desktop:game', displayName: 'Cloud Game', artworkKey: 'game', aliases: [],
+    inSharedStorage: true, launchable: false, restoreRequired: true, latestBundleId: 'bundle',
+  };
+  const render = (software) => LaunchLibraryModal({
+    instanceId: 42, instanceLabel: 'Rental', profileId: 'cloud', launchPcAvailable: true,
+    library: { instanceId: 42, launchPcAvailable: true, items: [software] },
+    job: null, launchingAppId: null, artwork: {}, artworkLoading: {},
+    onLaunchSoftware: (id, appId) => { calls.push(['launch', id, appId]); },
+  });
+  function find(node, type) {
+    if (Array.isArray(node)) return node.map((child) => find(child, type)).find(Boolean);
+    if (node?.type === type) return node.props;
+    const children = node?.props?.children;
+    return children == null ? undefined : find(children, type);
+  }
+  const cloudCard = find(render(item), 'SoftwareLaunchCard');
+  assert.equal(cloudCard.canRestore, true);
+  assert.equal(cloudCard.disabled, false);
+  cloudCard.onLaunch();
+  assert.deepEqual(calls, [['restore', 42, 'desktop:game']]);
+
+  store.libraryRestores = {
+    game: { instanceId: 42, appId: item.appId, profileId: 'cloud', bundleId: 'bundle', job: null },
+  };
+  assert.equal(find(render(item), 'SoftwareLaunchCard').disabled, true);
+  assert.equal(find(render(item), 'LaunchPcCard').disabled, false);
+  assert.equal(calls.length, 1);
+
+  store.libraryRestores.game.job = { status: 'completed', finishedAt: 'now' };
+  const installedCard = find(render({ ...item, launchable: true, restoreRequired: false }), 'SoftwareLaunchCard');
+  assert.equal(installedCard.canRestore, false);
+  installedCard.onLaunch();
+  assert.deepEqual(calls, [['restore', 42, 'desktop:game'], ['launch', 42, 'desktop:game']]);
+});
+
 test('shared dropdown keyboard navigation skips disabled options and Escape does not commit', () => {
   let active = null;
   const changes = [];
@@ -116,6 +171,7 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   let resolveRental;
   let enrollment = 'required';
   let dockerPage = 1;
+  let searchingDocker = false;
   let pricedStorage = 100;
   let quoteRequest;
   let preferredCountry = 'GLOBAL';
@@ -146,7 +202,7 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
     '../feedback/feedbackStore': { useFeedbackStore: (select) => select({ status: { rentalEnrollment: enrollment } }) },
     '../feedback/useFeedbackSummaries': { useFeedbackSummaries: () => ({ summaries: {} }) },
     './useDockerTestOffers': {
-      useDockerTestOffers: () => ({ available: true, page: dockerPage, setPage: (next) => { dockerPage = next; }, refresh() {},
+      useDockerTestOffers: () => ({ available: true, loading: searchingDocker, page: dockerPage, setPage: (next) => { dockerPage = next; }, refresh() {},
         market: { ...market, page: dockerPage, hasNextPage: dockerPage === 1,
           offers: [{ hourlyMicrousd: 185_000, offer: candidate('docker', 41 + dockerPage) }] } }),
       useDockerStorageQuote: (request) => {
@@ -161,9 +217,9 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
       return new Promise((resolve) => { resolveRental = resolve; });
     } },
   }, { window: { addEventListener() {}, removeEventListener() {} } });
-  const render = () => {
+  const render = (searchingOffers = false) => {
     cursor = 0;
-    return ServerPickerModal({ open: true, offers: [candidate('kvm')],
+    return ServerPickerModal({ open: true, searchingOffers, offers: [candidate('kvm')],
       availableCountries: [{ code: 'IS', offerCount: 2 }, { code: 'US', offerCount: 0 }], offersPage: 1,
       serverPreferences: { dockerTemplateHash: 'template', storageGb: 100, geolocationCountryCode: preferredCountry }, busy: false,
       onManualLocationSave: async () => {}, onUpdateServerPreferences: async ({ geolocationCountryCode }) => { preferredCountry = geolocationCountryCode; selectedCountries.push(geolocationCountryCode); },
@@ -182,6 +238,10 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
     find(node.props.children, (child) => child?.type === 'span' && child.props.children === label));
   const review = 'generated.8187bebd12c29bf6';
   const approve = 'offers.rental.confirm';
+  const spinner = (tree) => find(tree, (node) => node?.type === 'span' &&
+    (node.props.className ?? '').includes('motion-safe:animate-spin'));
+  assert.ok(spinner(render(true)));
+  assert.equal(spinner(render()), undefined);
   assert.ok(badge(render(), 'runtime.kvm'));
   await new Promise(setImmediate);
   const dropdown = (tree) => find(tree, (node) => node?.type === 'dropdown');
@@ -191,18 +251,19 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   await new Promise(setImmediate);
   assert.deepEqual(selectedCountries, ['IS']);
   button(render(), review).onClick();
-  assert.equal(button(render(), approve).disabled, true);
-  button(render(), approve).onClick();
-  assert.equal(calls.length, 0);
-  button(render(), 'feedback.program.review').onClick();
-  find(render(), (node) => node?.type === 'feedback-dialog').props.onClose();
-  enrollment = 'ready';
+  for (const status of ['required', 'pending', 'unavailable']) {
+    enrollment = status;
+    assert.equal(button(render(), approve).disabled, false, `KVM does not require feedback enrollment: ${status}`);
+  }
   button(render(), approve).onClick();
   await new Promise(setImmediate);
   assert.deepEqual(calls, [{ key: 'vast:kvm:42:on-demand', disk: 100 }]);
 
-  enrollment = 'required';
   button(render(), 'runtime.docker').onClick();
+  searchingDocker = true;
+  assert.ok(spinner(render()));
+  searchingDocker = false;
+  assert.equal(spinner(render()), undefined);
   assert.ok(badge(render(), 'runtime.docker'));
   assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'BR'));
   assert.equal(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'IS'), undefined);
@@ -469,8 +530,8 @@ test('Docker export shows unmapped apps and submits only available apps through 
 
 test('Docker provisioning shows allocation and job progress in a dismissible spinner modal', () => {
   const source = read('src/features/provisioning/DockerProvisioningStatus.tsx');
-  const names = ['verifyRental', 'waitForSsh', 'prepareContainer', 'installCompatibilityRuntime', 'prepareNvidia', 'uploadSunshine', 'installSunshine', 'uploadRelay', 'installRelay',
-    'configureDesktop', 'startSunshine', 'installDefaultApps', 'startRelay', 'pairMoonlight', 'complete'];
+  const names = ['verifyRental', 'waitForSsh', 'selectRentalArtifacts', 'prepareContainer', 'installCompatibilityRuntime', 'prepareNvidia', 'uploadSunshine', 'installSunshine', 'uploadRelay', 'installRelay',
+    'configureDesktop', 'installSharedStorage', 'startSunshine', 'installAppRuntime', 'installDefaultApps', 'startRelay', 'pairMoonlight', 'complete'];
   function render({ allocation = null, job, error, dismissed = false } = {}) {
     let stateIndex = 0;
     const { DockerProvisioningStatus } = compile(source, {
@@ -507,10 +568,14 @@ test('Docker provisioning shows allocation and job progress in a dismissible spi
       if (!failed) assert.equal(loader.props.action.stage, name);
     }
   }
-  const success = render({ job: { status: 'succeeded', stage: 'complete', completedStages: names, updatedAt: new Date().toISOString() } });
+  const success = render({ job: { status: 'succeeded', stage: 'complete', completedStages: names, rentalArchitecture: 'x86_64', updatedAt: new Date().toISOString() } });
   assert.ok(success.filter((node) => node.type === 'li').every((row) => row.props['data-status'] === 'completed'));
   assert.ok(success.some((node) => node.props.children === 'provisioning.docker.installComplete'));
   assert.equal(success.some((node) => node.type === 'modal'), false);
+  const armStages = names.filter((stage) => !['installAppRuntime', 'installDefaultApps'].includes(stage));
+  const arm = render({ job: { status: 'succeeded', stage: 'complete', completedStages: armStages, rentalArchitecture: 'aarch64', updatedAt: new Date().toISOString() } });
+  assert.deepEqual(arm.filter((node) => node.type === 'li').map((node) => node.props['data-stage']), armStages);
+  assert.equal(arm.find((node) => node.props.role === 'progressbar').props['aria-valuenow'], 100);
   const allocation = render({ allocation: { phase: 'allocating' } });
   assert.equal(allocation.find((node) => node.type === 'loader').props.action.mode, 'indeterminate');
   assert.equal(render({ allocation: { phase: 'allocating' }, dismissed: true }).some((node) => node.type === 'modal'), false);
@@ -695,7 +760,7 @@ test('both quit paths use one native batch with a post-delete inventory check', 
   const coordinator = read('src-tauri/src/services/app_exit.rs');
   assert.match(coordinator, /destroy_rentals_and_quit\(&handle, Some\(generation\)\)\.await/);
   assert.match(coordinator, /destroy_rentals_and_quit\(&app, None\)\.await/);
-  assert.match(coordinator, /let rentals = list_for_quit\(&api\)\.await\?;[\s\S]*?for id in rentals[\s\S]*?reserve_destroy\(context\.inner\(\), id, true\)[\s\S]*?let remaining = list_for_quit\(&api\)\.await\?;[\s\S]*?if !remaining\.is_empty\(\)[\s\S]*?exit_state\.approve\(\)/);
+  assert.match(coordinator, /let rentals = list_for_quit\(&api\)\.await\?;[\s\S]*?for id in rentals[\s\S]*?reserve_destroy\(context\.inner\(\), id\)[\s\S]*?let remaining = list_for_quit\(&api\)\.await\?;[\s\S]*?if !remaining\.is_empty\(\)[\s\S]*?exit_state\.approve\(\)/);
 });
 
 test('Manage cloud PCs cancels the pending native quit and navigates without exiting', async () => {

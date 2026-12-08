@@ -49,13 +49,13 @@ use crate::{
     mic_client::device_list::MicrophoneDevice,
     models::{
         app_state::{
-            BackupStatusResponse, ConnectionProvider, EdidMode, InstanceMicConfig,
-            InstanceMicRuntimeStatus, LocationSource, ManualLocationInput, MicQualityProfile,
-            MicSessionResponse, MicSettingsUpdate, MoonlightPreferences, OfferCandidate,
-            OnboardingPayload, OrchestrationState, PersistedAppState, PostWireGuardSetupState,
-            RentedInstanceSummary, ServerPreferences, ServerPreferencesUpdate, SetupStage,
-            SharedStorageInstanceStatus, SharedStorageSettingsResponse,
-            SharedStorageSettingsUpdate,
+            BackupStatusResponse, ConnectionPreference, ConnectionProvider, EdidMode,
+            InstanceMicConfig, InstanceMicRuntimeStatus, LocationSource, ManualLocationInput,
+            MicQualityProfile, MicSessionResponse, MicSettingsUpdate, MoonlightPreferences,
+            OfferCandidate, OnboardingPayload, OrchestrationState, PersistedAppState,
+            PostWireGuardSetupState, RentedInstanceSummary, ServerPreferences,
+            ServerPreferencesUpdate, SetupStage, SharedStorageInstanceStatus,
+            SharedStorageSettingsResponse, SharedStorageSettingsUpdate,
         },
         events::ProvisioningEvent,
         vast::VastInstance,
@@ -93,8 +93,9 @@ use crate::{
         display_profile::{
             build_display_profile, DisplayModeSpec, DisplayProfile, DisplayProfileSource,
         },
+        docker_play::RelaySelection,
         health_check::{run_system_health_report, SystemHealthReport},
-        instance_lifecycle::InstanceLifecycleService,
+        instance_lifecycle::{ActionAccess, InstanceActionGuard, InstanceLifecycleService},
         location::LocationService,
         mic_passthrough::MicPassthroughService,
         moonlight::detect_client_display_for_provisioning,
@@ -2501,10 +2502,6 @@ pub async fn start_play_flow(
         crate::services::provider_creation::require_kvm_recovery(attempt)?;
     } else if let Some(offer) = &snapshot.selected_offer {
         crate::services::runtime_backend::require_new_rental(offer.execution_backend)?;
-        context
-            .feedback
-            .require_rental_enrollment(context.inner(), offer.execution_backend)
-            .await?;
     }
     stop_active_stream_if_needed(&app, moonlight.inner()).await?;
     OrchestrationService::start_play_flow(app, context.inner().clone()).await?;
@@ -2741,6 +2738,7 @@ pub async fn start_play_existing_instance(
                         instance_id,
                         context.inner(),
                         moonlight.inner(),
+                        None,
                     ))
                     .await
                 });
@@ -2770,6 +2768,7 @@ pub async fn start_play_existing_instance(
             instance_id,
             context.inner(),
             moonlight.inner(),
+            None,
         ))
         .await
     }
@@ -2793,6 +2792,65 @@ struct ActiveDockerPlay {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     relay: Option<crate::services::docker_stream_transport::RelaySession>,
     admission: crate::services::docker_play::PlayAdmission,
+}
+
+async fn save_docker_preference(
+    context: &AppContext,
+    api_key: &str,
+    instance_id: u64,
+    preference: ConnectionPreference,
+) -> AppResult<()> {
+    let mut saved = false;
+    context
+        .update_state(|state| {
+            if state.credentials.vast_api_key != api_key
+                || (preference == ConnectionPreference::CloudflareTurn
+                    && !state.cloudflare_turn.enabled)
+            {
+                return;
+            }
+            if let Some(server) = state.provisioned_servers.iter_mut().find(|server| {
+                server.instance_id == instance_id
+                    && server.execution_backend
+                        == Some(crate::models::app_state::ExecutionBackend::Docker)
+            }) {
+                server.docker_connection_preference = preference;
+                saved = true;
+            }
+        })
+        .await?;
+    if saved {
+        Ok(())
+    } else {
+        Err(AppError::Cancelled)
+    }
+}
+
+pub(super) async fn set_docker_play_preference(
+    context: &AppContext,
+    api_key: &str,
+    instance_id: u64,
+    preference: ConnectionPreference,
+) -> Result<(), FrontendError> {
+    let _serial = DOCKER_PLAY_LOCK.lock().await;
+    InstanceLifecycleService::ensure_not_destroying(instance_id)?;
+    let state = context.load_state().await;
+    if state.credentials.vast_api_key != api_key {
+        return Err(AppError::Cancelled.into());
+    }
+    if preference == ConnectionPreference::CloudflareTurn
+        && (!state.cloudflare_turn.enabled
+            || !crate::services::docker_stream_transport::desktop_turn_supported())
+    {
+        return Err(AppError::InvalidInput(
+            "Cloudflare TURN needs enabled credentials and a TURN-capable desktop relay.".into(),
+        )
+        .into());
+    }
+    // Direct and TURN currently use different relay sessions. Apply the
+    // preference when connecting, so saving settings never tears down playback.
+    save_docker_preference(context, api_key, instance_id, preference).await?;
+    Ok(())
 }
 
 pub(super) fn docker_play_diagnostics(
@@ -3032,6 +3090,7 @@ async fn start_docker_play(
     moonlight: &MoonlightManager,
     instance_id: u64,
     launch_input: Option<&MoonlightStartStreamInput>,
+    action: Option<&InstanceActionGuard>,
 ) -> Result<MoonlightStartStreamResponse, FrontendError> {
     if !cfg!(debug_assertions) {
         return Err(AppError::InvalidInput(
@@ -3099,6 +3158,8 @@ async fn start_docker_play(
                     instance_id,
                     &scope.api_key,
                     scope.generation,
+                    action,
+                    RelaySelection::SavedPreference,
                 ))
                 .await?;
                 let (host_id, profile) = scope.track_prepared_relay(prepared)?;
@@ -3191,6 +3252,7 @@ async fn reconnect_docker_play(
     scope: &DockerPlayScope,
     app_id: u32,
     preferences: &StreamPreferences,
+    action: &InstanceActionGuard,
 ) -> Result<(), FrontendError> {
     let old_relay = DOCKER_PLAY_ACTIVE.lock().ok().and_then(|active| {
         active
@@ -3198,6 +3260,11 @@ async fn reconnect_docker_play(
             .filter(|active| active.generation == scope.generation)
             .and_then(|active| active.relay.clone())
     });
+    let selection = if let Some(relay) = &old_relay {
+        RelaySelection::AfterDisconnect(relay.route)
+    } else {
+        RelaySelection::SavedPreference
+    };
     if let Some(relay) = old_relay {
         relay.stop().await?;
     }
@@ -3209,6 +3276,8 @@ async fn reconnect_docker_play(
         scope.instance_id,
         &scope.api_key,
         scope.generation,
+        Some(action),
+        selection,
     ))
     .await?;
     let (host_id, profile) = scope.track_prepared_relay(prepared)?;
@@ -3396,14 +3465,25 @@ async fn supervise_docker_play(
             .run(
                 context.inner(),
                 moonlight.inner(),
-                Box::pin(reconnect_docker_play(
-                    &app,
-                    context.inner(),
-                    moonlight.inner(),
-                    &scope,
-                    app_id,
-                    &preferences,
-                )),
+                Box::pin(async {
+                    let action = InstanceLifecycleService::begin_compatible_action(
+                        context.inner(),
+                        scope.instance_id,
+                        "reconnecting the stream",
+                        ActionAccess::Stream,
+                    )
+                    .await?;
+                    reconnect_docker_play(
+                        &app,
+                        context.inner(),
+                        moonlight.inner(),
+                        &scope,
+                        app_id,
+                        &preferences,
+                        &action,
+                    )
+                    .await
+                }),
             )
             .await;
         match result {
@@ -3479,6 +3559,7 @@ pub(super) async fn start_launch_pc_for_instance(
     instance_id: u64,
     context: &AppContext,
     moonlight: &MoonlightManager,
+    action: Option<&InstanceActionGuard>,
 ) -> Result<String, FrontendError> {
     if docker_play_instance(context, instance_id).await? {
         Box::pin(start_docker_play(
@@ -3487,6 +3568,7 @@ pub(super) async fn start_launch_pc_for_instance(
             moonlight,
             instance_id,
             None,
+            action,
         ))
         .await?;
         return Ok("embedded".to_string());
@@ -5425,6 +5507,20 @@ pub async fn get_storage_operation_status(
         .map_err(|_| AppError::InvalidInput("Invalid storage operation ID.".into()))?;
     // Read-only: no instance action lock, tool installation, agent deployment,
     // session minting or operation submission while a deletion is active.
+    if crate::services::shared_storage::docker_upload::selected(context.inner(), instance_id).await
+    {
+        let remote =
+            crate::services::shared_storage::docker_upload::remote(context.inner(), instance_id)
+                .await?;
+        return crate::services::shared_storage::docker_upload::operation_status(
+            context.inner(),
+            &remote,
+            instance_id,
+            &id.to_string(),
+        )
+        .await
+        .map_err(Into::into);
+    }
     let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
     crate::services::shared_storage::agent_runtime::call_agent_raw(
         &remote,
@@ -5636,14 +5732,8 @@ pub async fn destroy_instance(
     context: State<'_, AppContext>,
     moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
-    skip_backup: Option<bool>,
 ) -> Result<(), FrontendError> {
-    let reservation = InstanceLifecycleService::reserve_destroy(
-        context.inner(),
-        instance_id,
-        skip_backup.unwrap_or(true),
-    )
-    .await?;
+    let reservation = InstanceLifecycleService::reserve_destroy(context.inner(), instance_id).await?;
     teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
 
     InstanceLifecycleService::destroy_instance(context.inner(), reservation, None)
@@ -5888,8 +5978,11 @@ pub async fn open_remote_terminal(
     context: State<'_, AppContext>,
     instance_id: u64,
 ) -> Result<crate::services::remote_exec::TerminalSession, FrontendError> {
+    let action =
+        InstanceLifecycleService::begin_action(context.inner(), instance_id, "SSH terminal")
+            .await?;
     let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
-    tokio::task::spawn_blocking(move || remote.open_terminal(app))
+    tokio::task::spawn_blocking(move || remote.open_terminal(app, action))
         .await
         .map_err(|error| AppError::Command(format!("Terminal task failed: {error}")))?
         .map_err(Into::into)
@@ -6029,9 +6122,13 @@ pub async fn upload_paths_to_instance(
     local_paths: Vec<String>,
     destination: Option<String>,
 ) -> Result<DirectUploadResult, FrontendError> {
-    let _action =
-        InstanceLifecycleService::begin_action(context.inner(), instance_id, "files upload")
-            .await?;
+    let _action = InstanceLifecycleService::begin_compatible_action(
+        context.inner(),
+        instance_id,
+        "file upload",
+        ActionAccess::FileTransfer,
+    )
+    .await?;
     if local_paths.is_empty() {
         return Err(AppError::InvalidInput("Select at least one file or folder".into()).into());
     }
@@ -6597,6 +6694,7 @@ pub async fn moonlight_start_stream(
                 moonlight.inner(),
                 instance_id,
                 Some(&input),
+                None,
             ))
             .await;
         }

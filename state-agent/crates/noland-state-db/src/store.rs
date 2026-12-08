@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ use contention::DbLockTimings;
 
 use crate::schema::{
     MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
-    MIGRATION_V7,
+    MIGRATION_V7, MIGRATION_V8,
 };
 use crate::SCHEMA_VERSION;
 
@@ -156,6 +156,7 @@ impl StateDb {
         tx.execute_batch(MIGRATION_V5).map_err(db_err)?;
         tx.execute_batch(MIGRATION_V6).map_err(db_err)?;
         tx.execute_batch(MIGRATION_V7).map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V8).map_err(db_err)?;
         for version in 1..=SCHEMA_VERSION {
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
@@ -734,13 +735,24 @@ impl StateDb {
         app_id: &AppId,
         entries: &[RestoredPathAssociationInput],
     ) -> Result<()> {
+        self.upsert_explicit_path_associations(
+            app_id,
+            entries,
+            EvidenceKind::RestoredFromCommittedBundle,
+        )
+    }
+
+    pub fn upsert_explicit_path_associations(
+        &self,
+        app_id: &AppId,
+        entries: &[RestoredPathAssociationInput],
+        evidence_kind: EvidenceKind,
+    ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
 
-        let evidence = serde_json::to_string(&vec![Evidence::new(
-            EvidenceKind::RestoredFromCommittedBundle,
-        )])?;
+        let evidence = serde_json::to_string(&[Evidence::new(evidence_kind)])?;
         let now = now_secs();
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(db_err)?;
@@ -1449,6 +1461,32 @@ impl StateDb {
             )
             .optional()
             .map_err(db_err)
+    }
+
+    pub fn effective_path_exclusions(&self, app_id: &AppId) -> Result<BTreeSet<String>> {
+        let conn = self.lock()?;
+        // NULL app IDs can have duplicate rows in the legacy schema. Match the
+        // exact-path lookup: prefer the app rule, otherwise take the first global rule.
+        let mut stmt = conn
+            .prepare(
+                r#"WITH paths AS (
+                       SELECT DISTINCT canonical_path FROM path_policies
+                       WHERE app_id=?1 OR app_id IS NULL
+                   )
+                   SELECT p.canonical_path FROM paths p
+                   WHERE COALESCE(
+                       (SELECT policy FROM path_policies
+                        WHERE canonical_path=p.canonical_path AND app_id=?1),
+                       (SELECT policy FROM path_policies
+                        WHERE canonical_path=p.canonical_path AND app_id IS NULL
+                        ORDER BY rowid LIMIT 1)
+                   ) IN ('exclude','cache')"#,
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([app_id.as_str()], |row| row.get(0))
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<_, _>>().map_err(db_err)
     }
 
     pub fn record_seal(&self, seal: &SealRecord, state: SealState) -> Result<()> {

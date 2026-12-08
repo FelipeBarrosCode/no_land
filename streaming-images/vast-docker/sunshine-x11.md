@@ -10,7 +10,8 @@ Use a clean Sunshine checkout with its pinned submodules and usual Linux build d
 test "$(git rev-parse HEAD)" = 14ffa6fdaa53f7b51512be2b3d24f3939695403c || exit 1
 git apply --check "$overlay/sunshine-v2026.516.143833-x11.patch" || exit 1
 git apply "$overlay/sunshine-v2026.516.143833-x11.patch" || exit 1
-cp "$overlay/x11_input.c" "$overlay/x11_input.h" src/platform/linux/input/ || exit 1
+cp "$overlay/x11_input.c" "$overlay/x11_input.h" "$overlay/x11_gamepad.h" \
+   "$overlay/x11_gamepad_driver.hpp" src/platform/linux/input/ || exit 1
 cmake -S . -B build-x11 -DSUNSHINE_ENABLE_X11=ON -DSUNSHINE_NOLAND_X11_INPUT=ON &&
     cmake --build build-x11 --target sunshine
 ```
@@ -35,13 +36,22 @@ Docker Provision uses Vast’s injected NVIDIA runtime instead of VM driver repa
 
 The dedicated `noland-stream` session runs its own PipeWire, WirePlumber and
 `pipewire-pulse` processes, not the provider desktop's services. Private,
-root-owned configs use 48 kHz, quantum 256, a Docker-specific minimum of 256,
-maximum 1024, quantum limit 8192. KVM retains its 128-sample minimum. The higher
-Docker floor prevents capture clients from negotiating 2.67 ms graph cycles on
-containers without realtime scheduling; 256 samples is 5.33 ms, not end-to-end
-audio latency. A recognized older 128-minimum config is backed up and upgraded
-without restarting services; an already-running graph needs the same private
-`clock.min-quantum=256` metadata update or a later normal audio-service restart.
+root-owned configs use 48 kHz, quantum/minimum 512, maximum 1024 and quantum
+limit 8192. KVM retains its 256 default/128 minimum. Docker has no guaranteed
+realtime scheduling: even aligned 256-frame graph/capture settings produced
+12 new Sunshine capture errors in a 60-second live sample on rental `64267494`.
+The 512-frame profile buffers 10.67 ms, adding 5.33 ms over the previous profile;
+this is not end-to-end audio latency.
+
+Pulse request, capture-fragment and quantum minima/defaults also use 512/48000.
+Exact previous 128/256 configurations are backed up before migration. The
+managed audio services must restart for these settings to take effect.
+On rental `64267494`, a 120-second sample at quantum 512 recorded two additional
+Sunshine capture errors (counter 4→6), versus 12 in 60 seconds at quantum 256.
+The observed error rate improved roughly twelvefold but was not zero; this does
+not establish glitch-free end-to-end playback. Raw samples are retained in the
+managed control directory as `audio-minimum256-sample.txt` and
+`audio-minimum512-sample.txt`.
 All sockets stay in the managed user's private
 runtime directory. The policy profile disables physical, Bluetooth and camera
 device discovery, and applications follow the selected default output.
@@ -66,10 +76,16 @@ reconnect Play and verify the actual stream.
 - Moonlight VK keyboard events translated through the X keymap (ordinary keys, modifiers, navigation, keypad and function keys where mapped), with X server auto-repeat. This is not a scancode or Unicode text injector. Use a matching client/server layout; custom layouts and pointer mappings are not qualified.
 - X11 absolute root and relative pointer motion, left/middle/right and side buttons when available, plus vertical and horizontal wheel steps. Fractional deltas accumulate to whole detents.
 - One active RTSP stream in the opt-in build. Disconnect discards queued input for that client and releases tracked keys/buttons on the same worker before any later stream's input. Clean destruction also releases tracked inputs and synchronizes with X. This does not guarantee cleanup on a hard kill or a lost X connection; tear down the dedicated X server with the service on failure.
-- No gamepad, touch, pen, Unicode text packets, evdev devices, or raw-input compatibility claim. No change to pairing, streaming transport, capture, or audio is included.
+- Standard Xbox-style gamepad input in managed PRoot apps: buttons, D-pad, analog sticks and triggers. Sunshine starts an unprivileged per-controller helper preloaded with Selkies Input Interposer. The helper creates a userspace evdev device over a private Unix socket and refuses to open a real `/dev/uinput`. The packaged Selkies fake-udev makes the controller discoverable inside the game process. Neither Moonlight nor the game needs a patch.
+- The package builder checks the Selkies 2.3.0 source archive against its pin and applies a small compatibility patch: modern glibc `stat()` and `lstat()` need to report dynamic evdev nodes so SDL can enumerate them.
+- Gamepad support currently targets 64-bit managed Linux apps. Rumble, motion, touchpad, battery, pen and Unicode text packets are outside this backend.
 
 ## Local test
 
 From No Land, run `sh streaming-images/vast-docker/x11_test.sh` with a C compiler, `pkg-config`, X11/XTEST development headers, `Xvfb`, `xvfb-run`, and `xauth`. The runner compiles the backend and creates a disposable, TCP-disabled X server with a fresh cookie. The fixture rejects missing authorization configuration and verifies event delivery, pointer position, wheel accumulation, duplicate transitions, and release on disconnect and destruction. Do not launch the fixture against an existing display.
 
 This is a local input test, not deployment evidence. A full patched Sunshine build and a Moonlight pairing/stream/disconnect/reconnect run in the intended restricted session are still needed before enabling the profile.
+
+Run `python3 streaming-images/vast-docker/test_x11_gamepad.py STAGED_SUNSHINE_PREFIX`
+as an unprivileged user without `/dev/uinput`. It tests udev discovery, an evdev
+ioctl, delivered analog and button events, and removal on disconnect.

@@ -435,37 +435,29 @@ test('rental eligibility is a native v2 verdict, not inferred from active or pau
   assert.equal(model.canJoinFeedback(paused, publishedProgram()), false);
 });
 
-test('after onboarding the reminder is nonmodal and stays dismissed across status changes', async () => {
-  for (const onboardingComplete of [false, true]) {
-    const props = { onboardingComplete };
-    const status = onboardingComplete ? model.normalizeFeedbackStatus(active()) : notEnrolled();
-    const state = { status, refreshStatus: async () => {}, invalidate: () => {}, warning: null, setWarning: () => {} };
-    const ProgramDialog = () => null;
-    const events = { addEventListener: () => {}, removeEventListener: () => {} };
-    const entry = componentHarness('src/features/feedback/FeedbackProgramEntry.tsx', 'FeedbackProgramEntry', props, {
-      'src/features/feedback/feedbackStore.ts': componentStore(state),
-      'src/features/feedback/FeedbackProgramModal.tsx': { FeedbackProgramModal: ProgramDialog },
-      '@tauri-apps/api/event': { listen: async () => () => {} },
-    }, { window: { ...events, setInterval: () => 1, clearInterval: () => {} }, document: { ...events, visibilityState: 'visible' } });
-    entry.render();
-    assert.equal(entry.text().includes('Review program'), onboardingComplete);
-    props.onboardingComplete = true;
-    entry.render();
-    assert.match(entry.text(), /Accept the current Feedback Program terms/);
-    assert.ok(!entry.nodes().some((node) => node.type === ProgramDialog));
-    entry.button('Not now').props.onClick();
-    entry.render();
-    state.status = model.normalizeFeedbackStatus(active({ rentalEnrollment: 'pending' }));
-    entry.render();
-    state.status = status;
-    entry.render();
-    assert.doesNotMatch(entry.text(), /Review program/);
-    assert.match(entry.text(), /Required for new rentals/);
-    entry.nodes().find((node) => node.props['aria-expanded'] === false).props.onClick();
-    entry.render();
-    assert.ok(entry.nodes().some((node) => node.type === ProgramDialog));
-    entry.dispose();
-  }
+test('the feedback button opens explicitly and the global monitor does not show an enrollment reminder', async () => {
+  const state = { status: notEnrolled(), refreshStatus: async () => {}, invalidate: () => {}, warning: null, setWarning: () => {} };
+  const ProgramDialog = () => null;
+  const events = { addEventListener: () => {}, removeEventListener: () => {} };
+  const component = (name) => componentHarness('src/features/feedback/FeedbackProgramEntry.tsx', name, {}, {
+    'src/features/feedback/feedbackStore.ts': componentStore(state),
+    'src/features/feedback/FeedbackProgramModal.tsx': { FeedbackProgramModal: ProgramDialog },
+    '@tauri-apps/api/event': { listen: async () => () => {} },
+  }, { window: { ...events, setInterval: () => 1, clearInterval: () => {} }, document: { ...events, visibilityState: 'visible' } });
+  const monitor = component('FeedbackStatusMonitor');
+  monitor.render();
+  assert.equal(monitor.text(), '');
+  monitor.dispose();
+
+  const entry = component('FeedbackProgramEntry');
+  entry.render();
+  assert.match(entry.text(), /Feedback program/);
+  assert.doesNotMatch(entry.text(), /Review program|Required for new rentals/);
+  assert.ok(!entry.nodes().some((node) => node.type === ProgramDialog));
+  entry.nodes().find((node) => node.props['aria-expanded'] === false).props.onClick();
+  entry.render();
+  assert.ok(entry.nodes().some((node) => node.type === ProgramDialog));
+  entry.dispose();
 });
 
 test('legacy participant upgrades explicitly without carrying over optional context', async () => {

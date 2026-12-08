@@ -16,7 +16,7 @@ interface Props {
   onOpenLaunchLibrary: (instanceId: number) => void;
   onDisplay: (instanceId: number) => void;
   onReboot: (instanceId: number) => void;
-  onDestroy: (instanceId: number, skipBackup?: boolean) => Promise<void>;
+  onDestroy: (instanceId: number) => Promise<void>;
   onSaveStorage: (instanceId: number) => void;
   onSyncStorage: (instanceId: number) => void;
 }

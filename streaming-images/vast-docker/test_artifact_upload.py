@@ -1,9 +1,11 @@
 """Exercise upload/install separation using isolated files and command shims."""
 import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -38,9 +40,9 @@ class ArtifactUploadTests(unittest.TestCase):
                                           'target=' + str(self.sunshine))
         self.script = self.script.replace('parents="/opt /opt/noland /opt/noland/sunshine-x11 /opt/noland/sunshine-x11/bin"',
                                           'parents="' + str(self.root) + '"')
-        self.script = self.script.replace('expected=e22d98cfd5c7a06634d238c8ee8245a89c38f31af2d0a16b148aa5658f5e597d',
+        self.script = self.script.replace('expected=591d0ef5c1a4333e5ebca13bda6200c983e96857979411abe9d2b4f3496066ea',
                                           'expected=' + self.digest)
-        self.script = self.script.replace('41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb', self.digest)
+        self.script = self.script.replace('768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39', self.digest)
         self.shim('id', "print('0')")
         self.shim('stat', """
 import os, sys
@@ -66,8 +68,9 @@ print('not-the-approved-package')
 """)
         self.shim('dpkg-query', "print('install ok installed', end='')")
         self.shim('dpkg', """
-import os
-if os.environ.get('PACKAGE_MODIFIED'): print('package content differs')
+import os, sys
+if '--print-architecture' in sys.argv: print(os.environ.get('DEB_ARCH', 'amd64'))
+elif os.environ.get('PACKAGE_MODIFIED'): print('package content differs')
 """)
         self.env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
                     'TRACE': str(self.trace), 'CONTAINER_ID': '42'}
@@ -181,12 +184,39 @@ if os.environ.get('PACKAGE_MODIFIED'): print('package content differs')
         self.sunshine.write_bytes(self.data)
         self.sunshine.chmod(0o755)
         self.assertIn(' current\n', self.phase('check'))
+        self.env['DEB_ARCH'] = 'arm64'
+        self.assertIn(' needs_install\n', self.phase('check'))
+        self.env.pop('DEB_ARCH')
         self.env['PACKAGE_MODIFIED'] = '1'
         self.assertIn(' needs_install\n', self.phase('check'))
         self.env.pop('PACKAGE_MODIFIED')
         self.sunshine.write_bytes(b'changed binary')
         self.assertIn(' needs_install\n', self.phase('check'))
         self.assertFalse(self.work.exists())
+
+    def test_runtime_install_acknowledges_only_successful_qualification(self):
+        payload = b'''set -eu
+[ "$1" = 42 ]
+[ "${#2}" = 64 ]
+printf '%s\\n' "$1:$2" >> "$TRACE"
+exit "${QUALIFICATION_EXIT:-0}"
+'''
+        bundle = io.BytesIO()
+        with tarfile.open(fileobj=bundle, mode='w:gz') as archive:
+            entry = tarfile.TarInfo('scripts/runtime/install-container-runtime.sh')
+            entry.size = len(payload)
+            entry.mode = 0o644
+            archive.addfile(entry, io.BytesIO(payload))
+        self.data = bundle.getvalue()
+        self.digest = hashlib.sha256(self.data).hexdigest()
+        for result, expected in [('1', 'runtime_install'), ('0', 'installed')]:
+            with self.subTest(qualification_exit=result):
+                self.env['QUALIFICATION_EXIT'] = result
+                self.assertIn(' needs_install\n', self.phase('check', kind='runtime-sources'))
+                self.assertIn(' uploaded\n', self.phase('upload', self.data, kind='runtime-sources'))
+                self.assertIn(' ' + expected + '\n', self.phase('install', kind='runtime-sources'))
+                self.assertFalse(self.work.exists())
+        self.assertEqual(self.trace.read_text().splitlines(), ['42:' + self.digest] * 2)
 
 
 if __name__ == '__main__':

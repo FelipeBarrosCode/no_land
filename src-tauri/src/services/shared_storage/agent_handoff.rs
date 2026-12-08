@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use noland_rclone_adapter::EphemeralRcloneSession;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
@@ -92,7 +92,8 @@ impl SharedStorageManager {
         remote: &RemoteExec,
         target_user: &str,
     ) -> AppResult<(EphemeralRcloneSession, String)> {
-        Self::prepare_agent_operation_with_destination(context, remote, target_user, false).await
+        Self::prepare_agent_operation_with_destination(context, remote, target_user, false, None)
+            .await
     }
 
     async fn prepare_agent_operation_with_destination(
@@ -100,8 +101,9 @@ impl SharedStorageManager {
         remote: &RemoteExec,
         target_user: &str,
         require_destination: bool,
+        profile_id: Option<&str>,
     ) -> AppResult<(EphemeralRcloneSession, String)> {
-        let active = Self::resolve_active_profile(context).await?;
+        let active = Self::resolve_profile(context, profile_id).await?;
         if require_destination {
             active.require_destination_ready()?;
         }
@@ -135,9 +137,14 @@ impl SharedStorageManager {
         master_key_hex: Option<&str>,
     ) -> AppResult<serde_json::Value> {
         let _invalidate = BrowseMutationGuard::new(context);
-        let (session, key) =
-            Self::prepare_agent_operation_with_destination(context, remote, target_user, true)
-                .await?;
+        let (session, key) = Self::prepare_agent_operation_with_destination(
+            context,
+            remote,
+            target_user,
+            true,
+            None,
+        )
+        .await?;
         let hex = master_key_hex.unwrap_or(key.as_str());
         let submission = queue_or_reattach(
             context,
@@ -179,9 +186,14 @@ impl SharedStorageManager {
         master_key_hex: Option<&str>,
     ) -> AppResult<serde_json::Value> {
         let _invalidate = BrowseMutationGuard::new(context);
-        let (session, key) =
-            Self::prepare_agent_operation_with_destination(context, remote, target_user, true)
-                .await?;
+        let (session, key) = Self::prepare_agent_operation_with_destination(
+            context,
+            remote,
+            target_user,
+            true,
+            None,
+        )
+        .await?;
         let hex = master_key_hex.unwrap_or(key.as_str());
         let submission = queue_or_reattach(
             context,
@@ -273,22 +285,10 @@ impl SharedStorageManager {
         active: &ActiveSharedStorageProfile,
         key_hex: &str,
     ) -> AppResult<serde_json::Value> {
-        let session = mint_ephemeral_session(
-            &active.profile.provider,
-            &active.credentials,
-            &active.provider_fields,
-            active.profile.bucket.as_deref(),
-            active.profile.prefix.as_deref(),
-            &active.remote_name,
-            &Uuid::new_v4().to_string(),
-        )?;
         call_agent_browse(
             remote,
             "ListCloudCatalog",
-            json!({
-                "session": session,
-                "master_key_hex": key_hex,
-            }),
+            catalog_browse_params(active, key_hex)?,
         )
         .await
     }
@@ -301,9 +301,17 @@ impl SharedStorageManager {
         app_id: &str,
         bundle_id: &str,
         mode: &str,
+        library_profile_id: Option<&str>,
     ) -> AppResult<serde_json::Value> {
         let _invalidate = BrowseMutationGuard::new(context);
-        let (session, hex) = Self::prepare_agent_operation(context, remote, target_user).await?;
+        let (session, hex) = Self::prepare_agent_operation_with_destination(
+            context,
+            remote,
+            target_user,
+            false,
+            library_profile_id,
+        )
+        .await?;
         let submission = queue_or_reattach(
             context,
             remote,
@@ -328,8 +336,8 @@ impl SharedStorageManager {
             instance_id,
             &submission.operation_id,
             "restore",
-            Some(app_id),
-            Some(bundle_id),
+            library_profile_id.is_none().then_some(app_id),
+            library_profile_id.is_none().then_some(bundle_id),
             Duration::from_secs(2 * 60 * 60),
             submission.status,
         )
@@ -375,7 +383,23 @@ impl SharedStorageManager {
     }
 }
 
-fn operation_storage_identity(session: &EphemeralRcloneSession) -> serde_json::Value {
+pub(super) fn catalog_browse_params(
+    active: &ActiveSharedStorageProfile,
+    key_hex: &str,
+) -> AppResult<Value> {
+    let session = mint_ephemeral_session(
+        &active.profile.provider,
+        &active.credentials,
+        &active.provider_fields,
+        active.profile.bucket.as_deref(),
+        active.profile.prefix.as_deref(),
+        &active.remote_name,
+        &Uuid::new_v4().to_string(),
+    )?;
+    Ok(json!({"session": session, "master_key_hex": key_hex}))
+}
+
+pub(super) fn operation_storage_identity(session: &EphemeralRcloneSession) -> serde_json::Value {
     // Preserve the exact root: e.g. SFTP /repo and repo are different locations.
     // Credentials and ephemeral session IDs must never enter persisted matching data.
     json!({
@@ -684,6 +708,42 @@ pub(super) async fn wait_for_agent_operation(
     timeout: Duration,
     initial_status: Option<serde_json::Value>,
 ) -> AppResult<serde_json::Value> {
+    wait_for_agent_operation_with(
+        context,
+        instance_id,
+        operation_id,
+        kind,
+        app_id,
+        bundle_id,
+        timeout,
+        initial_status,
+        |id| async move {
+            call_agent_raw(
+                remote,
+                "GetOperationStatus",
+                json!({"operation_id": id, "projection": "progress"}),
+            )
+            .await
+        },
+    )
+    .await
+}
+
+pub(super) async fn wait_for_agent_operation_with<F, Fut>(
+    context: &AppContext,
+    instance_id: u64,
+    operation_id: &str,
+    kind: &str,
+    app_id: Option<&str>,
+    bundle_id: Option<&str>,
+    timeout: Duration,
+    initial_status: Option<serde_json::Value>,
+    fetch_status: F,
+) -> AppResult<serde_json::Value>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<serde_json::Value>>,
+{
     context
         .retain_agent_operation(ActiveAgentOperation {
             instance_id,
@@ -695,14 +755,7 @@ pub(super) async fn wait_for_agent_operation(
         operation_id,
         timeout,
         initial_status,
-        |id| async move {
-            call_agent_raw(
-                remote,
-                "GetOperationStatus",
-                json!({"operation_id": id, "projection": "progress"}),
-            )
-            .await
-        },
+        fetch_status,
         |status| emit_operation_progress(context, instance_id, kind, operation_id, status),
     )
     .await;
@@ -957,7 +1010,7 @@ fn operation_progress_event(
     }
 }
 
-fn parse_agent_apps(value: &serde_json::Value) -> AppResult<Vec<AgentAppRecord>> {
+pub(super) fn parse_agent_apps(value: &serde_json::Value) -> AppResult<Vec<AgentAppRecord>> {
     serde_json::from_value::<Vec<AgentAppRecord>>(value.clone())
         .map(|apps| apps.into_iter().map(AgentAppRecord::normalize).collect())
         .map_err(|error| {

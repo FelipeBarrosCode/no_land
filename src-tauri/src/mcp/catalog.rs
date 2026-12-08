@@ -58,7 +58,7 @@ pub fn specs() -> Vec<Spec> {
         tool("connection_repair","Repair the app-managed connection using its existing mutation lock",Control,true,false,true,json!({}),&[]),
         tool("display_status","Inspect the remote display",Read,true,false,true,json!({}),&[]),
         tool("display_update","Apply a remote display mode",Control,true,false,true,json!({"mode":{"type":"object"}}),&["mode"]),
-        tool("services_restart","Restart the instance's desktop services; current streaming can disconnect",Control,true,true,true,json!({}),&[]),
+        tool("services_restart","Restart the instance's desktop services; current streaming can disconnect",Control,true,false,true,json!({}),&[]),
         tool("ssh_exec","Run a remote shell script as the desktop user (or explicitly granted root). Arbitrary shell access is NOT a sandbox. Returns an operation ID; optional stdin via job_input.",Shell,true,false,true,
             json!({"script":{"type":"string","maxLength":131072},"cwd":text(),"timeout_seconds":number(3600),"interactive":boolean(),"as_root":boolean()}),&["script"]),
         tool("files_list","List up to 200 remote directory entries",Read,true,false,true,json!({"path":text()}),&["path"]),
@@ -67,8 +67,8 @@ pub fn specs() -> Vec<Spec> {
         tool("files_mkdir","Create a remote directory as the desktop user",Control,true,false,true,json!({"path":text()}),&["path"]),
         tool("files_move","Move a remote path without overwriting an existing destination",Control,true,false,true,json!({"path":text(),"destination":text()}),&["path","destination"]),
         tool("files_delete","Delete a remote file/directory after human approval",Control,true,true,true,json!({"path":text(),"recursive":boolean()}),&["path"]),
-        tool("files_upload","Upload a local file from an explicitly granted directory to the cloud PC; no overwrite",Control,true,true,true,json!({"local_path":text(),"remote_path":text()}),&["local_path","remote_path"]),
-        tool("files_download","Download a cloud file into an explicitly granted local directory; no overwrite",Control,true,true,true,json!({"local_path":text(),"remote_path":text()}),&["local_path","remote_path"]),
+        tool("files_upload","Upload a local file to the cloud PC; no overwrite. Use ~/Downloads/<file> during cloud backup deletion. App and SSH/cloud credentials are excluded.",Control,true,false,true,json!({"local_path":text(),"remote_path":text()}),&["local_path","remote_path"]),
+        tool("files_download","Download a cloud file to a local directory; no overwrite. Use ~/Downloads/<file> during cloud backup deletion. App and SSH/cloud credential paths are excluded.",Control,true,false,true,json!({"local_path":text(),"remote_path":text()}),&["local_path","remote_path"]),
         tool("processes_list","List the desktop user's remote processes with start identities",Read,true,false,true,json!({"match":text()}),&[]),
         tool("process_inspect","Inspect one remote process, rejecting a stale/reused PID",Read,true,false,true,json!({"pid":number(u32::MAX as u64),"start_identity":text()}),&["pid","start_identity"]),
         tool("process_signal","Signal an owned process after matching its start identity and human approval",Control,true,true,true,json!({"pid":number(u32::MAX as u64),"start_identity":text(),"signal":choice(&["TERM","KILL","STOP","CONT"])}),&["pid","start_identity","signal"]),
@@ -84,7 +84,7 @@ pub fn specs() -> Vec<Spec> {
         tool("stream_disconnect","Disconnect streaming without stopping or destroying the cloud PC",Control,true,false,true,json!({}),&[]),
         tool("stream_pair","Begin/complete embedded Moonlight pairing",Control,true,false,true,json!({"action":choice(&["begin","complete"]),"session_id":text()}),&["action"]),
         tool("settings_get","Read non-secret stream/server settings; authentication settings are never exposed",Read,false,false,false,json!({}),&[]),
-        tool("settings_update","Update allowlisted stream settings, with explicit human approval",Control,false,true,true,json!({"patch":{"type":"object"}}),&["patch"]),
+        tool("settings_update","Update allowlisted stream settings",Control,false,false,true,json!({"patch":{"type":"object"}}),&["patch"]),
         tool("storage_status","Inspect backup state",Read,true,false,true,json!({}),&[]),
         tool("storage_operation_status","Read one storage operation's progress, confirmed-absent object counts and last successful request. Available during deletion; never starts or retries work. Omit operation_id to inspect this PC's tracked active operation.",Read,true,false,true,json!({"operation_id":text()}),&[]),
         tool("storage_locks_inspect","Authenticate and inspect Cloud Storage activity locks without deployment, recovery or transfers. Google Drive only; all-instance grant required.",Read,true,false,true,json!({}),&[]),
@@ -147,6 +147,14 @@ mod tests {
             "process_signal",
         ] {
             assert!(specs.iter().find(|s| s.name == name).unwrap().approval);
+        }
+        for name in [
+            "files_upload",
+            "files_download",
+            "services_restart",
+            "settings_update",
+        ] {
+            assert!(!specs.iter().find(|s| s.name == name).unwrap().approval);
         }
     }
 

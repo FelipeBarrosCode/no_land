@@ -607,6 +607,7 @@ fn main() {
             resume_provisioning_existing_instance,
             start_play_existing_instance,
             get_instance_launch_library,
+            commands::launch_library::restore_instance_software,
             commands::launch_library::register_instance_launch_library_read,
             commands::launch_library::get_instance_launch_library_for_request,
             commands::launch_library::cancel_instance_launch_library_read,

@@ -25,6 +25,10 @@ pub enum AppError {
     Timeout(String),
     #[error("Provisioning error: {0}")]
     Provisioning(String),
+    #[error("{0}")]
+    InstanceBusy(String),
+    #[error("Docker relay route unavailable: {0}")]
+    DockerRelayUnavailable(String),
     #[error("State error: {0}")]
     State(String),
     #[error("Secure storage error: {0}")]
@@ -100,6 +104,18 @@ impl From<AppError> for FrontendError {
                 code: "provisioning_failed".to_string(),
                 message: "Provisioning failed. Check diagnostics and retry.".to_string(),
                 details: Some(message),
+                retryable: true,
+            },
+            AppError::InstanceBusy(message) => Self {
+                code: "instance_busy".to_string(),
+                message,
+                details: None,
+                retryable: true,
+            },
+            AppError::DockerRelayUnavailable(message) => Self {
+                code: "docker_relay_unavailable".to_string(),
+                message,
+                details: None,
                 retryable: true,
             },
             AppError::DriverMismatch(message) => Self {

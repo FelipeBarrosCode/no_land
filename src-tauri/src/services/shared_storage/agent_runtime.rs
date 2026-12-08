@@ -12,7 +12,7 @@ use crate::errors::{AppError, AppResult};
 use crate::services::remote_exec::RemoteExec;
 
 const AGENT_SOCKET: &str = "/run/noland/state-agent.sock";
-const REQUIRED_AGENT_API_VERSION: u64 = 22;
+const REQUIRED_AGENT_API_VERSION: u64 = 23;
 
 type AgentEndpoint = (String, u16);
 type AgentAccessRegistry = Mutex<std::collections::HashMap<AgentEndpoint, Weak<RwLock<()>>>>;
@@ -132,7 +132,8 @@ async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) ->
     );
     let sudo = remote.sudo_prefix();
     let worker = format!(
-        "flock -w 1200 /run/lock/noland-state-agent-bootstrap.lock bash {script} {src} /usr/local/bin/noland-state-agent {user}; code=$?; if [ \"$code\" = 0 ]; then printf %s {fingerprint} > {src}/.noland-source-fingerprint || code=$?; fi; printf '%s\\n' \"$code\" > {status}",
+        "NOLAND_REQUIRE_PREBUILT={require_prebuilt} flock -w 1200 /run/lock/noland-state-agent-bootstrap.lock bash {script} {src} /usr/local/bin/noland-state-agent {user}; code=$?; if [ \"$code\" = 0 ]; then printf %s {fingerprint} > {src}/.noland-source-fingerprint || code=$?; fi; printf '%s\\n' \"$code\" > {status}",
+        require_prebuilt = u8::from(!cfg!(debug_assertions)),
         script = shell_escape(&remote_script),
         src = shell_escape(&remote_src),
         user = shell_escape(target_user),

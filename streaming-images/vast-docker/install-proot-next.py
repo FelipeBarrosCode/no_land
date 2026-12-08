@@ -22,10 +22,13 @@ from urllib.parse import urlsplit
 
 VERSION = '0.3.11'
 SOURCE_COMMIT = '1a771365622d8596bc74406b793572ee8eeaee88'
-URL = 'https://github.com/selkies-project/proot-next/releases/download/0.3.11/proot-x86_64'
-# Official release asset 821523799; also published in proot-x86_64.sha256.
-SHA256 = 'e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f'
-SIZE = 7387560
+ARCH = os.uname().machine
+URL = f'https://github.com/selkies-project/proot-next/releases/download/{VERSION}/proot-{ARCH}'
+# Official release assets 821523799 (x86-64) and 821523787 (ARM64).
+SHA256, SIZE, ELF_MACHINE = {
+    'x86_64': ('e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f', 7387560, b'\x3e\x00'),
+    'aarch64': ('dc87e02bbd233bb1739b5698bda0afe02f5f467df368486ae2af2c72a8d8823f', 7551168, b'\xb7\x00'),
+}.get(ARCH, ('', 0, b''))
 MAX_BINARY = 16 * 1024 * 1024
 MAX_MANIFEST = 131072
 TOTAL_SECONDS = 120
@@ -226,8 +229,7 @@ def download():
 def verify(data):
     if len(data) != SIZE or hashlib.sha256(data).hexdigest() != SHA256:
         raise Failure('artifact_mismatch')
-    # ELF64, little endian, current ELF version, EM_X86_64. No execution probe.
-    if data[:7] != b'\x7fELF\x02\x01\x01' or data[18:20] != b'\x3e\x00':
+    if data[:7] != b'\x7fELF\x02\x01\x01' or data[18:20] != ELF_MACHINE:
         raise Failure('artifact_mismatch')
 
 
@@ -267,7 +269,7 @@ def backup(parent, data):
     os.fsync(parent)
 
 
-def install(tools, instance_id):
+def install(tools, instance_id, packaged=None):
     if exists(tools, 'proot-next'):
         with directory(tools, 'proot-next', public=True) as root:
             if not exists(root, 'manifest.json') or not exists(root, 'proot'):
@@ -278,7 +280,7 @@ def install(tools, instance_id):
             if len(old) == SIZE and hashlib.sha256(old).hexdigest() == SHA256:
                 verify(old)
                 return
-            data = download()
+            data = packaged if packaged is not None else download()
             backup(root, old)
             temporary = '.proot-' + secrets.token_hex(16)
             try:
@@ -292,7 +294,7 @@ def install(tools, instance_id):
                     os.unlink(temporary, dir_fd=root)
         return
 
-    data = download()
+    data = packaged if packaged is not None else download()
     temporary = '.proot-next-' + secrets.token_hex(16)
     os.mkdir(temporary, 0o700, dir_fd=tools)
     try:
@@ -317,7 +319,7 @@ def install(tools, instance_id):
             os.rmdir(temporary, dir_fd=tools)
 
 
-def provision(instance_id):
+def provision(instance_id, from_bundle=False):
     if not sys.flags.isolated or not sys.dont_write_bytecode:
         raise Failure('isolated_python_required')
     if os.getuid() != 0 or os.geteuid() != 0:
@@ -325,10 +327,13 @@ def provision(instance_id):
     if (not (Path('/.dockerenv').is_file() or Path('/run/.containerenv').is_file()) or
             (os.environ.get('CONTAINER_ID') and os.environ['CONTAINER_ID'] != instance_id)):
         raise Failure('invalid_scope')
-    if sys.platform != 'linux' or os.uname().machine != 'x86_64':
+    if sys.platform != 'linux' or ARCH not in ('x86_64', 'aarch64'):
         raise Failure('unsupported_arch')
     if not re.fullmatch(r'[0-9a-f]{64}', SHA256) or not 0 < SIZE <= MAX_BINARY:
         raise Failure('artifact_unverified')
+    packaged = sys.stdin.buffer.read(SIZE + 1) if from_bundle else None
+    if packaged is not None:
+        verify(packaged)
     # No inherited credentials, custom CA paths, proxies or loader hooks. Python
     # itself must have been launched through the trusted, pinned SSH connection.
     os.environ.clear()
@@ -343,7 +348,7 @@ def provision(instance_id):
         install_lock = stack.enter_context(regular(
             tools, '.proot-next.lock', MAX_MANIFEST, writable=True, create=True, mode=0o600))
         lock(install_lock)
-        install(tools, instance_id)
+        install(tools, instance_id, packaged)
 
 
 def timed_out(signum, frame):
@@ -353,14 +358,15 @@ def timed_out(signum, frame):
 def main():
     instance_id = '-'
     result = 'invalid_arguments'
-    if (len(sys.argv) == 2 and re.fullmatch(r'[1-9][0-9]{0,19}', sys.argv[1]) and
+    from_bundle = len(sys.argv) == 3 and sys.argv[2] == 'packaged'
+    if ((len(sys.argv) == 2 or from_bundle) and re.fullmatch(r'[1-9][0-9]{0,19}', sys.argv[1]) and
             int(sys.argv[1]) <= 18446744073709551615):
         instance_id = sys.argv[1]
         for signum in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, timed_out)
         signal.alarm(TOTAL_SECONDS)
         try:
-            provision(instance_id)
+            provision(instance_id, from_bundle)
             result = 'proot_next_ready'
         except Failure as error:
             result = str(error)

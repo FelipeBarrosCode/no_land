@@ -15,9 +15,10 @@ start (the default) additionally verifies service health, not NVENC/streaming.
 State is retained across calls; changed configuration requires explicit operator action.
 
 Control-only invocation: python3 -I -B - control-v1 NONCE ACTION INSTANCE_ID MODE_BASE64
-ACTION is status/apply/restart; MODE_BASE64 is JSON null or a DisplayModeSpec.
+ACTION is status/apply/restart/recover; MODE_BASE64 is JSON null or a DisplayModeSpec.
 This path only accepts an existing authenticated runtime and existing startup lock.
-It never provisions, replaces EDID, starts a supervisor, or restarts Xorg/the relay.
+Restart/recover can start the validated private supervisor and stopped workers.
+Recover leaves healthy services running. Neither operation provisions or replaces EDID.
 Selections survive control restarts and explicit managed starts; independent Xorg
 crash recovery is not a selection replay hook (the hashed worker stays unchanged).
 """
@@ -77,6 +78,61 @@ SESSION_OVERRIDES = {
     'csrf_allowed_origins': 'https://localhost:47990,https://127.0.0.1:47990',
     'system_tray': 'disabled',
 }
+EDITABLE_SUNSHINE = {'nvenc_preset': (1, 7), 'fec_percentage': (0, 100)}
+SUNSHINE_BASE_TAG = '# noland-sunshine-base-v1 '
+
+
+def sunshine_settings_patch(values):
+    if not isinstance(values, dict) or not values.keys() <= EDITABLE_SUNSHINE.keys():
+        raise Failure('invalid_sunshine_settings')
+    result = {}
+    for key, value in values.items():
+        if type(value) is int:
+            value = str(value)
+        low, high = EDITABLE_SUNSHINE[key]
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,3}', value) or not low <= int(value) <= high:
+            raise Failure('invalid_sunshine_settings')
+        result[key] = str(int(value))
+    return result
+
+
+def sunshine_fields(config):
+    return dict(line.split(' = ', 1) for line in config.splitlines())
+
+
+def render_sunshine_settings(base, overrides):
+    fields = sunshine_fields(base)
+    overrides = {key: value for key, value in overrides.items() if fields.get(key) != value}
+    if not overrides:
+        return base
+    originals = {key: fields.get(key) for key in overrides}
+    fields.update(overrides)
+    comment = SUNSHINE_BASE_TAG + json.dumps(originals, sort_keys=True, separators=(',', ':')) + '\n'
+    return comment + ''.join(f'{key} = {value}\n' for key, value in sorted(fields.items()))
+
+
+def split_sunshine_settings(config):
+    """Verify the original provisioning config separately from the editable values."""
+    if not config.startswith(SUNSHINE_BASE_TAG):
+        return config, {}
+    comment, _, effective = config.partition('\n')
+    try:
+        originals = json.loads(comment[len(SUNSHINE_BASE_TAG):])
+        if not isinstance(originals, dict) or not originals.keys() <= EDITABLE_SUNSHINE.keys():
+            raise ValueError()
+        fields = sunshine_fields(effective)
+        overrides = sunshine_settings_patch({key: fields[key] for key in originals})
+        for key, value in originals.items():
+            if value is None:
+                del fields[key]
+            else:
+                fields[key] = value
+        base = ''.join(f'{key} = {value}\n' for key, value in sorted(fields.items()))
+        if render_sunshine_settings(base, overrides) != config:
+            raise ValueError()
+        return base, overrides
+    except (KeyError, ValueError, Failure):
+        raise Failure('configuration_changed') from None
 
 # Kept as a literal because the entry point is delivered via stdin, not a file.
 LEGACY_WORKER = r'''import http.client
@@ -298,16 +354,16 @@ def check_ports():''')
 
 
 def pipewire_files():
-    # KVM's rate/default quantum, with a Docker-specific 256-sample floor.
-    # Without RT scheduling, negotiated 128-sample cycles caused live xruns.
+    # Docker has no guaranteed RT scheduling. Keep graph and capture buffering
+    # aligned at 512 frames (10.67 ms); 256 still produced live capture xruns.
     # Explicit private configs bypass provider /etc and user drop-ins.
     core = '''context.properties = {
     core.daemon = true
     core.name = pipewire-0
     default.clock.rate = 48000
     default.clock.allowed-rates = [ 48000 ]
-    default.clock.quantum = 256
-    default.clock.min-quantum = 256
+    default.clock.quantum = 512
+    default.clock.min-quantum = 512
     default.clock.max-quantum = 1024
     default.clock.quantum-limit = 8192
 }
@@ -352,16 +408,16 @@ context.modules = [
 ]
 pulse.properties = {
     server.address = [ "unix:SOCKET" ]
-    pulse.min.req = 128/48000
-    pulse.default.req = 256/48000
-    pulse.min.frag = 128/48000
-    pulse.default.frag = 256/48000
-    pulse.default.tlength = 256/48000
-    pulse.min.quantum = 128/48000
+    pulse.min.req = 512/48000
+    pulse.default.req = 512/48000
+    pulse.min.frag = 512/48000
+    pulse.default.frag = 512/48000
+    pulse.default.tlength = 512/48000
+    pulse.min.quantum = 512/48000
     pulse.default.format = F32
     pulse.default.position = [ FL FR ]
 }
-stream.properties = { node.latency = 256/48000 }
+stream.properties = { node.latency = 512/48000 }
 pulse.cmd = [
     { cmd = "load-module" args = "module-null-sink sink_name=noland rate=48000 channels=2" }
 ]
@@ -405,7 +461,7 @@ wireplumber.settings = {
 def ensure_pipewire_files(user):
     files = pipewire_files()
     changes = []
-    # Validate the entire set before accepting the one recognized timing upgrade.
+    # Validate the entire set before accepting recognized timing upgrades.
     # Unknown edits still fail closed, without partially changing other files.
     for name, content in files.items():
         path = ROOT / name
@@ -413,20 +469,36 @@ def ensure_pipewire_files(user):
             current = read_private(path)
             if current == content:
                 continue
-            legacy = content.replace('default.clock.min-quantum = 256\n',
-                                     'default.clock.min-quantum = 128\n', 1)
-            if name != 'pipewire.conf' or current != legacy:
+            if name == 'pipewire.conf':
+                old = content.replace('default.clock.quantum = 512\n',
+                                      'default.clock.quantum = 256\n', 1)
+                old = old.replace('default.clock.min-quantum = 512\n',
+                                  'default.clock.min-quantum = 256\n', 1)
+                candidates = [(old, 'pipewire.conf.quantum256.bak'),
+                              (old.replace('default.clock.min-quantum = 256\n',
+                                           'default.clock.min-quantum = 128\n', 1),
+                               'pipewire.conf.quantum128.bak')]
+            elif name == 'pipewire-pulse.conf':
+                old = content.replace('512/48000', '256/48000')
+                candidates = [(old, 'pipewire-pulse.conf.minimum256.bak')]
+                for key in ('pulse.min.req', 'pulse.min.frag', 'pulse.min.quantum'):
+                    old = old.replace(f'{key} = 256/48000\n', f'{key} = 128/48000\n', 1)
+                candidates.append((old, 'pipewire-pulse.conf.minimum128.bak'))
+            else:
                 raise Failure('audio_configuration_changed')
-            backup = ROOT / 'pipewire.conf.quantum128.bak'
+            match = next(((legacy, backup) for legacy, backup in candidates if current == legacy), None)
+            if match is None:
+                raise Failure('audio_configuration_changed')
+            legacy, backup = match
+            backup = ROOT / backup
             if backup.exists() or backup.is_symlink():
                 if read_private(backup) != legacy:
                     raise Failure('audio_configuration_changed')
-            changes.append((path, content, legacy))
+            changes.append((path, content, legacy, backup))
         else:
-            changes.append((path, content, None))
-    for path, content, legacy in changes:
+            changes.append((path, content, None, None))
+    for path, content, legacy, backup in changes:
         if legacy is not None:
-            backup = ROOT / 'pipewire.conf.quantum128.bak'
             if not backup.exists():
                 write_private(backup, legacy, user.pw_gid)
             replace_private(path, content, user.pw_gid)
@@ -751,7 +823,9 @@ def hardware(encoded_edid, requested_gpu):
             'edid': base64.b64encode(edid).decode(), 'modules': modules}
 
 
-def xorg_config(hw):
+def xorg_config(hw, output='DFP-0'):
+    if not re.fullmatch(r'DFP-[0-9]{1,2}', output):
+        raise Failure('invalid_display_output')
     return f'''Section "ServerFlags"
     Option "AutoAddDevices" "False"
     Option "AutoAddGPU" "False"
@@ -766,9 +840,9 @@ Section "Device"
     BusID "{hw['gpu_bus_id']}"
     Option "ProbeAllGpus" "False"
     Option "AllowEmptyInitialConfiguration" "True"
-    Option "ConnectedMonitor" "DFP-0"
-    Option "UseDisplayDevice" "DFP-0"
-    Option "CustomEDID" "DFP-0:{ROOT}/monitor.edid"
+    Option "ConnectedMonitor" "{output}"
+    Option "UseDisplayDevice" "{output}"
+    Option "CustomEDID" "{output}:{ROOT}/monitor.edid"
 EndSection
 Section "Screen"
     Identifier "Screen0"
@@ -780,6 +854,44 @@ Section "Screen"
     EndSubSection
 EndSection
 '''
+
+
+def configured_xorg_output(hw):
+    config = read_private(ROOT / 'xorg.conf')
+    match = re.search(r'^    Option "ConnectedMonitor" "(DFP-[0-9]{1,2})"$', config, re.M)
+    if not match or config != xorg_config(hw, match[1]):
+        raise Failure('configuration_changed')
+    return match[1]
+
+
+def higher_clock_output(log, current, required_mhz):
+    limits = {}
+    pattern = re.compile(
+        r'NVIDIA\(GPU-0\): (?:[^\r\n]* \()?(DFP-[0-9]{1,2})(?:\))?: '
+        r'(\d+(?:\.\d+)?) MHz maximum pixel clock$')
+    for line in log.splitlines():
+        match = pattern.search(line)
+        if match:
+            limits[match[1]] = float(match[2])
+    if current not in limits or limits[current] >= required_mhz:
+        return None
+    candidates = sorted(limits, key=lambda output: (-limits[output], int(output[4:])))
+    return candidates[0] if limits[candidates[0]] >= required_mhz else None
+
+
+def preferred_edid_timing(hw):
+    timing = base64.b64decode(hw['edid'])[54:72]
+    clock = int.from_bytes(timing[:2], 'little') * 10000
+    if not clock:
+        return None
+    width = timing[2] + ((timing[4] & 0xf0) << 4)
+    height = timing[5] + ((timing[7] & 0xf0) << 4)
+    htotal = width + timing[3] + ((timing[4] & 0x0f) << 8)
+    vtotal = height + timing[6] + ((timing[7] & 0x0f) << 8)
+    if not htotal or not vtotal or timing[17] & 0x80:
+        return None
+    return (dict(width=width, height=height, refreshMillihz=round(clock * 1000 / (htotal * vtotal))),
+            clock / 1000000)
 
 
 def install_xorg(hw, gid):
@@ -910,6 +1022,12 @@ def provision(config, hw, replacement=False, plasma_migration=False):
         user = pwd.getpwnam(USER)
         if user.pw_uid == 0 or user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or user.pw_dir != str(ROOT / 'session'):
             raise Failure('account_changed')
+        installed = read_private(ROOT / 'sunshine.conf')
+        if installed.endswith(fixed_config()):
+            base, overrides = split_sunshine_settings(installed[:-len(fixed_config())])
+        else:
+            base, overrides = None, {}
+        expected = render_sunshine_settings(config, overrides) if base == config else config
         if (meta.get('backend') == 'nvidia-xorg-nvfbc' and
                 meta.get('desktop') == 'plasma-x11' and meta.get('audio_backend') != 'pipewire'):
             migrate_pipewire(config, hw, user, meta)
@@ -929,10 +1047,10 @@ def provision(config, hw, replacement=False, plasma_migration=False):
                 replace_private(ROOT / name, content, user.pw_gid)
             replace_private(manifest, json.dumps(meta), user.pw_gid)
         elif (read_private(ROOT / 'sunshine.conf') not in
-              (config + fixed_config(), config + fixed_config(blank_audio=True)) or
+              (expected + fixed_config(), config + fixed_config(blank_audio=True)) or
               read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
               read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
-              read_private(ROOT / 'xorg.conf') != xorg_config(hw) or
+              not configured_xorg_output(hw) or
               read_private(ROOT / 'monitor.edid', binary=True) != base64.b64decode(hw['edid']) or
               any(not (ROOT / 'modules' / name).is_symlink() or
                   os.readlink(ROOT / 'modules' / name) != target
@@ -1074,9 +1192,15 @@ HOME = ROOT / 'session'
 SELF = str(ROOT / 'managed-app-runtime.py')
 PROOT = '/opt/noland/tools/proot-next/proot'
 BWRAP = str(ROOT / 'app-compat/bwrap')
-PIN = 'e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f'
+ARCH = os.uname().machine
+PROOT_ARTIFACTS = {
+    'x86_64': (7387560, 'e3885742b77e3ebe6cf7fa8919d925fc3d33433b3b7d495a4ba4f0ec7ab6e93f', b'\x3e\x00'),
+    'aarch64': (7551168, 'dc87e02bbd233bb1739b5698bda0afe02f5f467df368486ae2af2c72a8d8823f', b'\xb7\x00'),
+}
 PREFIX = '/usr/bin/python3 -I -B ' + SELF
 MARKER = 'X-Noland-PRoot=1'
+FILE_LAUNCHER = 'noland-proot-open-file.desktop'
+FILE_MIME_TYPE = 'application/x-noland-linux-app'
 
 
 @contextlib.contextmanager
@@ -1209,9 +1333,10 @@ def environment():
                 meta.get('proot_identity') != {key: getattr(owner, key) for key in
                     ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}):
             raise ValueError('proot_identity_changed')
-        data = read(fd, 'proot', 0, 7387560)
+        size, pin, _ = PROOT_ARTIFACTS[ARCH]
+        data = read(fd, 'proot', 0, size)
         info = os.stat('proot', dir_fd=fd, follow_symlinks=False)
-        if (len(data) != 7387560 or hashlib.sha256(data).hexdigest() != PIN or
+        if (len(data) != size or hashlib.sha256(data).hexdigest() != pin or
                 stat.S_IMODE(info.st_mode) != 0o555 or info.st_gid != 0):
             raise ValueError('proot_unverified')
     with directory(ROOT / 'app-compat') as fd:
@@ -1444,6 +1569,89 @@ def refresh(lock_timeout=0):
     return counts
 
 
+def configure_file_launch(env):
+    # Use a MIME type that does not inherit x-executable. KDE otherwise handles
+    # binaries directly before consulting the configured default application.
+    definition = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">\n'
+        f' <mime-type type="{FILE_MIME_TYPE}">\n'
+        '  <comment>Linux application</comment>\n'
+        '  <glob weight="90" pattern="*.AppImage"/>\n'
+        '  <magic priority="95">\n'
+        '   <match type="string" value="\\x7fELF\\x02\\x01\\x01" offset="0">\n'
+        '    <match type="little16" value="2" offset="16"/>\n'
+        '    <match type="little16" value="3" offset="16"/>\n'
+        '   </match>\n'
+        '  </magic>\n'
+        ' </mime-type>\n'
+        '</mime-info>\n'
+    )
+    with directory(HOME / 'data/mime/packages', create=True) as fd:
+        publish(fd, 'noland-linux-app.xml', definition.encode())
+    with directory(HOME / 'data/applications', create=True) as fd:
+        publish(fd, FILE_LAUNCHER, (
+            '[Desktop Entry]\nType=Application\nName=Open Linux Application\n'
+            f'Exec={PREFIX} open-file %f\nMimeType={FILE_MIME_TYPE};\n'
+            'Icon=application-x-executable\nTerminal=false\nNoDisplay=true\n' + MARKER + '\n'
+        ).encode())
+    if not bounded(['/usr/bin/update-mime-database', str(HOME / 'data/mime')], env, 8):
+        raise ValueError('mime_cache_failed')
+    if not bounded(['/usr/bin/xdg-mime', 'default', FILE_LAUNCHER, FILE_MIME_TYPE], env, 8):
+        raise ValueError('mime_default_failed')
+
+
+def file_launch_dialog(env, title, detail, ask=False):
+    os.environ.clear()
+    os.environ.update(env)
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+    dialog = Gtk.MessageDialog(
+        modal=True, text=title,
+        message_type=Gtk.MessageType.QUESTION if ask else Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.OK_CANCEL if ask else Gtk.ButtonsType.CLOSE,
+    )
+    dialog.format_secondary_text(detail)
+    response = dialog.run()
+    dialog.destroy()
+    return response == Gtk.ResponseType.OK
+
+
+def open_linux_file(filename, env):
+    path = Path(filename)
+    if not path.is_absolute() or '..' in path.parts or HOME not in path.parents:
+        raise ValueError('Choose a local Linux application in your cloud PC home folder.')
+    with directory(path.parent) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            header = stream.read(64) if stat.S_ISREG(info.st_mode) else b''
+            if (info.st_uid != os.getuid() or info.st_mode & 0o7022 or info.st_nlink != 1
+                    or len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01'
+                    or header[16:18] not in (b'\x02\x00', b'\x03\x00')
+                    or header[18:20] != PROOT_ARTIFACTS[ARCH][2]
+                    or not any(header[24:32])):
+                raise ValueError('Choose a trusted Linux executable built for this cloud PC.')
+            appimage = header[8:11] == b'AI\x02'
+            if path.suffix.lower() == '.appimage' and not appimage:
+                raise ValueError('This file is not a supported type-2 AppImage.')
+            needs_permission = not info.st_mode & stat.S_IXUSR
+            if needs_permission:
+                if not file_launch_dialog(env, 'Run this Linux application?',
+                                          f'{path.name}\n\nOnly run software you trust.', ask=True):
+                    return 0
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if any(getattr(info, key) != getattr(current, key)
+                   for key in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')):
+                raise ValueError('The application changed before launch. Open it again.')
+            if needs_permission:
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode) | stat.S_IXUSR)
+    if appimage:
+        env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
+    os.execve(PROOT, [PROOT, '-r', '/', '-w', str(path.parent), str(path)], env)
+
+
 def interrupted(signum, frame):
     raise RuntimeError('interrupted')
 
@@ -1454,6 +1662,16 @@ def main():
     os.umask(0o077)
     env = environment()
     action, *args = sys.argv[1:]
+    if action == 'open-file' and len(args) == 1:
+        try:
+            return open_linux_file(args[0], env)
+        except (OSError, ValueError) as exc:
+            file_launch_dialog(env, 'Could not open the application',
+                               str(exc) if isinstance(exc, ValueError) else 'Check that the local file is readable and try again.')
+            return 1
+    if action == 'configure' and not args:
+        configure_file_launch(env)
+        action = 'refresh'
     if action == 'probe' and not args:
         return 0 if bounded([PROOT, '-r', '/', '-w', str(HOME), '/usr/bin/true'], env, 8) else 1
     if action == 'bottles-probe' and not args:
@@ -1520,16 +1738,11 @@ if __name__ == '__main__':
         sys.exit(1)
 '''
 
-# Byte-exact prior helper, before optional system launcher sources could be
-# skipped. Only this known generation may be upgraded; unknown edits fail closed.
-PREVIOUS_MANAGED_APP_RUNTIME = MANAGED_APP_RUNTIME.replace(
-    """                except (OSError, ValueError):
-                    # Optional system sources are not trusted when directory
-                    # validation fails. Skip them; never relax permissions.
-                    if personal:
-                        raise
-                    counts['unsupported'] += 1
-""", '', 1)
+# Only byte-exact known generations may be upgraded; unknown edits fail closed.
+PREVIOUS_MANAGED_APP_RUNTIME_SHA256 = {
+    'b6fede4b9cc222433e17cb26cece5bd12a4e13759b6f2ef095bc748ddf32b9b0',
+    'ea7375f5d0bb5416da0b11d4aa8fbac5dab2d453224ae880a27da6a01a3d4458',
+}
 
 
 def proot_installation_identity():
@@ -1582,7 +1795,7 @@ def install_chrome_launcher(user, meta):
     path = ROOT / 'managed-app-runtime.py'
     if path.exists() or path.is_symlink():
         installed = read_private(path)
-        if installed == PREVIOUS_MANAGED_APP_RUNTIME:
+        if hashlib.sha256(installed.encode()).hexdigest() in PREVIOUS_MANAGED_APP_RUNTIME_SHA256:
             replace_private(path, MANAGED_APP_RUNTIME, user.pw_gid)
         elif installed != MANAGED_APP_RUNTIME:
             raise Failure('app_runtime_conflict')
@@ -1621,7 +1834,7 @@ def install_chrome_launcher(user, meta):
             pass
         probe.wait(timeout=2)
     try:
-        command(['/usr/bin/python3', '-I', '-B', str(path), 'refresh'], **options)
+        command(['/usr/bin/python3', '-I', '-B', str(path), 'configure'], **options)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise Failure('app_launcher_refresh_failed')
 
@@ -1684,7 +1897,8 @@ def start(config, phase='start', encoded_edid='', requested_gpu=''):
                 suffix = fixed_config()
                 if not previous.endswith(suffix):
                     raise Failure('configuration_changed')
-                config = shared_config(base64.b64encode(previous[:-len(suffix)].encode()).decode())
+                base, _ = split_sunshine_settings(previous[:-len(suffix)])
+                config = shared_config(base64.b64encode(base.encode()).decode())
         instance_id, proot_identity = proot_installation_identity()
         hw = hardware(encoded_edid, requested_gpu)
         user, meta = provision(config, hw, replacement=phase.startswith('replace-'),
@@ -1729,12 +1943,15 @@ def start(config, phase='start', encoded_edid='', requested_gpu=''):
         while time.monotonic() < deadline:
             try:
                 status = command(ctl + ['status'], **options).stdout.decode()
-                if (all(re.search(r'^' + name + r'\s+RUNNING\s', status, re.M)
-                        for name in ('xorg', 'desktop')) and healthy(meta)):
-                    control_restore_selection(user, meta)
-                    return 'started'
             except subprocess.CalledProcessError:
                 pass
+            else:
+                if (all(re.search(r'^' + name + r'\s+RUNNING\s', status, re.M)
+                        for name in ('xorg', 'desktop')) and healthy(meta)):
+                    if phase == 'replace-start':
+                        prefer_high_clock_output(user, meta, hw)
+                    control_restore_selection(user, meta)
+                    return 'started'
             time.sleep(.5)
         return 'session_not_ready'
 
@@ -1804,13 +2021,15 @@ def control_validate():
     suffix = fixed_config()
     if not previous.endswith(suffix):
         raise Failure('configuration_changed')
-    config = shared_config(base64.b64encode(previous[:-len(suffix)].encode()).decode())
+    base, overrides = split_sunshine_settings(previous[:-len(suffix)])
+    config = shared_config(base64.b64encode(base.encode()).decode())
     hw = hardware('', meta['gpu_bus_id'])
-    if (previous != config + suffix or meta['digest'] != runtime_digest(config, hw, WORKER) or
+    if (previous != render_sunshine_settings(config, overrides) + suffix or
+            meta['digest'] != runtime_digest(config, hw, WORKER) or
             read_private(ROOT / 'worker.py') != WORKER or
             read_private(ROOT / 'supervisord.conf') != supervisor_config(ROOT) or
             read_private(ROOT / 'xorg-worker.py') != XORG_WORKER or
-            read_private(ROOT / 'xorg.conf') != xorg_config(hw) or
+            not configured_xorg_output(hw) or
             read_private(ROOT / 'monitor.edid', binary=True) != base64.b64decode(hw['edid']) or
             any(not (ROOT / 'modules' / name).is_symlink() or
                 os.readlink(ROOT / 'modules' / name) != target for name, target in hw['modules'].items())):
@@ -2038,16 +2257,70 @@ def control_matching(mode, candidates):
     return min(matches, key=lambda candidate: abs(candidate['refreshMillihz'] - mode['refreshMillihz']))
 
 
+def prefer_high_clock_output(user, meta, hw):
+    preferred = preferred_edid_timing(hw)
+    if preferred is None:
+        return
+    mode, clock = preferred
+    try:
+        control_matching(mode, control_modes(user, meta)[1])
+        return
+    except Failure as exc:
+        if str(exc) != 'mode_unavailable':
+            raise
+    current = configured_xorg_output(hw)
+    log = ROOT / 'control/Xorg.log'
+    fd = os.open(log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise Failure('unsafe_runtime_path')
+        stream.seek(max(info.st_size - 65536, 0))
+        candidate = higher_clock_output(stream.read(65536).decode('utf-8', errors='replace'), current, clock)
+    if candidate is None:
+        return
+    ctl, options, processes = control_supervisor(user, meta)
+    control_idle(user, meta, processes)
+
+    def stop_running():
+        _, _, processes = control_supervisor(user, meta)
+        for name in ('desktop', 'xorg'):
+            if processes[name]['statename'] not in ('STOPPED', 'EXITED', 'FATAL'):
+                command(ctl + ['stop', name], **options)
+
+    def start_and_wait():
+        for name in ('xorg', 'desktop'):
+            command(ctl + ['start', name], **options)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            _, _, processes = control_supervisor(user, meta)
+            if control_health(user, meta, processes) is not None:
+                return
+            time.sleep(.5)
+        raise Failure('session_not_ready')
+
+    xorg = ROOT / 'xorg.conf'
+    try:
+        stop_running()
+        replace_private(xorg, xorg_config(hw, candidate), user.pw_gid)
+        start_and_wait()
+        control_matching(mode, control_modes(user, meta)[1])
+    except (Failure, OSError, subprocess.SubprocessError):
+        stop_running()
+        replace_private(xorg, xorg_config(hw, current), user.pw_gid)
+        start_and_wait()
+
+
 def control_switch(user, meta, mode):
     output, available, _ = control_modes(user, meta)
     selected = control_matching(mode, available)
-    command(['xrandr', '--output', output, '--mode', f"{selected['width']}x{selected['height']}",
-             '--rate', f"{selected['refreshMillihz'] / 1000:.3f}"], **control_options(user, meta))
-    _, _, active = control_modes(user, meta)
     try:
+        command(['xrandr', '--output', output, '--mode', f"{selected['width']}x{selected['height']}",
+                 '--rate', f"{selected['refreshMillihz'] / 1000:.3f}"], **control_options(user, meta))
+        _, _, active = control_modes(user, meta)
         control_matching(mode, [active])
-    except Failure:
-        raise Failure('mode_apply_failed')
+    except (Failure, subprocess.CalledProcessError) as exc:
+        raise Failure('mode_apply_failed') from exc
 
 
 def control_restore_selection(user, meta):
@@ -2061,11 +2334,175 @@ def control_restore_selection(user, meta):
             control_switch(user, meta, selected)
 
 
+def control_start_supervisor(user, meta):
+    """Recover a dead private supervisor after restart, under startup.lock."""
+    import socket
+    pidfile = ROOT / 'control/supervisord.pid'
+    if pidfile.exists():
+        pid = int(read_private(pidfile).strip())
+        if pid <= 1 or Path('/proc', str(pid)).exists():
+            raise Failure('supervisor_unreachable')
+    # A missing/stale pidfile alone is not evidence that the supervisor is dead.
+    # Refuse to launch alongside a surviving supervisor or orphaned worker.
+    owned_paths = {str(ROOT / name).encode() for name in
+                   ('supervisord.conf', 'worker.py', 'xorg-worker.py', 'xorg.conf')}
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            args = (process / 'cmdline').read_bytes().split(b'\0')
+        except FileNotFoundError:
+            continue
+        if owned_paths.intersection(args):
+            raise Failure('supervisor_unreachable')
+    sockpath = ROOT / 'control/supervisor.sock'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        try:
+            connection.connect(str(sockpath))
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        else:
+            raise Failure('supervisor_unreachable')
+    control_idle(user, meta, {'desktop': {'statename': 'STOPPED'}})
+    # Recheck root ownership/types immediately before removing only stale private
+    # control endpoints. Configuration, pairing and session data are retained.
+    validate_privileged_paths()
+    sockpath.unlink(missing_ok=True)
+    pidfile.unlink(missing_ok=True)
+    options = dict(env=dict(session_env(user, meta), HOME=str(ROOT), USER='root',
+                           LOGNAME='root', PYTHONNOUSERSITE='1',
+                           PYTHONDONTWRITEBYTECODE='1'), cwd=ROOT)
+    command(['supervisord', '-c', str(ROOT / 'supervisord.conf')],
+            start_new_session=True, umask=0o077, **options)
+
+
+def control_recover(user, meta, restart=False):
+    supervisor_started = False
+    try:
+        ctl, options, processes = control_supervisor(user, meta)
+    except subprocess.CalledProcessError:
+        control_start_supervisor(user, meta)
+        supervisor_started = True
+        ctl, options, processes = control_supervisor(user, meta)
+    if (processes['xorg']['statename'] == 'RUNNING' and
+            control_health(user, meta, processes) is not None):
+        if supervisor_started:
+            control_restore_selection(user, meta)
+            return
+        if not restart:
+            return
+        control_idle(user, meta, processes)
+        command(ctl + ['restart', 'desktop'], **options)
+    else:
+        # Never interrupt an active or unverified running desktop to repair it.
+        if processes['desktop']['statename'] in ('STOPPED', 'EXITED', 'FATAL'):
+            control_idle(user, meta, processes)
+        for name in ('xorg', 'desktop'):
+            if processes[name]['statename'] in ('STOPPED', 'EXITED', 'FATAL'):
+                try:
+                    command(ctl + ['start', name], **options)
+                except subprocess.CalledProcessError:
+                    # Autostart may have won; live health below decides success.
+                    pass
+    deadline = time.monotonic() + 55
+    while time.monotonic() < deadline:
+        _, _, processes = control_supervisor(user, meta)
+        if (processes['xorg']['statename'] == 'RUNNING' and
+                control_health(user, meta, processes) is not None):
+            control_restore_selection(user, meta)
+            return
+        time.sleep(.5)
+    raise Failure('session_not_ready')
+
+
+def sunshine_api_settings(request):
+    import http.client
+    import ssl
+    username, password = request.get('username'), request.get('password')
+    if (not isinstance(username, str) or not username or ':' in username or len(username) > 1024 or
+            not isinstance(password, str) or not password or len(password) > 4096):
+        raise Failure('sunshine_auth')
+    auth = base64.b64encode(f'{username}:{password}'.encode()).decode()
+    # TLS is confined to the verified rental's loopback. SSH authenticates the
+    # rental; never follow redirects or return the API's raw response.
+    conn = http.client.HTTPSConnection('127.0.0.1', 47990, timeout=4,
+                                       context=ssl._create_unverified_context())
+    try:
+        conn.request('GET', '/api/config', headers={'Authorization': 'Basic ' + auth,
+                     'Origin': 'https://127.0.0.1:47990'})
+        response = conn.getresponse()
+        if response.status in (401, 403):
+            raise Failure('sunshine_auth')
+        data = response.read(65537)
+        if response.status != 200 or len(data) > 65536:
+            raise Failure('sunshine_api_unavailable')
+        payload = json.loads(data)
+        if not isinstance(payload, dict) or payload.get('status') in (False, 'false'):
+            raise Failure('sunshine_api_unavailable')
+        values = payload.get('config', payload)
+        if not isinstance(values, dict):
+            raise Failure('sunshine_api_unavailable')
+        return sunshine_settings_patch({key: values[key] for key in EDITABLE_SUNSHINE if key in values})
+    except (OSError, ValueError, http.client.HTTPException):
+        raise Failure('sunshine_api_unavailable') from None
+    finally:
+        conn.close()
+
+
+def control_sunshine_settings(action, request, user, meta):
+    path = ROOT / 'sunshine.conf'
+    previous = read_private(path)
+    suffix = fixed_config()
+    base, overrides = split_sunshine_settings(previous[:-len(suffix)])
+    ctl, options, processes = control_supervisor(user, meta)
+    if control_health(user, meta, processes) is None:
+        raise Failure('session_not_ready')
+    values = sunshine_api_settings(request)
+    if action == 'sunshine-read':
+        # Sunshine omits absent directives from its config response.
+        return {key: int(value) for key, value in values.items()}
+    control_idle(user, meta, processes)
+    changes = sunshine_settings_patch(request.get('settings'))
+    updated = {} if action == 'sunshine-reset' else {**overrides, **changes}
+    desired = render_sunshine_settings(base, updated) + suffix
+    if desired != previous:
+        original_values = values
+        def restart_and_read():
+            command(ctl + ['restart', 'desktop'], **options)
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                _, _, current = control_supervisor(user, meta)
+                if control_health(user, meta, current) is not None:
+                    control_restore_selection(user, meta)
+                    return sunshine_api_settings(request)
+                time.sleep(.5)
+            raise Failure('session_not_ready')
+
+        replace_private(path, desired, user.pw_gid)
+        try:
+            values = restart_and_read()
+            expected = {**sunshine_fields(base), **updated}
+            if any(values.get(key) != expected.get(key) for key in EDITABLE_SUNSHINE
+                   if key in expected or key in overrides):
+                raise Failure('sunshine_settings_unverified')
+        except Exception:
+            try:
+                replace_private(path, previous, user.pw_gid)
+                if restart_and_read() != original_values:
+                    raise Failure('sunshine_settings_unverified')
+            except Exception:
+                raise Failure('sunshine_settings_recovery_required') from None
+            raise Failure('sunshine_settings_rolled_back') from None
+    return {key: int(value) for key, value in values.items()}
+
+
 def control_run(action, instance_id, mode):
     if (os.geteuid() != 0 or not (Path('/.dockerenv').is_file() or Path('/run/.containerenv').is_file()) or
             (os.environ.get('CONTAINER_ID') and os.environ['CONTAINER_ID'] != instance_id)):
         raise Failure('invalid_scope')
-    if action not in ('status', 'apply', 'restart'):
+    if action not in ('status', 'apply', 'restart', 'recover',
+                      'sunshine-read', 'sunshine-save', 'sunshine-reset'):
         raise Failure('invalid_arguments')
     # Validate the parent chain before opening even the existing lock file.
     for path in (ROOT.parent.parent, ROOT.parent, ROOT):
@@ -2082,40 +2519,30 @@ def control_run(action, instance_id, mode):
         except BlockingIOError:
             raise Failure('startup_busy')
         user, meta, edid_hash = control_validate()
+        if meta.get('instance_id') != instance_id:
+            raise Failure('wrong_rental')
+        if action.startswith('sunshine-'):
+            return control_sunshine_settings(action, mode, user, meta)
         selected = control_selection(meta)
+        if action in ('restart', 'recover'):
+            control_recover(user, meta, restart=action == 'restart')
         ctl, options, processes = control_supervisor(user, meta)
-        if action != 'status':
+        if action == 'apply':
             if processes['xorg']['statename'] != 'RUNNING':
                 raise Failure('session_not_ready')
-            if action == 'apply':
-                control_mode(mode)
-                control_matching(mode, control_modes(user, meta)[1])
+            control_mode(mode)
+            control_matching(mode, control_modes(user, meta)[1])
             control_idle(user, meta, processes)
-            if action == 'apply':
-                if control_health(user, meta, processes) is None:
-                    raise Failure('session_not_ready')
-                control_switch(user, meta, mode)
-                if control_health(user, meta, processes) is None:
-                    raise Failure('session_not_ready')
-            else:
-                # Never restart Xorg, the relay, the supervisor itself, or any
-                # provider/host services. The worker owns KDE/audio/Sunshine.
-                verb = 'restart' if processes['desktop']['statename'] == 'RUNNING' else 'start'
-                command(ctl + [verb, 'desktop'], **options)
-                deadline = time.monotonic() + 55
-                while time.monotonic() < deadline:
-                    _, _, processes = control_supervisor(user, meta)
-                    if control_health(user, meta, processes) is not None:
-                        break
-                    time.sleep(.5)
-                else:
-                    raise Failure('session_not_ready')
-                control_restore_selection(user, meta)
+            if control_health(user, meta, processes) is None:
+                raise Failure('session_not_ready')
+            control_switch(user, meta, mode)
+            if control_health(user, meta, processes) is None:
+                raise Failure('session_not_ready')
         _, _, processes = control_supervisor(user, meta)
         xorg_active = processes['xorg']['statename'] == 'RUNNING'
-        output, active = None, None
+        output, available, active = None, [], None
         if xorg_active:
-            output, _, active = control_modes(user, meta)
+            output, available, active = control_modes(user, meta)
         sunshine_active = control_health(user, meta, processes) is not None
         if action != 'status' and not sunshine_active:
             raise Failure('session_not_ready')
@@ -2128,7 +2555,8 @@ def control_run(action, instance_id, mode):
                 'token': meta['token'], 'digest': meta['digest'], 'mode': mode}), user.pw_gid)
             selected = mode
         return dict(installedProfileHash=edid_hash, outputName=output, activeMode=active,
-                    selectedMode=selected, xorgActive=xorg_active, sunshineActive=sunshine_active)
+                    selectedMode=selected, availableModes=available, xorgActive=xorg_active,
+                    sunshineActive=sunshine_active)
 
 
 def control_main():
@@ -2149,8 +2577,14 @@ def control_main():
         nonce = sys.argv[2]
         if not re.fullmatch(r'[1-9][0-9]{0,19}', sys.argv[4]) or len(sys.argv[5]) > 512:
             raise Failure('invalid_arguments')
-        observation = control_run(sys.argv[3], sys.argv[4],
-                                  json.loads(base64.b64decode(sys.argv[5], validate=True)))
+        action = sys.argv[3]
+        if action.startswith('sunshine-'):
+            if sys.argv[5] or not isinstance(globals().get('SUNSHINE_REQUEST'), dict):
+                raise Failure('invalid_arguments')
+            payload = SUNSHINE_REQUEST
+        else:
+            payload = json.loads(base64.b64decode(sys.argv[5], validate=True))
+        observation = control_run(action, sys.argv[4], payload)
         result = 'ok'
     except Failure as exc:
         result = str(exc)

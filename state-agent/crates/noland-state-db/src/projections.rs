@@ -75,6 +75,18 @@ fn raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<Raw> {
     ))
 }
 
+const RECENT_OPERATIONS: &str =
+    "SELECT o.operation_id, o.kind, o.app_id, o.state, o.created_at, o.updated_at, o.last_error,
+     COALESCE(p.detail_json,o.detail_json), p.operation_id IS NULL FROM operations o
+     LEFT JOIN operation_projections p ON p.operation_id=o.operation_id
+     ORDER BY o.updated_at DESC, o.created_at DESC LIMIT ?1";
+
+const RECENT_APP_OPERATIONS: &str =
+    "SELECT o.operation_id, o.kind, o.app_id, o.state, o.created_at, o.updated_at, o.last_error,
+     COALESCE(p.detail_json,o.detail_json), p.operation_id IS NULL FROM operations o
+     LEFT JOIN operation_projections p ON p.operation_id=o.operation_id
+     WHERE o.app_id=?1 ORDER BY o.updated_at DESC, o.created_at DESC LIMIT ?2";
+
 impl StateDb {
     pub fn projected_operation(&self, id: Uuid, matching: bool) -> Result<Option<OperationRecord>> {
         let sql = if matching {
@@ -100,21 +112,21 @@ impl StateDb {
     ) -> Result<Vec<OperationRecord>> {
         let rows = {
             let conn = self.lock()?;
-            let mut stmt = conn.prepare(
-                "SELECT o.operation_id, o.kind, o.app_id, o.state, o.created_at, o.updated_at, o.last_error,
-                 COALESCE(p.detail_json,o.detail_json), p.operation_id IS NULL FROM operations o
-                 LEFT JOIN operation_projections p ON p.operation_id=o.operation_id
-                 WHERE (?1 IS NULL OR o.app_id=?1)
-                 ORDER BY o.updated_at DESC, o.created_at DESC LIMIT ?2"
-            ).map_err(db_err)?;
-            let rows = stmt
-                .query_map(
-                    params![app.map(AppId::as_str), limit.min(10_000) as i64],
-                    raw,
-                )
-                .map_err(db_err)?
-                .collect::<std::result::Result<Vec<_>, _>>()
+            let limit = limit.min(10_000) as i64;
+            let mut stmt = conn
+                .prepare_cached(if app.is_some() {
+                    RECENT_APP_OPERATIONS
+                } else {
+                    RECENT_OPERATIONS
+                })
                 .map_err(db_err)?;
+            let rows = match app {
+                Some(app) => stmt.query_map(params![app.as_str(), limit], raw),
+                None => stmt.query_map([limit], raw),
+            }
+            .map_err(db_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)?;
             rows
         };
         rows.into_iter()

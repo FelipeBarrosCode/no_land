@@ -1,10 +1,12 @@
 //! Resume an explicitly paired Docker rental without provisioning or pairing it.
 use std::{future::Future, net::IpAddr, path::Path, sync::atomic::Ordering, time::Duration};
 
+use noland_network_contracts::docker_stream::DockerRelayRoute;
+
 use super::{
     app_context::AppContext,
     docker_stream_transport::{self, RelaySession},
-    instance_lifecycle::InstanceLifecycleService,
+    instance_lifecycle::{ActionAccess, InstanceActionGuard, InstanceLifecycleService},
     remote_exec::RemoteExec,
     runtime_backend::require_docker_test_build,
     vast_api::VastApiClient,
@@ -12,7 +14,7 @@ use super::{
 use crate::{
     errors::{AppError, AppResult},
     models::{
-        app_state::{ExecutionBackend, ProvisionedServerState},
+        app_state::{ConnectionPreference, ExecutionBackend, ProvisionedServerState},
         vast::VastInstance,
     },
     moonlight::{
@@ -84,6 +86,20 @@ pub(crate) fn ensure_play_idle() -> AppResult<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn manual_route(preference: ConnectionPreference) -> Option<DockerRelayRoute> {
+    match preference {
+        ConnectionPreference::Auto => None,
+        ConnectionPreference::Direct => Some(DockerRelayRoute::Direct),
+        ConnectionPreference::CloudflareTurn => Some(DockerRelayRoute::CloudflareTurn),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RelaySelection {
+    SavedPreference,
+    AfterDisconnect(DockerRelayRoute),
 }
 
 fn moonlight_error(error: MoonlightError) -> AppError {
@@ -248,6 +264,8 @@ pub async fn prepare_with_transport(
     instance_id: u64,
     api_key: &str,
     play_generation: uuid::Uuid,
+    action: Option<&InstanceActionGuard>,
+    selection: RelaySelection,
 ) -> AppResult<PreparedDockerPlay> {
     require_docker_test_build()?;
     if *PLAY_ADMISSION
@@ -258,10 +276,25 @@ pub async fn prepare_with_transport(
         return Err(AppError::Cancelled);
     }
     check_scope(context, api_key, instance_id).await?;
-    // Docker command dispatch precedes the KVM action reservation. Acquire this
-    // before orchestration_guard because begin_action acquires that lock itself.
-    let _action =
-        InstanceLifecycleService::begin_action(context, instance_id, "docker-play").await?;
+    // A library launch already holds the rental through app startup. Standalone
+    // Play and reconnects acquire their own reservation before locking orchestration.
+    let _action = match action {
+        Some(action) if action.instance_id() == instance_id => None,
+        Some(_) => {
+            return Err(AppError::InvalidInput(
+                "Play reservation is for another rental".into(),
+            ))
+        }
+        None => Some(
+            InstanceLifecycleService::begin_compatible_action(
+                context,
+                instance_id,
+                "stream connection",
+                ActionAccess::Stream,
+            )
+            .await?,
+        ),
+    };
     let orchestration = context
         .orchestration_guard
         .try_lock()
@@ -271,6 +304,7 @@ pub async fn prepare_with_transport(
             "Stop provisioning or streaming before Docker Play".into(),
         ));
     }
+    InstanceLifecycleService::ensure_not_destroying(instance_id)?;
     // The command's PlayAdmission excludes provisioning for the whole session;
     // these per-attempt guards additionally exclude machine mutations during prep.
     let snapshot = context.load_state().await;
@@ -365,19 +399,77 @@ pub async fn prepare_with_transport(
         private_key_path: key.clone(),
         ssh_password: String::new(),
     };
+    super::docker_display::recover_for_play(context, instance_id, api_key, &orchestration).await?;
+    let preference = snapshot
+        .provisioned_servers
+        .iter()
+        .find(|server| server.instance_id == instance_id)
+        .map(|server| server.docker_connection_preference)
+        .unwrap_or_default();
+    let manual = manual_route(preference);
+    let turn_enabled =
+        snapshot.cloudflare_turn.enabled && docker_stream_transport::desktop_turn_supported();
+    let first_route = manual.unwrap_or(match selection {
+        RelaySelection::AfterDisconnect(DockerRelayRoute::Direct) if turn_enabled => {
+            DockerRelayRoute::CloudflareTurn
+        }
+        _ => DockerRelayRoute::Direct,
+    });
     // Always replace the session: the last stream's UDP source pins are not reusable.
     // Install the drop guard inside scoped so a post-start cancellation cannot leak it.
     let mut cleanup = scoped(context, api_key, instance_id, async {
-        docker_stream_transport::start(
-            context,
-            &remote,
-            &known_hosts,
-            instance_id,
-            &instance.public_ip,
-            mapped_udp,
-        )
-        .await
-        .map(|relay| RelayCleanup(Some(relay)))
+        let remote = &remote;
+        let known_hosts = &known_hosts;
+        let endpoint = instance.public_ip.as_str();
+        let start = |route| async move {
+            let turn = if route == DockerRelayRoute::CloudflareTurn {
+                if !turn_enabled {
+                    return Err(AppError::InvalidInput(
+                        "Cloudflare TURN needs enabled credentials and a TURN-capable desktop relay.".into(),
+                    ));
+                }
+                let generated = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    super::cloudflare_turn::generate_runtime_credentials(&context.http_client),
+                ).await;
+                match generated {
+                    Ok(Ok(credentials)) => Some(credentials),
+                    _ => return Err(AppError::DockerRelayUnavailable(
+                        "Cloudflare TURN could not issue session credentials. Check Connection Settings.".into(),
+                    )),
+                }
+            } else {
+                None
+            };
+            docker_stream_transport::start_on_route(
+                context,
+                remote,
+                known_hosts,
+                instance_id,
+                endpoint,
+                mapped_udp,
+                turn,
+            )
+            .await
+            .map(|relay| RelayCleanup(Some(relay)))
+        };
+        match start(first_route).await {
+            Err(AppError::DockerRelayUnavailable(first_error)) if manual.is_none() && turn_enabled => {
+                check_scope(context, api_key, instance_id).await?;
+                let alternative = match first_route {
+                    DockerRelayRoute::Direct => DockerRelayRoute::CloudflareTurn,
+                    DockerRelayRoute::CloudflareTurn => DockerRelayRoute::Direct,
+                };
+                match start(alternative).await {
+                    Err(AppError::Cancelled) => Err(AppError::Cancelled),
+                    Err(alternate_error) => Err(AppError::DockerRelayUnavailable(format!(
+                        "{first_error}. The alternate Docker relay route also failed: {alternate_error}"
+                    ))),
+                    result => result,
+                }
+            }
+            result => result,
+        }
     })
     .await?;
     let relay = cleanup.0.as_ref().expect("new relay cleanup guard");

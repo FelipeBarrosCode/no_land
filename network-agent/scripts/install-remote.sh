@@ -41,6 +41,9 @@ PREBUILT="/opt/noland/state-agent/prebuilt/$(uname -m)"
 if [[ -f "$PREBUILT/SHA256SUMS" ]]; then
     (cd "$PREBUILT" && sha256sum -c SHA256SUMS)
     NETWORK_BINARY="$PREBUILT/noland-network-agent"
+elif [[ ${NOLAND_REQUIRE_PREBUILT:-0} = 1 ]]; then
+    echo "Bundled network agent missing for $(uname -m)." >&2
+    exit 1
 else
 if ! command -v cargo >/dev/null 2>&1; then
     if ! command -v curl >/dev/null 2>&1; then

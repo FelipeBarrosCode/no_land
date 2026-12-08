@@ -26,7 +26,7 @@ chmod 755 "$work" "$work/DEBIAN" "$work/opt" "$work/opt/noland"
 chmod -R u=rwX,go=rX "$work/opt/noland/sunshine-x11"
 cat >"$work/DEBIAN/control" <<EOF
 Package: noland-sunshine-x11
-Version: 2026.516.143833+noland.1
+Version: 2026.516.143833+noland.3
 Section: video
 Priority: optional
 Architecture: $arch

@@ -5,7 +5,8 @@
 1. Open **Settings → MCP** (or `#/settings?section=mcp`). MCP is off by default.
 2. Enable MCP. This single opt-in allows a trusted local agent to manage all
    registered cloud PCs, including PCs registered later, with remote shell/root,
-   desktop and ordinary app control. No per-instance or capability form is needed.
+   desktop, local file transfers and ordinary app control. No per-instance,
+   local-directory or capability form is needed. The same policy applies on restart.
 3. Click **Copy setup prompt** and paste it into your trusted local agent. It
    includes the Streamable HTTP endpoint and private bearer token; keep it out of
    source control, logs and public chats. Client configuration formats differ.
@@ -43,18 +44,17 @@ HTTP protocol through revision **2025-11-25**.
 - Provisioning, runtime/file mutations and lifecycle operations share backend
   guards with the UI. Busy/conflicting operations fail instead of silently
   superseding another mutation. Read-only inspection remains available.
-- Spending, power changes, destruction, deletion, process signaling, local
-  transfers, settings changes and destructive restores require a fresh,
+- Spending, power changes, destruction, deletion, process signaling and restores require a fresh,
   exact-arguments human approval, valid for five minutes and consumed once.
 - Paid creation is bound to the searched offer/account/template/storage
   fingerprint. The accepted **estimate** is checked again before creating the
   instance; provider storage/network/other charges are not a billing guarantee.
-  A newly created PC needs a separate machine grant for subsequent agent tools.
+  A newly created PC is available to agent tools once registered.
 - Arbitrary SSH is **not a sandbox**. Normal commands run as the desktop user,
   whose existing sudo permissions may already permit privileged operations.
   Enabling MCP includes explicitly choosing root. Only connect agents you trust
-  with those VMs. Local file transfers still require approved directories and
-  exact-operation confirmation; no whole-home filesystem grant is added.
+  with those VMs and local transfer files. Routine transfers, service restarts
+  and allowlisted stream-setting changes do not require separate confirmation.
 - Enabling MCP includes desktop viewing/input and can reveal private cloud-PC
   screen contents. It never automates the local desktop. Known cloud security
   prompts are marked human-only; title detection is best effort, not a complete
@@ -109,8 +109,8 @@ The `coordinate_cloud_pc` MCP prompt provides the same safe starting guidance.
   not a guessed process group from an old record.
 - File reads are bounded; binary data is base64. Existing-file writes require an
   expected SHA256. Transfers support individual regular files up to 1 GiB, use
-  checksums and no-overwrite publication, and require approved local directories.
-  They do not grant arbitrary local filesystem access. SSH/app credential paths
+   checksums and no-overwrite publication. Enabling MCP grants local transfer
+   access without a directory allowlist. SSH/app credential paths
   and kernel/device paths are not exposed by the file tools.
 - `storage_status` supplies selectable object paths for `object_ids` in backup
   and restore. Library launch does not silently perform a missing application's

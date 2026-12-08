@@ -22,10 +22,10 @@ export function dockerStartupState(instance: RentedInstanceSummary | undefined) 
 }
 
 const stages: DockerProvisionStage[] = [
-  "verifyRental", "waitForSsh", "prepareContainer", "installCompatibilityRuntime", "prepareNvidia", "uploadSunshine", "installSunshine", "uploadRelay", "installRelay",
-  "configureDesktop", "startSunshine", "installDefaultApps", "startRelay", "pairMoonlight", "complete",
+  "verifyRental", "waitForSsh", "selectRentalArtifacts", "prepareContainer", "installCompatibilityRuntime", "prepareNvidia", "uploadSunshine", "installSunshine", "uploadRelay", "installRelay",
+  "configureDesktop", "installSharedStorage", "startSunshine", "installAppRuntime", "installDefaultApps", "startRelay", "pairMoonlight", "complete",
 ];
-const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "uploadSunshine" | "uploadRelay">, string> = {
+const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "selectRentalArtifacts" | "uploadSunshine" | "uploadRelay">, string> = {
   verifyRental: "provisioning.docker.probing",
   prepareContainer: "provisioning.docker.preparingTools",
   installCompatibilityRuntime: "provisioning.docker.installCompatibilityRuntime",
@@ -33,6 +33,8 @@ const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "uploadSu
   installSunshine: "provisioning.docker.installSunshine",
   installRelay: "provisioning.docker.installRelay",
   configureDesktop: "provisioning.docker.configureDesktop",
+  installSharedStorage: "provisioning.docker.installSharedStorage",
+  installAppRuntime: "provisioning.docker.installAppRuntime",
   startSunshine: "provisioning.docker.startSunshine",
   installDefaultApps: "provisioning.docker.installDefaultApps",
   startRelay: "provisioning.docker.startRelay",
@@ -40,6 +42,7 @@ const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "uploadSu
   complete: "provisioning.docker.complete",
 };
 function stageLabel(stage: DockerProvisionStage) {
+  if (stage === "selectRentalArtifacts") return translateSource("Select packages for the rental CPU");
   if (stage === "uploadSunshine") return translateSource("Upload and verify the precompiled Sunshine package");
   if (stage === "uploadRelay") return translateSource("Upload and verify the precompiled Linux relay");
   return stage === "waitForSsh" ? translateSource("Waiting for managed SSH access") : translate(stageLabels[stage]);
@@ -75,11 +78,15 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
   const allocationFailure = !ownedInstanceId && allocation?.phase === "failed" ? allocation.error : null;
   const active = dockerJobActive(job);
   const stopped = job?.status === "cancelled" || job?.status === "interrupted";
-  const defaultAppsUnverified = job?.status === "succeeded" && !job.completedStages.includes("installDefaultApps");
+  const isArm = job?.rentalArchitecture === "aarch64";
+  const defaultAppsUnverified = job?.status === "succeeded" && !isArm && !job.completedStages.includes("installDefaultApps");
   const compatibilityRuntimeUnverified = job?.status === "succeeded" && !job.completedStages.includes("installCompatibilityRuntime");
   const resuming = stopped || job?.status === "failed" || defaultAppsUnverified || compatibilityRuntimeUnverified;
   const completed = new Set(job?.completedStages ?? []);
-  const progress = Math.round((stages.filter((stage) => completed.has(stage)).length / stages.length) * 100);
+  const applicableStages = stages.filter((stage) =>
+    (!isArm || (stage !== "installAppRuntime" && stage !== "installDefaultApps")) &&
+    (stage !== "selectRentalArtifacts" || job?.status !== "succeeded" || !!job.rentalArchitecture));
+  const progress = Math.round((applicableStages.filter((stage) => completed.has(stage)).length / applicableStages.length) * 100);
   const mutationDisabled = !!requesting || busy || (!!rental && destroyingInstanceId === rental.instanceId);
   const loading = allocating || active || !!requesting || (!!instanceId && !job && !error);
   const loadingLabel = allocating ? translate("provisioning.docker.allocating")
@@ -125,6 +132,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
           {dismissed && <Button variant="ghost" onClick={() => setDismissed(false)}>{translate("provisioning.reopen")}</Button>}
         </div>}
         {instanceId && <p>{translate("generated.3ea36adcd1e02c94")} {instanceId}</p>}
+        {job?.rentalArchitecture && <p>{translateSource("Rental CPU architecture")}: {isArm ? "ARM64" : "x86-64"}</p>}
         {allocating && <p role="status">{translate("provisioning.docker.allocating")}</p>}
         {instanceId && !job && !error && <p role="status">{translateSource("Loading saved provisioning status…")}</p>}
         {!instanceId && !allocating && !allocationFailure && <p>{translateSource("Choose an owned Docker rental to view its provisioning status.")}</p>}
@@ -139,7 +147,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
               <div className="h-full bg-neon-cyan transition-[width] duration-300" style={{ width: `${progress}%` }} />
             </div>
             <ol aria-label={translate("provisioning.docker.stages")} className="space-y-2" aria-live="polite">
-              {stages.map((name) => {
+              {applicableStages.map((name) => {
                 const status = completed.has(name) ? "completed"
                   : job.stage === name ? (job.status === "failed" ? "failed" : stopped ? "stopped" : "current")
                   : "pending";
@@ -179,6 +187,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
         )}
         {compatibilityRuntimeUnverified && <p role="status">{translate("provisioning.docker.compatibilityRuntimeUnverified")}</p>}
         {defaultAppsUnverified && <p role="status">{translate("provisioning.docker.defaultAppsUnverified")}</p>}
+        {isArm && <p>{translateSource("ARM64 rentals skip Steam and the x86-64 portable app runtime.")}</p>}
         {resuming && job && (
           <>
             <p className="text-sm text-[#98adc9]">{translateSource("Resume checks live ownership, SSH, packages, configuration and services. Matching verified installations are reused; missing or changed components are set up again. Saved history alone never skips verification. No new rental is created.")}</p>

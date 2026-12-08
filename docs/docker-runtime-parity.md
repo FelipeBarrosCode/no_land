@@ -83,13 +83,15 @@ This does not detect every case of a window fully covered by another application
 
 The shared dashboard Display action now routes Docker to a container-specific adapter. Opening the modal performs a read-only inspection of the verified private runtime over the existing pinned SSH connection. It reports the actual output/mode, Xorg/Sunshine health, and separate desired/installed EDID hashes. Apply switches an already available X11 mode as `noland-stream`, verifies it, and saves the selection. It does not install EDID or restart Xorg; a mode absent from the installed X11 profile requires explicit re-provisioning. Saved modes are replayed on managed starts/restarts, not guaranteed after an independent Xorg crash. A valid saved selection bound to an older runtime is retained but ignored after re-provisioning.
 
-Docker's reboot-equivalent is labelled **Restart desktop**, with an unsaved-work confirmation. It restarts only the private supervisor's desktop program (KDE/audio/Sunshine), verifies health, and preserves pairing/configuration. Xorg, the relay, supervisor, container and provider host are not rebooted. This is not a full container restart or a system login/display-manager installation.
+Docker's reboot-equivalent is labelled **Restart desktop**, with an unsaved-work confirmation. It restarts the private supervisor's desktop program (KDE/audio/Sunshine), verifies health, and preserves pairing/configuration. If a container restart left the private supervisor absent or its workers stopped, it recovers those services first. The relay, container and provider host are not rebooted.
+
+Play uses the same recovery path before creating its fresh relay. Healthy services remain running. Recovery validates the installed runtime, checks for surviving owned processes and active listeners, and only removes a confirmed stale private supervisor socket/PID file under the startup lock. Play retains lifecycle/orchestration admission through recovery.
 
 Mutations require idle local Play/provisioning and an idle verified Sunshine session. They use lifecycle/admission guards, current-account ownership checks, bounded execution/output and existing runtime integrity checks. Once mutating SSH starts, account cancellation drains its bounded operation before releasing admission, discards its result, and never silently claims rollback. Ambiguous/unhealthy foreign state is not forcibly repaired. KVM keeps its existing behavior.
 
 Files: `src-tauri/src/services/docker_display.rs`, display/reboot commands, `streaming-images/vast-docker/startup-sunshine-x11.py`, `src/features/shared-storage-manager/InstanceCardActions.tsx`, `src/features/dashboard/InstanceDisplayModal.tsx`, `src/store/appStore.ts`.
 
-Live read-only validation on the existing rental reported **DP-0, 1920×1080 at 60 Hz, Xorg active, Sunshine active**. No display mutation or service restart was performed during validation; those paths are not yet live-qualified.
+On 2026-12-05, Restart recovered the missing private supervisor and its workers on rental `64146781`. Display inspection then reported **DP-0, 2940×1848 at 60 Hz, Xorg active, Sunshine active**, with matching desired/installed profile hashes. The deployment also corrected permissions on three root-owned diagnostic logs and explicitly migrated the recognized old PipeWire min-quantum setting. Eleven isolated recovery tests passed locally and on Linux. Live mode switching and end-to-end Play remain separate checks.
 
 ### Linux input focus recovery
 
@@ -129,9 +131,36 @@ The missing **No Land Runtime** shortcut is separate: Docker provisioning does n
 
 Validation in this increment: in-memory Python syntax compilation (including the extracted repair literal), bounded live application diagnostics, successful user-scoped launcher/cache repair, and whitespace checks. No test suite or local Docker execution. The running desktop was repaired directly; the modified embedded provisioning script takes effect in the next native rebuild.
 
-### VM-only operation guards
+### Automatic Docker application-runtime provisioning (2026-12-05)
 
-Connection repair, manual TURN switching, portable-runtime installation and storage actions cannot install KVM agents into Docker. Docker status does not present stale WireGuard endpoints or claim TURN/automatic selection support. Global TURN setting changes do not enable or stop VM agents for Docker. These are capability boundaries, not a substitute for implementing the container adapters.
+The Docker pipeline now includes `InstallAppRuntime` after the managed desktop
+starts and before default applications. It uploads a checksum-verified embedded
+source bundle, builds the locked companion with Rust 1.94.1, prepares the separate
+Ubuntu 24.04 userspace image, publishes the managed session descriptor, and creates
+the **No Land Runtime** shortcut in the managed user's XDG data directory.
+The stage succeeds only when the companion's live doctor reports
+`validated-session` with every check passing.
+
+The existing container PRoot adapter supplies this runtime; the older
+Bubblewrap-only limitation described above is historical. The installer retains
+matching companion/image builds for Resume, reruns qualification, and writes
+private diagnostics to `/opt/noland/runtime/control/runtime-install.log`.
+Provisioning prepares compiler, download and GTK launcher dependencies. A failed
+installation blocks completion rather than reporting a ready application runtime.
+The exact embedded-source installer succeeded on rental `64267494` after the
+Hookshot restore measurement. All eight doctor checks passed: CPU access, glibc,
+newer-glibc symbol, X11, OpenGL, Vulkan, audio, and rendered surface. NVIDIA
+RTX 4000 Ada rendering produced ~59.8 FPS. GTK launcher dependencies were installed
+and the managed-XDG shortcut was created. This validates the installer on an
+existing rental; a fresh full provisioning run remains untested.
+The frontend build, 20 instance-control tests, nine prerequisite tests, nine
+artifact-transport tests (including failed runtime qualification), and embedded
+runtime bundle/provisioning Rust tests passed. A broader service run passed
+359/361 tests; existing country-filter and SSH-identity fixture expectations
+failed in `vast_api` and Shared Storage `browse`, outside this change.
+
+### VM-only operation guards
+Connection repair, portable-runtime installation and storage actions cannot install KVM agents into Docker. Docker status does not present stale WireGuard endpoints. Global TURN setting changes do not enable or stop VM agents for Docker.
 
 ## Feature matrix
 
@@ -139,13 +168,13 @@ Connection repair, manual TURN switching, portable-runtime installation and stor
 | --- | --- | --- |
 | Launch PC prompt | Implemented using shared modal | Live UI/launch validation after this pass |
 | Display controls | Read-only status live-verified; available-mode apply and saved selection wired | Live mode-change/restart validation; EDID replacement remains explicit provisioning |
-| Restart desktop | Owned KDE/audio/Sunshine restart with confirmation and health verification | Live restart validation; not a host/container reboot |
+| Restart desktop | Missing private supervisor/workers recovered and health verified live | Active-stream refusal and repeated healthy restart need live qualification |
 | Sunshine/Moonlight pairing | Shared protocol, pinned server identity, authenticated app-list check | Reconnect and repair qualification |
 | Video/audio preferences | Explicit Settings opt-in, shared/host/session precedence and backward-compatible defaults | Live validation on each supported platform; translate new help copy |
 | Video/audio optimizations | Shared native media pipeline | Measure and correct remaining decoder/render backlog; no performance-parity claim |
 | Basic packet size safety | Explicit QUIC profile, conservative ceiling and capacity telemetry | Live payload probes and path-specific cache; not measured interface-MTU tuning |
 | Automatic reconnect | One bounded fresh-relay retry per Play; generation-scoped teardown/admission | Live disconnect, Stop, close, account-switch and replacement validation |
-| Cloudflare TURN | Not implemented for Docker QUIC | Authenticated socket-only TURN adapter, renewal/expiry, peer permissions, generation cleanup, UDP/TCP/TLS support policy |
+| Cloudflare TURN | Per-rental Docker route selection and automatic fallback, desktop-side UDP allocation | Live Cloudflare validation, comparison with direct QUIC, and release artifact qualification |
 | Shared Storage catalog | Local read-only Unix adapter wired; metadata-only UI and request cancellation; checksum-verified rclone prepared on this development host | Configure an active connection/existing repository key for live read validation; release rclone packaging, Windows/SFTP support, bounded history recovery |
 | Shared Storage backup/restore | Not implemented | Container service, session/root mapping, approved credential handoff, observer confinement and transactional restore |
 | Automatic game launch | Not implemented | Dynamic session/target verification and single lifecycle reservation |
@@ -203,9 +232,38 @@ Official documentation: https://developers.cloudflare.com/realtime/turn/ (review
 
 Cloudflare offers UDP, TCP and TLS client transports. Outside use with its SFU, documented pricing is $0.05 per realtime GB outbound to the TURN client. Allocation limits include packet and data rates; packet drops occur at limits. A successful credential API check is not a transport reachability test.
 
-Existing No Land TURN bridges traffic to WireGuard, and the current implementation selects UDP URLs. It cannot carry Docker QUIC simply by changing a UI flag. Reuse credential generation, not the WireGuard destination/control assumptions. A new QUIC adapter must preserve mTLS peer pins and service allowlists, manage allocations/permissions/renewal per session, and explicitly define fallback under blocked UDP. Cloudflare documents no specific service MTU limit; actual path and encapsulation limits still apply.
+The Docker prototype uses the existing Cloudflare credential generator and creates
+a desktop-side UDP allocation in `noland-docker-relay`. QUIC still authenticates
+both peers, with the same GameStream service allowlist and mapped rental UDP
+port. The TURN adapter uses an exact rental peer tuple and a 1200-byte QUIC UDP
+payload budget. Provisioning and pairing continue to use direct QUIC. KVM keeps
+its existing WireGuard TURN bridge.
 
-No Cloudflare credentials, allocations, deployments or paid resources were created or modified in this pass.
+Connection Settings saves **Automatic**, **Direct QUIC**, or **Cloudflare TURN**
+per Docker rental. Automatic tries Direct QUIC first and tries TURN if the
+direct route cannot connect and TURN is enabled. After an unexpected disconnect,
+the automatic reconnect can try the other route first. Changing the preference
+preserves the active stream and applies on the next connection. The active route
+is displayed separately from the saved preference. Live route migration is not
+implemented.
+
+Enable and validate Cloudflare TURN in Connection Settings before selecting it.
+The Apple Silicon desktop artifact includes the TURN adapter. Other development
+desktops can build the `noland-docker-relay` binary with the `docker-relay`
+feature and use the `NOLAND_DESKTOP_RELAY_ARTIFACT` /
+`NOLAND_DESKTOP_RELAY_SHA256` override pair. The rental relay does not need an
+update. TCP/TLS TURN remains outside this UDP implementation.
+
+## Docker Sunshine settings
+
+Settings → Server reads the selected rental's Sunshine configuration via the
+existing pinned SSH control path. Inside the container, it makes an authenticated
+loopback `GET /api/config`; no management port is proxied by QUIC. Credentials
+travel on stdin and only the NVENC preset and FEC percentage leave the rental.
+Save and reset are explicit restart actions and are refused during an active
+stream. The managed controller atomically replaces the config, preserves the
+digest-verified provisioning settings and pairing state, and verifies the change
+after restart, rolling it back on verification failure.
 
 ## Validation boundary
 

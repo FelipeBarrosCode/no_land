@@ -25,6 +25,7 @@ pub struct InstanceConnectionStatusResponse {
     pub network: InstanceNetworkState,
     pub manual_turn_switching_enabled: bool,
     pub automatic_selection_enabled: bool,
+    pub docker_preference: Option<ConnectionPreference>,
     pub docker_relay: Option<RelaySessionDiagnostics>,
 }
 
@@ -118,8 +119,10 @@ pub async fn get_instance_connection_status(
         return Ok(InstanceConnectionStatusResponse {
             instance_id,
             network,
-            manual_turn_switching_enabled: false,
-            automatic_selection_enabled: false,
+            manual_turn_switching_enabled: state.cloudflare_turn.enabled
+                && crate::services::docker_stream_transport::desktop_turn_supported(),
+            automatic_selection_enabled: true,
+            docker_preference: Some(server.docker_connection_preference),
             docker_relay: super::docker_play_diagnostics(instance_id),
         });
     }
@@ -135,6 +138,7 @@ pub async fn get_instance_connection_status(
     Ok(InstanceConnectionStatusResponse {
         instance_id,
         network: server.network.clone(),
+        docker_preference: None,
         docker_relay: None,
         manual_turn_switching_enabled: state.cloudflare_turn.enabled && turn_credentials_available,
         automatic_selection_enabled:
@@ -169,6 +173,7 @@ pub async fn repair_instance_connection(
     Ok(InstanceConnectionStatusResponse {
         instance_id,
         network,
+        docker_preference: None,
         docker_relay: None,
         manual_turn_switching_enabled: state.cloudflare_turn.enabled && credentials_available,
         automatic_selection_enabled:
@@ -192,16 +197,26 @@ pub async fn set_instance_connection_preference(
                 payload.instance_id,
             ))
         })?;
-    require_kvm_backend(
-        server.execution_backend,
-        payload.instance_id,
-        "VM connection switching",
-    )?;
+    let docker = server.execution_backend == Some(ExecutionBackend::Docker);
+    if !docker {
+        require_kvm_backend(
+            server.execution_backend,
+            payload.instance_id,
+            "VM connection switching",
+        )?;
+    }
     if payload.preference == ConnectionPreference::CloudflareTurn {
         if !current.cloudflare_turn.enabled {
             return Err(AppError::InvalidInput(
                 "Enable and validate Cloudflare TURN before selecting the relay preference"
                     .to_string(),
+            )
+            .into());
+        }
+        if docker && !crate::services::docker_stream_transport::desktop_turn_supported() {
+            return Err(AppError::InvalidInput(
+                "This desktop needs a TURN-capable Docker relay build to select Cloudflare TURN."
+                    .into(),
             )
             .into());
         }
@@ -215,6 +230,16 @@ pub async fn set_instance_connection_preference(
             )
             .into());
         }
+    }
+    if docker {
+        super::set_docker_play_preference(
+            context.inner(),
+            &current.credentials.vast_api_key,
+            payload.instance_id,
+            payload.preference,
+        )
+        .await?;
+        return get_instance_connection_status(payload.instance_id, context).await;
     }
 
     let updated_at = Utc::now().to_rfc3339();
@@ -282,6 +307,7 @@ pub async fn set_instance_connection_preference(
     Ok(InstanceConnectionStatusResponse {
         instance_id,
         network,
+        docker_preference: None,
         docker_relay: None,
         manual_turn_switching_enabled: turn_enabled
             && tokio::task::spawn_blocking(cloudflare_turn::load_secret)
@@ -382,6 +408,11 @@ pub async fn save_cloudflare_turn_settings(
                 {
                     server.network.preference = ConnectionPreference::Auto;
                 }
+                if !enabled
+                    && server.docker_connection_preference == ConnectionPreference::CloudflareTurn
+                {
+                    server.docker_connection_preference = ConnectionPreference::Auto;
+                }
             }
         })
         .await
@@ -433,6 +464,9 @@ pub async fn clear_cloudflare_turn_settings(
                     noland_network_contracts::state::PathAvailability::Unavailable;
                 if server.network.preference == ConnectionPreference::CloudflareTurn {
                     server.network.preference = ConnectionPreference::Auto;
+                }
+                if server.docker_connection_preference == ConnectionPreference::CloudflareTurn {
+                    server.docker_connection_preference = ConnectionPreference::Auto;
                 }
             }
         })

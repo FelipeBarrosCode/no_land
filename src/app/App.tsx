@@ -12,7 +12,7 @@ import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ModalBody, ModalFrame } from "../components/ui/ModalFrame";
 import { SocialLinks } from "../components/ui/SocialLinks";
-import { FeedbackProgramEntry } from "../features/feedback/FeedbackProgramEntry";
+import { FeedbackStatusMonitor } from "../features/feedback/FeedbackProgramEntry";
 import { StreamWindowScreen } from "../features/moonlight/StreamWindowScreen";
 import { McpApprovals } from "../features/settings/McpApprovals";
 import { useMcpUiBridge } from "../lib/useMcpUiBridge";
@@ -71,6 +71,7 @@ function RootRoute() {
   );
   const startPlayExisting = useAppStore((state) => state.startPlayExisting);
   const launchLibrary = useAppStore((state) => state.launchLibrary);
+  const sharedStorageProfiles = useAppStore((state) => state.sharedStorageProfiles);
   const launchLibraryLoading = useAppStore((state) => state.launchLibraryLoading);
   const launchSoftwareJob = useAppStore((state) => state.launchSoftwareJob);
   const launchingSoftwareAppId = useAppStore(
@@ -155,8 +156,15 @@ function RootRoute() {
       return;
     }
 
-    const interval = window.setInterval(() => {
-      void loadEmbeddedMoonlightStatus(embeddedMoonlightStatus.instanceId);
+    let checking = false;
+    const interval = window.setInterval(async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        await loadEmbeddedMoonlightStatus(embeddedMoonlightStatus.instanceId, { background: true });
+      } finally {
+        checking = false;
+      }
     }, 1000);
 
     return () => {
@@ -222,6 +230,7 @@ function RootRoute() {
       onResumeProvisioningExisting={resumeProvisioningExisting}
       onStartPlayExisting={startPlayExisting}
       launchLibrary={launchLibrary}
+      sharedStorageProfiles={sharedStorageProfiles}
       launchLibraryLoading={launchLibraryLoading}
       launchSoftwareJob={launchSoftwareJob}
       launchingSoftwareAppId={launchingSoftwareAppId}
@@ -538,6 +547,9 @@ export function App() {
   const bindEvents = useAppStore((state) => state.bindEvents);
   const loading = useAppStore((state) => state.loading);
   const error = useAppStore((state) => state.error);
+  const libraryRestores = useAppStore((state) => state.libraryRestores);
+  const dismissLibraryRestore = useAppStore((state) => state.dismissLibraryRestore);
+  const launchRestoredSoftware = useAppStore((state) => state.launchRestoredSoftware);
   const clearError = useAppStore((state) => state.clearError);
   const exportCrashReport = useAppStore((state) => state.exportCrashReport);
   const lastDiagnosticReport = useAppStore((state) => state.lastDiagnosticReport);
@@ -959,6 +971,22 @@ export function App() {
 
   return (
     <>
+      <div className="fixed bottom-4 right-4 z-[90] grid max-w-sm gap-2" aria-live="polite">
+        {Object.entries(libraryRestores)
+          .filter(([, restore]) => !restore.dismissed && restore.job?.finishedAt &&
+            sharedStorageProfiles.some((profile) => profile.active && profile.id === restore.profileId))
+          .map(([key, restore]) => (
+            <div key={key} className="border border-[#3f476c] bg-[#0d132b] p-4 text-white shadow-lg">
+              <p>{restore.error
+                ? `${restore.displayName}: ${restore.error}`
+                : `${restore.displayName} is restored and ready to launch.`}</p>
+              <div className="mt-2 flex gap-4 text-sm">
+                {!restore.error && <button type="button" className="text-neon-lime" onClick={() => void launchRestoredSoftware(key)}>Launch</button>}
+                <button type="button" className="text-[#a8bed6]" onClick={() => dismissLibraryRestore(key)}>Dismiss</button>
+              </div>
+            </div>
+          ))}
+      </div>
       {error && (
         <div className="fixed right-4 top-4 z-[100] max-w-md border-2 border-[#ff687d] bg-[#431a28] px-4 py-3 text-[1.2rem] text-[#ffd3dc] shadow-[0_0_0_2px_#090a17,inset_0_0_0_2px_#60243a]">
           <div className="flex items-start justify-between gap-3">
@@ -1021,13 +1049,13 @@ export function App() {
               : undefined
           }
           stopRequested={provisioningStopRequested}
-          onDestroyWithoutBackup={(id) => destroyInstance(id, true)}
+          onDestroyWithoutBackup={destroyInstance}
         />
       )}
 
       <CloudStorageActivity />
 
-      <FeedbackProgramEntry onboardingComplete={appState?.onboardingCompleted === true} />
+      <FeedbackStatusMonitor />
       <McpApprovals />
       <HashRouter>
         <Suspense fallback={<div role="status" aria-busy="true" className="flex min-h-dvh items-center justify-center">

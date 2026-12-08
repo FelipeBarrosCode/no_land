@@ -19,6 +19,7 @@ pub(in crate::services) struct Artifact {
 pub(super) enum Kind {
     Sunshine,
     Relay,
+    StateAgent,
 }
 
 struct Descriptor {
@@ -31,14 +32,14 @@ struct Descriptor {
 }
 
 impl Kind {
-    fn descriptor(self) -> Descriptor {
+    fn descriptor(&self) -> Descriptor {
         // These pins identify the existing local snapshots, not arbitrary future
         // builder output. Updating a snapshot requires an explicit pin review.
         match self {
             Self::Sunshine => Descriptor {
                 label: "patched Sunshine package (Linux x86-64)",
                 filename: "noland-sunshine-x11-fixed.deb",
-                sha256: "41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb",
+                sha256: "768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39",
                 path_var: "NOLAND_DOCKER_SUNSHINE_DEB",
                 pin_var: "NOLAND_DOCKER_SUNSHINE_SHA256",
                 directory: "linux-x86_64",
@@ -51,15 +52,242 @@ impl Kind {
                 pin_var: "NOLAND_DOCKER_RELAY_SHA256",
                 directory: "linux-x86_64",
             },
+            Self::StateAgent => Descriptor {
+                label: "Shared Storage agent (Linux x86-64 development build)",
+                filename: "noland-state-agent",
+                sha256: "718e08787c0874b13bb232271de8cb5873e0d8aaa39ca47454ba2b851cb8325c",
+                path_var: "NOLAND_DOCKER_STATE_AGENT_BINARY",
+                pin_var: "NOLAND_DOCKER_STATE_AGENT_SHA256",
+                directory: "linux-x86_64",
+            },
         }
     }
 }
 
-pub(super) async fn read(kind: Kind) -> AppResult<Artifact> {
-    read_descriptor(kind.descriptor(), true).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum RentalArch {
+    #[serde(rename = "x86_64")]
+    X86_64,
+    #[serde(rename = "aarch64")]
+    Aarch64,
+}
+
+impl RentalArch {
+    pub(super) fn detect(kernel: &str, userspace: &str) -> AppResult<Self> {
+        match (kernel, userspace) {
+            ("x86_64", "amd64") => Ok(Self::X86_64),
+            ("aarch64", "arm64") => Ok(Self::Aarch64),
+            _ => Err(failure(format!(
+                "Unsupported or mismatched Docker rental architecture ({kernel}, {userspace}). Expected x86_64/amd64 or aarch64/arm64."
+            ))),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
+pub(super) async fn read(kind: Kind, arch: RentalArch) -> AppResult<Artifact> {
+    let descriptor = kind.descriptor();
+    let artifact = match (env::var_os(descriptor.path_var), env::var_os(descriptor.pin_var)) {
+        (None, None) => match read_built_artifact(arch, descriptor.filename).await? {
+            Some(artifact) => artifact,
+            None if arch == RentalArch::X86_64 && cfg!(debug_assertions) => {
+                read_descriptor(descriptor, true).await?
+            }
+            None => return Err(failure(format!(
+                "The bundled Linux {} {} is missing. Build and package the Docker rental artifacts.",
+                arch.name(), descriptor.filename,
+            ))),
+        },
+        _ => read_descriptor(descriptor, false).await?,
+    };
+    if matches!(kind, Kind::Relay)
+        && !native_executable_matches(&artifact.bytes, "linux", arch.name())
+    {
+        return Err(failure(format!(
+            "The rental relay is not a Linux {} executable.",
+            arch.name()
+        )));
+    }
+    Ok(artifact)
+}
+
+pub(super) async fn read_built_artifact(
+    arch: RentalArch,
+    filename: &str,
+) -> AppResult<Option<Artifact>> {
+    let checksums = match arch {
+        RentalArch::X86_64 => option_env!("NOLAND_DOCKER_X86_64_CHECKSUMS"),
+        RentalArch::Aarch64 => option_env!("NOLAND_DOCKER_AARCH64_CHECKSUMS"),
+    };
+    let Some(checksums) = checksums else {
+        return Ok(None);
+    };
+    let pin = checksums
+        .split(';')
+        .find_map(|entry| {
+            let (pin, name) = entry.split_once("  ")?;
+            (name == filename).then_some(pin)
+        })
+        .ok_or_else(|| {
+            failure(format!(
+                "The Linux {} build manifest lacks {filename}.",
+                arch.name()
+            ))
+        })?;
+    let directory = PathBuf::from(format!("linux-{}", arch.name()));
+    if let Some(root) = env::var_os("NOLAND_TAURI_RESOURCE_DIR") {
+        let path = PathBuf::from(root)
+            .join("_up_/streaming-images/vast-docker/bundled")
+            .join(&directory)
+            .join(filename);
+        match tokio::fs::metadata(&path).await {
+            Ok(_) => return read_verified(&path, pin, filename).await.map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(file_error("inspect", &path, filename, error)),
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../streaming-images/vast-docker/bundled")
+            .join(directory)
+            .join(filename);
+        return read_verified(&path, pin, filename).await.map(Some);
+    }
+    #[cfg(not(debug_assertions))]
+    Err(failure(format!(
+        "The packaged Linux {} artifact {filename} is missing.",
+        arch.name()
+    )))
+}
+
+/// Use the same release-built agent bundle shipped for VM installations.
+/// Development builds may explicitly select a tested Linux binary and its pin.
+pub(super) async fn read_state_agent(arch: RentalArch) -> AppResult<Artifact> {
+    let path_var = "NOLAND_DOCKER_STATE_AGENT_BINARY";
+    let pin_var = "NOLAND_DOCKER_STATE_AGENT_SHA256";
+    let artifact = match (env::var_os(path_var), env::var_os(pin_var)) {
+        (Some(path), Some(pin)) => {
+            let pin = pin.to_str().ok_or_else(|| invalid_pin(pin_var))?;
+            if path.is_empty() || pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid_pin(pin_var));
+            }
+            read_verified(&PathBuf::from(path), pin, "Shared Storage agent").await?
+        }
+        (None, None) => {
+            let archive = Path::new("prebuilt")
+                .join(arch.name())
+                .join("agents.tar.gz");
+            let bundled = env::var_os("NOLAND_TAURI_RESOURCE_DIR")
+                .map(|root| PathBuf::from(root).join("_up_/state-agent").join(&archive));
+            let path = match bundled {
+                Some(path) if !cfg!(debug_assertions) || path.exists() => path,
+                _ => super::super::shared_storage::agent_runtime::locate_state_agent_source_dir()?
+                    .join(archive),
+            };
+            if cfg!(debug_assertions) && arch == RentalArch::X86_64 && !path.exists() {
+                // Same pinned development-artifact resolver as Sunshine/relay.
+                // Release installations always use their full agent bundle.
+                read_descriptor(Kind::StateAgent.descriptor(), true).await?
+            } else {
+                tokio::task::spawn_blocking(move || read_agent_bundle(&path))
+                    .await
+                    .map_err(|e| failure(format!("Shared Storage artifact reader failed: {e}")))??
+            }
+        }
+        _ => {
+            return Err(failure(format!(
+                "Set both {path_var} and {pin_var} for a Shared Storage agent override."
+            )))
+        }
+    };
+    if !native_executable_matches(&artifact.bytes, "linux", arch.name()) {
+        return Err(failure(format!(
+            "Shared Storage requires a Linux {} agent binary.",
+            arch.name()
+        )));
+    }
+    Ok(artifact)
+}
+
+fn read_agent_bundle(path: &Path) -> AppResult<Artifact> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| failure(
+        "Bundled Shared Storage agent is missing. Build the remote-agent resources or set NOLAND_DOCKER_STATE_AGENT_BINARY and NOLAND_DOCKER_STATE_AGENT_SHA256 to a tested build.".into(),
+    ))?;
+    if file.metadata()?.len() > MAX_ARTIFACT_BYTES {
+        return Err(failure("Shared Storage agent archive is oversized.".into()));
+    }
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut binary = None;
+    let mut checksums = None;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.into_owned();
+        let slot = if name == Path::new("noland-state-agent") {
+            &mut binary
+        } else if name == Path::new("SHA256SUMS") {
+            &mut checksums
+        } else {
+            continue;
+        };
+        let limit = if name == Path::new("SHA256SUMS") {
+            16384
+        } else {
+            MAX_ARTIFACT_BYTES
+        };
+        if slot.is_some() || !entry.header().entry_type().is_file() || entry.size() > limit {
+            return Err(failure(
+                "Invalid Shared Storage agent archive entry.".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        *slot = Some(bytes);
+    }
+    let bytes =
+        binary.ok_or_else(|| failure("Shared Storage agent missing from bundle.".into()))?;
+    let checksums = checksums.ok_or_else(|| failure("Shared Storage checksums missing.".into()))?;
+    let checksums = std::str::from_utf8(&checksums)
+        .map_err(|_| failure("Invalid Shared Storage checksums.".into()))?;
+    let expected: Vec<_> = checksums
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == "noland-state-agent" && parts.next().is_none()).then_some(hash)
+        })
+        .collect();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    if expected.len() != 1 || expected[0] != digest {
+        return Err(failure("Shared Storage agent checksum mismatch.".into()));
+    }
+    Ok(Artifact { bytes, digest })
 }
 
 pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
+    if cfg!(target_os = "linux")
+        && env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT").is_none()
+        && env::var_os("NOLAND_DESKTOP_RELAY_SHA256").is_none()
+    {
+        let arch = if cfg!(target_arch = "aarch64") {
+            RentalArch::Aarch64
+        } else {
+            RentalArch::X86_64
+        };
+        if let Some(artifact) = read_built_artifact(arch, Kind::Relay.descriptor().filename).await?
+        {
+            validate_native_executable(&artifact.bytes)?;
+            return Ok(artifact);
+        }
+    }
     let mut descriptor = Kind::Relay.descriptor();
     descriptor.label = "native desktop relay binary";
     // Never share a native override with Linux rental uploads.
@@ -68,7 +296,7 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         descriptor.directory = "macos-aarch64";
         descriptor.filename = "noland-docker-relay";
-        descriptor.sha256 = "c2f6fb490e53399584f9c05862c4252e29a48ababe9c77c14c0720b6f2d6f08f";
+        descriptor.sha256 = "07a0115b928ec67883f9f9cf3d9d3f2ae53e1bd747059323edd6322a8189dd75";
     }
     let artifact = read_descriptor(
         descriptor,
@@ -78,6 +306,29 @@ pub(in crate::services) async fn read_desktop_relay() -> AppResult<Artifact> {
     .await?;
     validate_native_executable(&artifact.bytes)?;
     Ok(artifact)
+}
+
+pub(crate) fn desktop_turn_supported() -> bool {
+    // The CI Linux builds and Apple Silicon snapshot include the TURN adapter.
+    match (
+        env::var_os("NOLAND_DESKTOP_RELAY_ARTIFACT"),
+        env::var_os("NOLAND_DESKTOP_RELAY_SHA256"),
+    ) {
+        (Some(path), Some(pin)) => {
+            Path::new(&path).is_file()
+                && pin.to_str().is_some_and(|pin| {
+                    pin.len() == 64 && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        }
+        (None, None) => {
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                || (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                    && option_env!("NOLAND_DOCKER_X86_64_CHECKSUMS").is_some())
+                || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                    && option_env!("NOLAND_DOCKER_AARCH64_CHECKSUMS").is_some())
+        }
+        _ => false,
+    }
 }
 
 fn validate_native_executable(bytes: &[u8]) -> AppResult<()> {
@@ -291,6 +542,25 @@ fn failure(message: String) -> AppError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rental_artifacts_match_the_kernel_and_package_architecture() {
+        assert_eq!(
+            RentalArch::detect("x86_64", "amd64").unwrap(),
+            RentalArch::X86_64
+        );
+        assert_eq!(
+            RentalArch::detect("aarch64", "arm64").unwrap(),
+            RentalArch::Aarch64
+        );
+        for (kernel, userspace) in [
+            ("x86_64", "arm64"),
+            ("aarch64", "amd64"),
+            ("riscv64", "riscv64"),
+        ] {
+            assert!(RentalArch::detect(kernel, userspace).is_err());
+        }
+    }
+
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
@@ -308,5 +578,39 @@ mod tests {
         assert!(validate_native_executable(b"not an executable").is_err());
         #[cfg(target_os = "macos")]
         assert!(validate_native_executable(b"\x7fELF\x02\x01\x00\x00").is_err());
+    }
+
+    #[test]
+    fn storage_bundle_requires_one_matching_checksum_and_regular_binary() {
+        fn bundle(entries: &[(&str, &[u8])]) -> AppResult<Artifact> {
+            let path = std::env::temp_dir().join(format!("agent-{}.tar.gz", uuid::Uuid::new_v4()));
+            let encoder = flate2::write::GzEncoder::new(
+                std::fs::File::create(&path).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut archive = tar::Builder::new(encoder);
+            for (name, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                archive.append_data(&mut header, name, *bytes).unwrap();
+            }
+            archive.into_inner().unwrap().finish().unwrap();
+            let result = read_agent_bundle(&path);
+            std::fs::remove_file(path).unwrap();
+            result
+        }
+        let bytes = b"tested agent";
+        let sum = format!("{:x}  noland-state-agent\n", Sha256::digest(bytes));
+        let entries = [
+            ("noland-state-agent", bytes.as_slice()),
+            ("SHA256SUMS", sum.as_bytes()),
+        ];
+        assert_eq!(bundle(&entries).unwrap().bytes, bytes);
+        assert!(bundle(&[entries[0]]).is_err());
+        assert!(bundle(&[("noland-state-agent", b"changed"), entries[1]]).is_err());
+        assert!(bundle(&[entries[0], entries[0], entries[1]]).is_err());
+        assert!(bundle(&[entries[0], ("SHA256SUMS", sum.repeat(2).as_bytes())]).is_err());
     }
 }

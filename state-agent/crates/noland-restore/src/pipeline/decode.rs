@@ -20,6 +20,7 @@ pub(super) const INPUT_BYTES: usize = 256 * 1024;
 pub(super) struct DecodeStats {
     decode_us: AtomicU64,
     dispatch_wait_us: AtomicU64,
+    input_wait_us: AtomicU64,
     active: AtomicU64,
     peak: AtomicU64,
 }
@@ -28,6 +29,7 @@ impl DecodeStats {
     pub fn snapshot(&self, io: &mut PipelineIoMetrics) {
         io.pack_decode_us = self.decode_us.load(Ordering::Relaxed);
         io.decode_dispatch_wait_us = self.dispatch_wait_us.load(Ordering::Relaxed);
+        io.decoder_input_wait_us = self.input_wait_us.load(Ordering::Relaxed);
         io.peak_decode_workers = self.peak.load(Ordering::Relaxed);
     }
 }
@@ -78,11 +80,13 @@ impl StreamConsumer {
             runtime.block_on(async move {
                 let mut decoder = None;
                 loop {
+                    let input_started = Instant::now();
                     let request = tokio::select! {
                         biased;
                         _ = stop.changed() => break,
                         request = receiver.recv() => request,
                     };
+                    stats.input_wait_us.fetch_add(elapsed_us(input_started), Ordering::Relaxed);
                     let Some((queued, work, reply)) = request else { break; };
                     stats.dispatch_wait_us.fetch_add(elapsed_us(queued), Ordering::Relaxed);
                     let finish = matches!(work, Work::Finish);

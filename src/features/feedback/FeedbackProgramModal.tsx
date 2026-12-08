@@ -118,7 +118,7 @@ export function FeedbackProgramModal({ onClose }: { onClose: () => void }) {
     <FeedbackDialog title={translate("feedback.program")} onClose={onClose}>
       <section className="space-y-2 rounded border border-[#495188] bg-[#0b0f23] p-3">
         <h3 className="font-display text-xs text-neon-cyan">{translate("feedback.program.heading")}</h3>
-        <p>{translate("feedback.program.rentalRequired")}</p>
+        <p>{translate("feedback.program.participationOptional")}</p>
         <p>{translate("feedback.program.collected")}</p>
         <p>{translate("feedback.program.identityBefore")} <strong>{translate("feedback.program.pseudonymous")}</strong>{translate("feedback.program.identityAfter")}</p>
         <p>{translate("feedback.program.visibility")}</p>

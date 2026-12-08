@@ -191,7 +191,7 @@ enum Outcome {
 }
 
 /// Reads only the explicitly active connection; does not discover anything on the rental.
-pub(crate) async fn docker_catalog(
+pub(crate) async fn read_launch_catalog(
     context: &AppContext,
     instance_id: u64,
     request: &CatalogReadRequest,
@@ -479,11 +479,12 @@ fn unavailable(
         cloud_catalog_state: state,
         catalog_read_only: true,
         catalog_unavailable_reason: Some(reason.into()),
+        inventory_unavailable_reason: None,
         items: Vec::new(),
     }
 }
 
-fn catalog_response(instance_id: u64, document: CatalogDocument) -> LaunchLibraryResponse {
+fn catalog_response(instance_id: u64, mut document: CatalogDocument) -> LaunchLibraryResponse {
     let mut response = unavailable(
         instance_id,
         if document.apps.is_empty() {
@@ -494,6 +495,7 @@ fn catalog_response(instance_id: u64, document: CatalogDocument) -> LaunchLibrar
         "",
     );
     response.catalog_unavailable_reason = None;
+    document.refresh_bundle_heads();
     response.items = document
         .apps
         .into_iter()
@@ -505,7 +507,7 @@ fn catalog_response(instance_id: u64, document: CatalogDocument) -> LaunchLibrar
             installed: false,
             target_state: LaunchTargetState::Unknown,
             in_shared_storage: true,
-            latest_bundle_id: Some(app.latest_bundle_id.to_string()),
+            latest_bundle_id: app.latest_complete_bundle_id.map(|id| id.to_string()),
             source_labels: vec!["Shared Storage (catalog metadata only)".into()],
             launchable: false,
             launch_method: "unavailable".into(),
@@ -1243,6 +1245,18 @@ mod tests {
             catalog_response(42, CatalogDocument::empty()).cloud_catalog_state,
             LaunchCloudCatalogState::Empty
         );
+    }
+
+    #[test]
+    fn settings_only_catalog_entry_has_no_complete_bundle() {
+        let mut document = fixture();
+        let bundle = &mut document.apps[0].bundles[0];
+        bundle.mode = BackupMode::PersonalState;
+        document.refresh_bundle_heads();
+        let response = catalog_response(42, document);
+        assert_eq!(response.items.len(), 1);
+        assert!(response.items[0].in_shared_storage);
+        assert!(response.items[0].latest_bundle_id.is_none());
     }
 
     #[test]

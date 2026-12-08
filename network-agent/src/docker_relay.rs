@@ -58,6 +58,10 @@ impl Default for RelayDiagnostics {
 }
 
 impl RelayDiagnostics {
+    pub fn set_route(&self, route: noland_network_contracts::docker_stream::DockerRelayRoute) {
+        self.snapshot.lock().unwrap().route = route;
+    }
+
     fn record(&self, update: impl FnOnce(&mut DockerRelayMediaCounters)) {
         update(&mut self.snapshot.lock().unwrap().media);
     }
@@ -136,13 +140,21 @@ pub fn server_config(
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.max_early_data_size = 0;
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport_config(MAX_TCP_STREAMS)?);
+    config.transport_config(Arc::new(transport_config(MAX_TCP_STREAMS)?));
     Ok(config)
 }
 
 pub fn client_config(
     identity: TlsIdentity,
     server_issuer: CertificateDer<'static>,
+) -> Result<ClientConfig> {
+    desktop_client_config(identity, server_issuer, false)
+}
+
+pub fn desktop_client_config(
+    identity: TlsIdentity,
+    server_issuer: CertificateDer<'static>,
+    relayed: bool,
 ) -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(server_issuer)?;
@@ -155,11 +167,17 @@ pub fn client_config(
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.enable_early_data = false;
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport_config(0)?);
+    let mut transport = transport_config(0)?;
+    if relayed {
+        // The socket behind TURN is loopback; probing it would not establish a
+        // safe Internet payload size. 1200 is QUIC's required UDP baseline.
+        transport.mtu_discovery_config(None);
+    }
+    config.transport_config(Arc::new(transport));
     Ok(config)
 }
 
-fn transport_config(incoming_tcp: u32) -> Result<Arc<TransportConfig>> {
+fn transport_config(incoming_tcp: u32) -> Result<TransportConfig> {
     let mut config = TransportConfig::default();
     config
         .max_concurrent_bidi_streams(incoming_tcp.into())
@@ -168,7 +186,7 @@ fn transport_config(incoming_tcp: u32) -> Result<Arc<TransportConfig>> {
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .datagram_receive_buffer_size(Some(128 * 1024))
         .datagram_send_buffer_size(128 * 1024);
-    Ok(Arc::new(config))
+    Ok(config)
 }
 
 // Never open a service socket before both TLS and the exact peer pin have passed.
@@ -303,11 +321,14 @@ pub async fn run_desktop_with_diagnostics(
         localhost.is_loopback(),
         "Desktop relay must bind IPv4 loopback"
     );
-    let session = Session::verify_with_diagnostics(
-        timeout(SETUP_DEADLINE, connecting).await??,
-        server_leaf,
-        diagnostics,
-    )?;
+    let connection = match timeout(SETUP_DEADLINE, connecting).await {
+        Ok(Ok(connection)) => connection,
+        result => {
+            diagnostics.finish(Some(DockerRelayFailure::QuicSetupFailed));
+            result??
+        }
+    };
+    let session = Session::verify_with_diagnostics(connection, server_leaf, diagnostics)?;
     let mut listeners = Vec::new();
     for service in Service::ALL
         .into_iter()

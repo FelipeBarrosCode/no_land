@@ -15,9 +15,11 @@ import { AutoShutdownSettings } from "./AutoShutdownSettings";
 import { NotificationSettings } from "./NotificationSettings";
 import { McpSettings } from "./McpSettings";
 import { RemoteDesktopPasswordSettings } from "./RemoteDesktopPasswordSettings";
+import { DockerSunshineSettings } from "./DockerSunshineSettings";
 import { LOCALE_OPTIONS, translateSource, useLocalization, type LocalePreference, translate } from "../../lib/i18n";
 import { BudgetSettings } from "../spend/BudgetSettings";
 import {
+  getAppState,
   getInstanceConnectionStatus,
   moonlightGetDecoderSelectionSupport,
   repairInstanceConnection,
@@ -424,6 +426,26 @@ export function SettingsScreen({
     setTurnEnabled(cloudflareTurnSettings?.enabled ?? appState.cloudflareTurn.enabled);
   }, [appState.cloudflareTurn.enabled, cloudflareTurnSettings]);
 
+  const [connectionInventory, setConnectionInventory] = useState<{
+    source: PersistedAppState;
+    servers: PersistedAppState["provisionedServers"];
+  } | null>(null);
+  const connectionServers = connectionInventory?.source === appState
+    ? connectionInventory.servers
+    : appState.provisionedServers;
+
+  useEffect(() => {
+    if (section !== "connection") return;
+    let cancelled = false;
+    // A native or MCP launch can register a rental without refreshing the webview.
+    void getAppState().then((current) => {
+      if (!cancelled && current.credentials.vastApiKey === appState.credentials.vastApiKey) {
+        setConnectionInventory({ source: appState, servers: current.provisionedServers });
+      }
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [section, appState]);
+
   useEffect(() => {
     setConnectionStatuses({});
     setConnectionStatusReceivedAt({});
@@ -434,7 +456,7 @@ export function SettingsScreen({
     let cancelled = false;
     let inFlight = false;
     let initialLoad = true;
-    const dockerServers = appState.provisionedServers.filter(
+    const dockerServers = connectionServers.filter(
       (server) => server.executionBackend === "docker",
     );
     async function loadStatuses() {
@@ -442,7 +464,7 @@ export function SettingsScreen({
       // Age the displayed sample even if a previous IPC request is still pending.
       setConnectionStatusNow(performance.now());
       if (inFlight) return;
-      const servers = initialLoad ? appState.provisionedServers : dockerServers;
+      const servers = initialLoad ? connectionServers : dockerServers;
       if (servers.length === 0) return;
       inFlight = true;
       try {
@@ -496,7 +518,7 @@ export function SettingsScreen({
       if (timer !== undefined) window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [section, appState.provisionedServers, appState.credentials.vastApiKey]);
+  }, [section, connectionServers, appState.credentials.vastApiKey]);
 
   async function changeConnectionPreference(
     instanceId: number,
@@ -507,6 +529,7 @@ export function SettingsScreen({
     try {
       const status = await setInstanceConnectionPreference(instanceId, preference);
       setConnectionStatuses((current) => ({ ...current, [instanceId]: status }));
+      setConnectionStatusReceivedAt((current) => ({ ...current, [instanceId]: performance.now() }));
     } catch (error) {
       setConnectionStatusError(errorMessage(error));
     } finally {
@@ -807,6 +830,20 @@ export function SettingsScreen({
           {translate("generated.2f84105cebcdfbc2")}
         </Button>
       </div>
+      {appState.provisionedServers.some((server) => server.executionBackend === "docker") && (
+        <SettingsSubsection
+          title={translateSource("Docker Sunshine settings")}
+          description={translateSource("Read and update Sunshine on each managed Docker rental.")}
+        >
+          <div className="grid gap-3">
+            {appState.provisionedServers.filter((server) => server.executionBackend === "docker")
+              .map((server) => (
+                <DockerSunshineSettings key={server.instanceId} instanceId={server.instanceId}
+                  username={appState.credentials.appUsername} password={appState.credentials.appPassword} />
+              ))}
+          </div>
+        </SettingsSubsection>
+      )}
       <SettingsSubsection
         title={translate("generated.9a12d65bf2f96b18")}
         description={translate("settings.display.source", { source: appState.sunshine.edidSourceLabel || translate("common.unknown") })}
@@ -1354,6 +1391,9 @@ export function SettingsScreen({
             <p className="mt-2 max-w-3xl text-[1.05rem] leading-snug text-[#a8bed6]">
               {translate("generated.bee2301df48007b8")}
             </p>
+            <p className="mt-1 max-w-3xl text-[1rem] text-[#a8bed6]">
+              {translateSource("These credentials also enable Cloudflare TURN for Docker streaming.")}
+            </p>
           </div>
           <span className="rounded border border-[#48527a] px-2 py-1 font-display text-[9px] uppercase tracking-[0.12em] text-[#b7d7f2]">
             {cloudflareTurnSettings?.status ?? "loading"}
@@ -1438,13 +1478,13 @@ export function SettingsScreen({
           {translate("generated.457aaf87691571fa")}
         </h3>
         <p className="mt-2 text-[1.05rem] leading-snug text-[#a8bed6]">
-          {translate("generated.ee3d1dff1b2b6f7c")}
+          {translateSource("Choose the route each rental uses on its next connection. Changing the preference leaves the current stream running.")}
         </p>
         <div className="mt-4 grid gap-3">
-          {appState.provisionedServers.length === 0 ? (
+          {connectionServers.length === 0 ? (
             <p className="text-[1rem] text-[#8fb4d4]">{translate("generated.317c3454ab9a1050")}</p>
           ) : (
-            appState.provisionedServers.map((server) => {
+            connectionServers.map((server) => {
               const status = connectionStatuses[server.instanceId];
               if (server.executionBackend === "docker") {
                 const relay = status?.dockerRelay;
@@ -1457,14 +1497,49 @@ export function SettingsScreen({
                 const live = relay?.running && snapshot?.state === "active"
                   && !relay.issue && sampleAge != null && !stale;
                 const hasPathSample = snapshot?.rtt_us != null;
+                const preference = status?.dockerPreference ?? server.dockerConnectionPreference ?? "auto";
+                const switching = switchingInstanceId === server.instanceId;
+                const turnAvailable = status?.manualTurnSwitchingEnabled
+                  && cloudflareTurnSettings?.status === "valid";
                 return (
                   <div key={server.instanceId} className="min-w-0 rounded border border-[#343b61] bg-[#0b1027] p-3">
                     <p className="font-display text-[9px] uppercase tracking-[0.12em] text-white">
                       {translate("generated.425f233626b3cd02")} {server.instanceId} · {translateSource("Docker QUIC relay")}
                     </p>
-                    <p className="mt-1 text-[1rem] text-[#8fb4d4]">
-                      {translateSource("Socket-only streaming; WireGuard repair and connection preferences do not apply.")}
-                    </p>
+                    <div className="mt-2 flex flex-wrap items-start justify-between gap-3">
+                      <div className="max-w-xl text-[1rem] text-[#8fb4d4]">
+                        <p>{translateSource("Automatic prefers Direct QUIC and tries Cloudflare TURN if direct cannot connect.")}</p>
+                        <p className="mt-1">
+                          {switching
+                            ? translateSource("Saving the streaming route…")
+                            : relay?.running
+                              ? translateSource("The active stream stays on its current route. Your selection applies on the next connection.")
+                              : translateSource("The selected route applies the next time you start Play.")}
+                        </p>
+                      </div>
+                      <Dropdown
+                        className="min-w-52"
+                        aria-label={`${translateSource("Streaming route for Docker rental")} ${server.instanceId}`}
+                        value={preference}
+                        disabled={busy || switchingInstanceId !== null || !status}
+                        onValueChange={(value) => void changeConnectionPreference(
+                          server.instanceId, value as ConnectionPreference,
+                        )}
+                      >
+                        <DropdownOption value="auto">{translateSource("Automatic")}</DropdownOption>
+                        <DropdownOption value="direct">{translateSource("Direct QUIC")}</DropdownOption>
+                        <DropdownOption value="cloudflare_turn" disabled={!turnAvailable}>
+                          {translateSource("Cloudflare TURN")}
+                        </DropdownOption>
+                      </Dropdown>
+                    </div>
+                    {status && !turnAvailable ? (
+                      <p className="mt-2 text-[0.95rem] text-[#ffcf8a]">
+                        {cloudflareTurnSettings?.status === "valid"
+                          ? translateSource("Cloudflare TURN needs a TURN-capable desktop relay build.")
+                          : translateSource("Enable and validate Cloudflare TURN above to use the relay route.")}
+                      </p>
+                    ) : null}
                     {!relay ? (
                       <p className="mt-2 text-[1rem] text-[#8fb4d4]">
                         {connectionStatusUnavailable.includes(server.instanceId)
@@ -1478,6 +1553,8 @@ export function SettingsScreen({
                         <p className={`mt-2 text-[1rem] ${live ? "text-neon-lime" : "text-[#ffcf8a]"}`}>
                           {relay.running ? translateSource("Supervisor running") : translateSource("Supervisor stopped")}
                           {" · "}{snapshot?.state ?? translateSource("No sample")}
+                          {snapshot && ` · ${snapshot.route === "cloudflare_turn"
+                            ? translateSource("Cloudflare TURN") : translateSource("Direct QUIC")}`}
                           {" · "}{stale ? translateSource("Stale") : live ? translateSource("Live") : translateSource("Not live")}
                           {sampleAge != null ? ` · ${translateSource("Sample age")}: ${(sampleAge / 1000).toFixed(1)} s` : ""}
                         </p>
@@ -1593,7 +1670,7 @@ export function SettingsScreen({
         {connectionStatusError ? (
           <p className="mt-3 text-[1rem] text-[#ff9aae]">{connectionStatusError}</p>
         ) : null}
-        {appState.provisionedServers.some(
+        {connectionServers.some(
           (server) => server.executionBackend !== "docker"
             && !connectionStatuses[server.instanceId]?.manualTurnSwitchingEnabled,
         ) ? (

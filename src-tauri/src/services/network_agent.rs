@@ -92,7 +92,7 @@ impl NetworkAgentProvisioner {
             service = AGENT_SERVICE,
             expected_version,
             expected_revision,
-            "Remote network agent is missing or outdated; building it from bundled source"
+            "Remote network agent is missing or outdated; installing it from the desktop bundle"
         );
 
         let staging = LocalStagingDir::create()?;
@@ -142,7 +142,8 @@ rm -f {remote_archive} {remote_installer}
 printf '%s  %s\n' {archive_sha256} {root_archive} | sha256sum -c -
 printf '%s  %s\n' {installer_sha256} {root_installer} | sha256sum -c -
 chmod 0700 {root_installer}
-{root_installer} {root_archive} {remote_build} {expected_revision} {instance_id}"#,
+NOLAND_REQUIRE_PREBUILT={require_prebuilt} {root_installer} {root_archive} {remote_build} {expected_revision} {instance_id}"#,
+            require_prebuilt = u8::from(!cfg!(debug_assertions)),
             root_staging = shell_single_quote(&root_staging),
             remote_archive = shell_single_quote(&remote_archive),
             remote_installer = shell_single_quote(&remote_installer),
@@ -157,7 +158,7 @@ chmod 0700 {root_installer}
         let output = run_root_script(remote, install_script, Duration::from_secs(30 * 60)).await?;
         if output.status_code != 0 {
             return Err(AppError::Provisioning(format!(
-                "Failed building or installing noland-network-agent on the remote instance: {}",
+                "Failed installing noland-network-agent on the remote instance: {}",
                 concise_remote_failure(&output)
             )));
         }

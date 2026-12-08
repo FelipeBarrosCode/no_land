@@ -262,7 +262,7 @@ async fn record_drop(stats: &Arc<RwLock<TurnBridgeStats>>) {
     stats.dropped_packets = stats.dropped_packets.saturating_add(1);
 }
 
-fn udp_turn_server_address(url: &str) -> Result<String> {
+pub fn udp_turn_server_address(url: &str) -> Result<String> {
     let value = url.trim();
     let value = value
         .strip_prefix("turn:")

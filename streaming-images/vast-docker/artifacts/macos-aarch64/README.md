@@ -1,6 +1,6 @@
 # Native Apple Silicon desktop relay
 
-`noland-docker-relay` is the local macOS arm64 QUIC client. It is **not** uploaded
+`noland-docker-relay` is the local macOS arm64 QUIC client with Cloudflare TURN support. It is **not** uploaded
 to Linux rentals; those continue to use the separately pinned Linux x86-64 relay.
 
 Built from this repository's `network-agent` using its locked dependencies:
@@ -10,7 +10,7 @@ cargo build --locked --release --manifest-path network-agent/Cargo.toml \
   --features docker-relay --bin noland-docker-relay --target aarch64-apple-darwin
 ```
 
-SHA-256: `c2f6fb490e53399584f9c05862c4252e29a48ababe9c77c14c0720b6f2d6f08f`
+SHA-256: `07a0115b928ec67883f9f9cf3d9d3f2ae53e1bd747059323edd6322a8189dd75`
 
 The application checks this compiled pin and native executable header, then
 executes a private copy. `SHA256SUMS` is for manual verification, not an automatic

@@ -65,6 +65,21 @@ impl BundleManifest {
     pub fn logical_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
+
+    /// The relationship targets the exact logical root of a parent payload
+    /// stored in the same authenticated manifest as the hosted application.
+    pub fn is_hosted_parent_file(&self, file: &ManifestFile) -> bool {
+        file.semantic_role == SemanticRole::SharedRuntime
+            && matches!(
+                file.logical_root_parsed(),
+                Some(LogicalRoot::NolandCustomRoot { .. })
+            )
+            && self.relationships.iter().any(|link| {
+                link.relation == ManifestRelationship::REQUIRES_HOSTED_PARENT
+                    && link.from == self.app.app_id.as_str()
+                    && link.to == file.logical_root
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +198,10 @@ pub struct ManifestRelationship {
     pub relation: String,
     pub from: String,
     pub to: String,
+}
+
+impl ManifestRelationship {
+    pub const REQUIRES_HOSTED_PARENT: &'static str = "requires_hosted_parent_v1";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

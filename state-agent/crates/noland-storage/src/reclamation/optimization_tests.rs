@@ -25,6 +25,7 @@ struct CountingStorage {
     absent_stats: AtomicUsize,
     catalog_checks: AtomicUsize,
     uncertain_delete: AtomicBool,
+    drive_listing: Option<String>,
 }
 
 impl CountingStorage {
@@ -40,6 +41,7 @@ impl CountingStorage {
             absent_stats: AtomicUsize::new(0),
             catalog_checks: AtomicUsize::new(0),
             uncertain_delete: AtomicBool::new(false),
+            drive_listing: None,
         }
     }
 }
@@ -65,7 +67,18 @@ impl SharedStorageProvider for CountingStorage {
         if key.as_str() == "deletions/bundles" {
             self.catalog_checks.fetch_add(1, Ordering::SeqCst);
         }
-        self.inner.list_prefix(key).await
+        let mut entries = self.inner.list_prefix(key).await?;
+        if key.as_str() == "packs" {
+            if let Some(omit) = &self.drive_listing {
+                entries.retain(|entry| entry.key.as_str() != omit);
+            }
+        }
+        Ok(entries)
+    }
+    fn provider_kind(&self) -> Option<crate::ProviderKind> {
+        self.drive_listing
+            .as_ref()
+            .map(|_| crate::ProviderKind::GoogleDrive)
     }
     async fn put_small_versioned(&self, bytes: Bytes, key: &RemoteKey) -> Result<RemoteMeta> {
         self.inner.put_small_versioned(bytes, key).await
@@ -204,6 +217,11 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
         let last = samples.last().unwrap();
         assert_eq!(last.completed_objects, last.total_objects);
         assert_eq!(last.completed_packs, 115);
+        assert_eq!(last.verified_objects, last.total_objects);
+        assert!(last
+            .phases
+            .iter()
+            .any(|phase| phase.phase == "validating" && phase.storage.remote_stat_calls == 115));
         assert_eq!(last.verified_absent_bytes, plan.physical_bytes());
         assert!(last.last_success_at.is_some());
         assert!(samples
@@ -224,6 +242,38 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
         .unwrap(),
         b"unrelated payload"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn drive_pack_listing_replaces_only_matching_preflight_stats() {
+    let (root, local, master) = fixture();
+    let listed = pack(&root, &master, b"present in listing");
+    let omitted = pack(&root, &master, b"omitted by listing");
+    let app = bundle(&local, &master, "selected", &[&listed, &omitted], None).await;
+    let plan = prepare_full_deletion(&local, &master, &[target(&app)], Uuid::new_v4(), "fixture")
+        .await
+        .unwrap();
+    let mut storage = CountingStorage::new(local);
+    let omitted_key = pack_key(&omitted.pack_id);
+    storage.drive_listing = Some(omitted_key.clone());
+    let guard = crate::RepositoryGuard::acquire(&storage, &master, plan.operation_id, "fixture")
+        .await
+        .unwrap();
+    execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap();
+    guard.release().await.unwrap();
+    let events = storage.events.lock().unwrap();
+    let first_delete = events
+        .iter()
+        .position(|event| event.starts_with("delete:"))
+        .unwrap();
+    let pack_stats: Vec<_> = events[..first_delete]
+        .iter()
+        .filter(|event| event.starts_with("stat:packs/"))
+        .collect();
+    assert_eq!(pack_stats, [&format!("stat:{omitted_key}")]);
     std::fs::remove_dir_all(root).unwrap();
 }
 

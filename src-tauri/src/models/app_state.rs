@@ -846,6 +846,8 @@ pub struct ProvisionedServerState {
     pub display: RemoteDisplayState,
     #[serde(default)]
     pub network: InstanceNetworkState,
+    #[serde(default)]
+    pub docker_connection_preference: ConnectionPreference,
     pub last_state: OrchestrationState,
     pub last_error: Option<String>,
     pub steps: ProvisionedServerSteps,
@@ -909,6 +911,7 @@ impl ProvisionedServerState {
             mic_auto_connect: true,
             display: RemoteDisplayState::default(),
             network: InstanceNetworkState::default(),
+            docker_connection_preference: ConnectionPreference::Auto,
             last_state: OrchestrationState::Idle,
             last_error: None,
             steps: ProvisionedServerSteps::default(),

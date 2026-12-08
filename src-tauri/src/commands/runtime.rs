@@ -3,7 +3,7 @@ use crate::{
     errors::{AppError, FrontendError},
     services::{
         app_context::AppContext,
-        runtime_manager::{self, RuntimeStatus},
+        runtime_manager::{self, docker_pin, RuntimeStatus},
     },
 };
 use tauri::State;
@@ -34,21 +34,6 @@ async fn require_portable_runtime_backend(
     }
     super::connection::require_kvm_backend(backend, instance_id, "Portable runtime operations")?;
     Ok(ExecutionBackend::Kvm)
-}
-
-fn docker_pin(context: &AppContext, instance_id: u64) -> Result<std::path::PathBuf, AppError> {
-    let path = context
-        .state_store
-        .path()
-        .parent()
-        .ok_or_else(|| AppError::State("App data unavailable".into()))?
-        .join(format!("docker-preflight-{instance_id}.known-hosts"));
-    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return Err(AppError::InvalidInput(
-            "Managed Docker SSH host pin is missing".into(),
-        ));
-    }
-    Ok(path)
 }
 
 #[tauri::command]

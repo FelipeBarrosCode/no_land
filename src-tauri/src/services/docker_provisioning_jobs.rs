@@ -75,6 +75,8 @@ pub(crate) struct Snapshot {
     pub status: Status,
     pub stage: Option<ProvisionStage>,
     pub completed_stages: Vec<ProvisionStage>,
+    #[serde(default)]
+    pub(super) rental_architecture: Option<super::artifacts::RentalArch>,
     pub started_at: Option<String>,
     pub updated_at: String,
     pub error: Option<JobError>,
@@ -91,6 +93,7 @@ impl Snapshot {
             status: Status::NotStarted,
             stage: None,
             completed_stages: Vec::new(),
+            rental_architecture: None,
             started_at: None,
             updated_at: now(),
             error: None,
@@ -388,7 +391,7 @@ impl Run {
         InstanceLifecycleService::ensure_not_destroying(self.instance_id)
     }
 
-    async fn update(&self, change: impl FnOnce(&mut Snapshot)) -> AppResult<()> {
+    pub(super) async fn update(&self, change: impl FnOnce(&mut Snapshot)) -> AppResult<()> {
         self.check_authorization().await?;
         let mut current = self.job.snapshot.lock().await;
         let mut next = current.clone();

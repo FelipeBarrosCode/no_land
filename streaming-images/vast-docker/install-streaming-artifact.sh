@@ -10,18 +10,22 @@ fail() { report "$1"; exit 0; }
 [ -f /.dockerenv ] || [ -f /run/.containerenv ] || fail not_container
 [ -z "${CONTAINER_ID:-}" ] || [ "$CONTAINER_ID" = "$2" ] || fail wrong_rental
 [ "$(id -u)" = 0 ] || fail needs_root
-case $3 in sunshine) filename=sunshine.deb ;; relay) filename=noland-docker-relay ;; *) exit 2 ;; esac
+case $3 in sunshine) filename=sunshine.deb ;; relay) filename=noland-docker-relay ;; state-agent) filename=noland-state-agent ;; runtime-sources) filename=runtime.tgz ;; *) exit 2 ;; esac
 case $nonce in ''|*[!a-f0-9]*) exit 2 ;; esac
 [ "${#nonce}" -eq 32 ] || exit 2
 # Read-only checks use current files, not a saved completed-stage flag.
 if [ "${6:-}" = check ]; then
+    # The container installer checks the live RPC identity, capabilities, service
+    # config and binary together. A matching binary alone cannot skip that step.
+    case $3 in state-agent|runtime-sources) report needs_install; exit 0 ;; esac
     current=yes
     case $3 in
         sunshine)
             # This executable is extracted from the reviewed, pinned .deb.
-            [ "$5" = 41c7ab5286c54e4c8b4aa32b4f4c8407bcb3d03cb3c250b71a63ac6e49f48afb ] || current=no
+            [ "$5" = 768dbe41b0df63aedcec9d6501d039bb6863d6eab5ffeb6bf0f678f30dc25f39 ] || current=no
+            [ "$(dpkg --print-architecture)" = amd64 ] || current=no
             target=/opt/noland/sunshine-x11/bin/sunshine
-            expected=e22d98cfd5c7a06634d238c8ee8245a89c38f31af2d0a16b148aa5658f5e597d
+            expected=591d0ef5c1a4333e5ebca13bda6200c983e96857979411abe9d2b4f3496066ea
             parents="/opt /opt/noland /opt/noland/sunshine-x11 /opt/noland/sunshine-x11/bin"
             [ "$(dpkg-query -W -f='${Status}' noland-sunshine-x11 2>/dev/null)" = "install ok installed" ] || current=no
             # Check the rest of the installed package, not just the executable.
@@ -81,6 +85,17 @@ if [ "$6" = upload ]; then
 fi
 
 case $3 in
+    runtime-sources)
+        mkdir "$work/runtime" || fail temp_failed
+        tar --no-same-owner --no-same-permissions -xzf "$artifact" -C "$work/runtime" || fail runtime_install
+        # The installer validates its managed paths and keeps detailed private
+        # logs. Only a completed live doctor check can acknowledge installation.
+        timeout --kill-after=10s 2700s bash "$work/runtime/scripts/runtime/install-container-runtime.sh" \
+            "$2" "$5" >/dev/null 2>&1 || fail runtime_install
+        ;;
+    state-agent)
+        install_state_agent "$2" "$artifact" "$5" || fail storage_install
+        ;;
     sunshine)
         [ "$(dpkg-deb -f "$artifact" Package)" = noland-sunshine-x11 ] || fail wrong_package
         case $(dpkg-deb -f "$artifact" Version) in 2026.516.143833+noland.*) ;; *) fail wrong_package ;; esac

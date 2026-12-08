@@ -87,6 +87,7 @@ import {
   getInstanceLaunchLibrary,
   cancelInstanceLaunchLibraryRead,
   launchInstanceSoftware as launchInstanceSoftwareCommand,
+  restoreInstanceSoftware,
   getLaunchInstanceSoftwareJob,
   getSoftwareArtwork,
   uploadPathsToInstance,
@@ -143,6 +144,8 @@ import type {
 
   SharedStorageTestResult,
   LaunchLibraryResponse,
+  LaunchLibraryRestore,
+  LaunchLibraryItem,
   LaunchSoftwareJob,
   SoftwareArtworkResult,
   SystemHealthReport,
@@ -167,6 +170,7 @@ interface AppStore {
   busy: boolean;
   blockingAction: BlockingActionState | null;
   backgroundStorageAction: BlockingActionState | null;
+  recentStorageDeletion: BlockingActionState | null;
   isBlocking: boolean;
   provisioningModalDismissed: boolean;
   provisioningStopRequested: boolean;
@@ -198,6 +202,10 @@ interface AppStore {
   launchLibrary: LaunchLibraryResponse | null;
   launchLibraryLoading: boolean;
   launchSoftwareJob: LaunchSoftwareJob | null;
+  libraryRestores: Record<string, LaunchLibraryRestore>;
+  startLibraryRestore: (instanceId: number, item: LaunchLibraryItem) => Promise<void>;
+  dismissLibraryRestore: (key: string) => void;
+  launchRestoredSoftware: (key: string) => Promise<void>;
   launchingSoftwareAppId: string | null;
   softwareArtwork: Record<string, SoftwareArtworkResult>;
   softwareArtworkLoading: Record<string, boolean>;
@@ -331,6 +339,7 @@ interface AppStore {
   ) => Promise<void>;
   loadEmbeddedMoonlightStatus: (
     instanceId: number,
+    options?: { background?: boolean },
   ) => Promise<EmbeddedMoonlightInstanceStatus | null>;
   prepareEmbeddedMoonlightPairing: (
     instanceId: number,
@@ -346,7 +355,7 @@ interface AppStore {
   ) => Promise<void>;
   rebootInstanceServices: (instanceId: number) => Promise<string | null>;
   destroyingInstanceId: number | null;
-  destroyInstance: (instanceId: number, skipBackup?: boolean) => Promise<void>;
+  destroyInstance: (instanceId: number) => Promise<void>;
 
   micConfig: InstanceMicConfig | null;
   micStatus: InstanceMicRuntimeStatus | null;
@@ -808,8 +817,25 @@ function applySharedStorageProgress(
     if (action?.key === "instance.storage.delete") {
       if (!action.deletionPlan || !deletionProgressFor(action.deletionPlan, event)) return {};
       const deletion = event.deletion!;
-      const percent = deletion.total_objects > 0
-        ? Math.min(100, deletion.completed_objects / deletion.total_objects * 100) : null;
+      const validating = deletion.phase === "validating";
+      const verifying = deletion.phase === "verifying" && deletion.verified_objects != null;
+      const preparing = ["inventory", "preparing", "publishing_deletions"].includes(deletion.phase);
+      const units = validating ? deletion.validated_packs
+        : verifying ? deletion.verified_objects! : deletion.completed_objects;
+      const total = validating ? deletion.total_packs : deletion.total_objects;
+      const percent = !preparing && total > 0 ? Math.min(100, units / total * 100) : null;
+      const detail = validating
+        ? translate("storage.delete.validationProgress", { packs: units, totalPacks: total })
+        : verifying ? translate("storage.delete.verificationProgress", { objects: units, total })
+        : preparing ? null
+        : [
+            translate("storage.delete.progress", {
+              objects: units, total,
+              packs: deletion.completed_packs, totalPacks: deletion.total_packs,
+              bytes: deletion.verified_absent_bytes.toLocaleString(),
+            }),
+            translate("storage.delete.quotaNote"),
+          ].join(" · ");
       return {
         backgroundStorageAction: {
           ...action,
@@ -817,11 +843,8 @@ function applySharedStorageProgress(
           label: event.state === "MONITORING_PAUSED" ? translate("storage.monitoringPaused")
             : event.state === "RECONNECTING" ? event.message || translate(`storage.delete.phase.${deletion.phase}`)
               : translate(`storage.delete.phase.${deletion.phase}`),
-          detail: [translate("storage.delete.progress", {
-            objects: deletion.completed_objects, total: deletion.total_objects,
-            packs: deletion.completed_packs, totalPacks: deletion.total_packs,
-            bytes: deletion.verified_absent_bytes.toLocaleString(),
-          }), translate("storage.delete.quotaNote")].join(" · "),
+          detail,
+          deletionProgress: deletion,
           lastProgressAt: deletion.last_success_at,
           mode: percent == null ? "indeterminate" : "determinate",
           progress: percent,
@@ -965,6 +988,7 @@ function shouldClearBlockingAction(
 export const useAppStore = create<AppStore>((set, get) => {
   let provisioningEventQueue: Promise<void> = Promise.resolve();
   let launchLibraryGeneration = 0;
+  let launchLibraryInstanceId: number | null = null;
   let launchLibraryRequestId: string | null = null;
   let launchLibraryCancellation: Promise<void> = Promise.resolve();
 
@@ -1107,7 +1131,13 @@ export const useAppStore = create<AppStore>((set, get) => {
             if (action.key === "instance.storage.delete" && action.stage === "FAILED") {
               return { backgroundStorageAction: { ...action, pendingStorageRequest: false } };
             }
-            return { backgroundStorageAction: settleBackgroundRequest(action, requestId) };
+            const next = settleBackgroundRequest(action, requestId);
+            return {
+              backgroundStorageAction: next,
+              ...(!next && action.key === "instance.storage.delete" && action.deletionProgress ? {
+                recentStorageDeletion: { ...action, stage: "COMPLETED", label: translate("storage.delete.completed") },
+              } : {}),
+            };
           });
         });
       return fallback;
@@ -1177,6 +1207,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     busy: false,
     blockingAction: null,
     backgroundStorageAction: null,
+    recentStorageDeletion: null,
     isBlocking: false,
     provisioningModalDismissed: false,
     provisioningStopRequested: false,
@@ -1203,6 +1234,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     launchLibrary: null,
     launchLibraryLoading: false,
     launchSoftwareJob: null,
+    libraryRestores: {},
     launchingSoftwareAppId: null,
     softwareArtwork: {},
     softwareArtworkLoading: {},
@@ -1271,6 +1303,18 @@ export const useAppStore = create<AppStore>((set, get) => {
       });
       await subscribeSharedStorageProgress((event) => {
         applySharedStorageProgress(event, set);
+        if (event.kind === "restore" && event.state !== "COMPLETED") {
+          set((state) => {
+            const active = Object.entries(state.libraryRestores).find(([, restore]) =>
+              restore.instanceId === event.instanceId && !restore.error &&
+              (!restore.job || ["queued", "checking_target", "restoring_application", "applying_personal_state"]
+                .includes(restore.job.status)),
+            );
+            if (!active) return state;
+            const [key, restore] = active;
+            return { libraryRestores: { ...state.libraryRestores, [key]: { ...restore, progress: event } } };
+          });
+        }
       });
       await subscribeSharedStorageRestoreCompleted((event) => {
         void handleSharedStorageRestoreCompleted(event, get);
@@ -1495,6 +1539,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     loadInstanceLaunchLibrary: async (instanceId) => {
+      launchLibraryInstanceId = instanceId;
       const generation = ++launchLibraryGeneration;
       const previousCancellation = cancelLaunchLibraryRead();
       const requestId = crypto.randomUUID();
@@ -1562,6 +1607,76 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
     },
 
+    startLibraryRestore: async (instanceId, item) => {
+      const profiles = get().sharedStorageProfiles.filter((profile) => profile.active);
+      const profileId = profiles.length === 1 ? profiles[0].id : null;
+      const bundleId = item.latestBundleId;
+      if (!bundleId || !profileId) return;
+      const scope = getLaunchLibraryScope();
+      const key = JSON.stringify([instanceId, item.appId]);
+      const requestId = crypto.randomUUID();
+      if (Object.values(get().libraryRestores).some((restore) =>
+        restore.instanceId === instanceId && !restore.error && !restore.job?.finishedAt,
+      )) return;
+      const update = (patch: Partial<LaunchLibraryRestore>) => set((state) => {
+        const restore = state.libraryRestores[key];
+        if (restore?.requestId !== requestId) return state;
+        return { libraryRestores: { ...state.libraryRestores, [key]: { ...restore, ...patch } } };
+      });
+      set((state) => ({
+        libraryRestores: {
+          ...state.libraryRestores,
+          [key]: {
+            requestId, instanceId, appId: item.appId, displayName: item.displayName, bundleId, profileId,
+            job: null, progress: null, error: null, dismissed: false,
+          },
+        },
+      }));
+      try {
+        let job = await restoreInstanceSoftware(instanceId, item.appId, bundleId, profileId);
+        update({ job });
+        while (!job.finishedAt) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
+          job = await getLaunchInstanceSoftwareJob(job.jobId);
+          update({ job });
+        }
+        if (get().libraryRestores[key]?.requestId !== requestId) return;
+        if (scope !== getLaunchLibraryScope()) {
+          update({ dismissed: true });
+          return;
+        }
+        if (job.status !== "completed") {
+          update({ error: job.error ?? job.message });
+          return;
+        }
+        if (launchLibraryInstanceId === instanceId) {
+          void get().loadInstanceLaunchLibrary(instanceId);
+        }
+        await notifyStorageCompletion(`${item.displayName} is restored and ready to launch.`);
+      } catch (error) {
+        update({ error: mapError(error) });
+      }
+    },
+
+    dismissLibraryRestore: (key) => set((state) => {
+      const restore = state.libraryRestores[key];
+      if (!restore) return state;
+      return { libraryRestores: { ...state.libraryRestores, [key]: { ...restore, dismissed: true } } };
+    }),
+
+    launchRestoredSoftware: async (key) => {
+      const restore = get().libraryRestores[key];
+      if (!restore || restore.dismissed || restore.job?.status !== "completed" ||
+          !get().sharedStorageProfiles.some((profile) => profile.active && profile.id === restore.profileId)) return;
+      get().dismissLibraryRestore(key);
+      let job = await get().launchInstanceSoftware(restore.instanceId, restore.appId);
+      while (job && !job.finishedAt) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
+        job = await get().pollLaunchSoftwareJob(job.jobId);
+      }
+      if (job?.error) set({ error: job.error });
+    },
+
     pollLaunchSoftwareJob: async (jobId) => {
       try {
         const launchSoftwareJob = await getLaunchInstanceSoftwareJob(jobId);
@@ -1618,6 +1733,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     clearLaunchLibrary: () => {
+      launchLibraryInstanceId = null;
       ++launchLibraryGeneration;
       void cancelLaunchLibraryRead();
       set({
@@ -1652,7 +1768,14 @@ export const useAppStore = create<AppStore>((set, get) => {
         const rentedInstances = await enrichRentedInstancesWithEmbeddedStatus(
           await getRentedInstances(),
         );
-        set(background ? { rentedInstances, instancesStatus: "known" } : { rentedInstances, instancesStatus: "known", busy: false });
+        set((state) => ({
+          rentedInstances,
+          instancesStatus: "known",
+          ...(background ? {} : { busy: false }),
+          embeddedMoonlightStatus: rentedInstances.some(
+            (rental) => rental.instanceId === state.embeddedMoonlightStatus?.instanceId,
+          ) ? state.embeddedMoonlightStatus : null,
+        }));
       } catch (error) {
         set({ instancesStatus: "unavailable" });
         if (!background) {
@@ -1671,6 +1794,9 @@ export const useAppStore = create<AppStore>((set, get) => {
           getVastWalletSummaryCommand().catch(() => null),
         ]);
         set({
+          ...(get().appState?.credentials.vastApiKey === appState.credentials.vastApiKey
+            ? {}
+            : { libraryRestores: {} }),
           appState,
           rentedInstances: await enrichRentedInstancesWithEmbeddedStatus(rentedInstances),
           vastWalletSummary,
@@ -2377,9 +2503,10 @@ export const useAppStore = create<AppStore>((set, get) => {
     clearBackgroundStorageAction: (operationId) => {
       set((state) => {
         const action = state.backgroundStorageAction;
-        return canClearStorageCompletion(action, operationId)
-          ? { backgroundStorageAction: null }
-          : {};
+        return {
+          ...(canClearStorageCompletion(action, operationId) ? { backgroundStorageAction: null } : {}),
+          ...(state.recentStorageDeletion?.operationId === operationId ? { recentStorageDeletion: null } : {}),
+        };
       });
     },
 
@@ -2586,24 +2713,45 @@ export const useAppStore = create<AppStore>((set, get) => {
       );
     },
 
-    loadEmbeddedMoonlightStatus: async (instanceId) => {
+    loadEmbeddedMoonlightStatus: async (instanceId, options) => {
+      const refresh = async () => {
+        const embeddedMoonlightStatus = await getInstanceMoonlightPipelineStatus(instanceId);
+        set((state) => {
+          if (options?.background && state.embeddedMoonlightStatus?.instanceId !== instanceId) {
+            return state;
+          }
+          return {
+            embeddedMoonlightStatus,
+            rentedInstances: applyEmbeddedMoonlightStatusToInstances(
+              state.rentedInstances,
+              embeddedMoonlightStatus,
+            ),
+          };
+        });
+        return embeddedMoonlightStatus;
+      };
+      if (options?.background) {
+        if (get().embeddedMoonlightStatus?.instanceId !== instanceId) return null;
+        try {
+          return await refresh();
+        } catch (error) {
+          if (typeof error === "object" && error !== null && Reflect.get(error, "code") === "not_found") {
+            set((state) => ({
+              embeddedMoonlightStatus: state.embeddedMoonlightStatus?.instanceId === instanceId
+                ? null : state.embeddedMoonlightStatus,
+              error: state.error === mapError(error) ? null : state.error,
+            }));
+          }
+          return null;
+        }
+      }
       return await runInstanceTask(
         {
           key: "instance.moonlight.status",
           label: translate("generated.0358066e035e3c63"),
           detail: translate("generated.70ede56625b44c42"),
         },
-        async () => {
-          const embeddedMoonlightStatus = await getInstanceMoonlightPipelineStatus(instanceId);
-          set((state) => ({
-            embeddedMoonlightStatus,
-            rentedInstances: applyEmbeddedMoonlightStatusToInstances(
-              state.rentedInstances,
-              embeddedMoonlightStatus,
-            ),
-          }));
-          return embeddedMoonlightStatus;
-        },
+        refresh,
         null,
       );
     },
@@ -2677,7 +2825,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
 
-    destroyInstance: async (instanceId, skipBackup = true) => {
+    destroyInstance: async (instanceId) => {
       if (get().destroyingInstanceId !== null) {
         throw new Error("A rental destruction is already in progress.");
       }
@@ -2685,7 +2833,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       // operation remains responsible for publishing its own terminal state.
       set({ destroyingInstanceId: instanceId, error: null });
       try {
-        await destroyInstance(instanceId, skipBackup);
+        await destroyInstance(instanceId);
         const appState = await getAppState().catch(() => null);
         set((state) => ({
           ...(appState ? { appState } : {}),

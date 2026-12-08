@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button } from "../../components/ui/Button";
 import { useLocalization, translate, translateSource } from "../../lib/i18n";
 import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
+import { errorMessage } from "../../lib/errorMessage";
 import {
   applyInstanceDisplayMode,
   getInstanceDisplayStatus,
@@ -27,10 +28,14 @@ function modeLabel(mode: DisplayModeSpec) {
   return `${mode.width} × ${mode.height} @ ${Number.isInteger(refresh) ? refresh.toFixed(0) : refresh.toFixed(2)} Hz`;
 }
 
-function errorMessage(error: unknown) {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  return translate("generated.fc1e004dd2927102");
+function displayModes(status: InstanceDisplayStatus) {
+  return status.availableModes ?? status.desiredProfile.advertisedModes;
+}
+
+function matchesTiming(mode: DisplayModeSpec, wanted: DisplayModeSpec) {
+  return mode.width === wanted.width &&
+    mode.height === wanted.height &&
+    Math.abs(mode.refreshMillihz - wanted.refreshMillihz) <= 100;
 }
 
 export function InstanceDisplayModal({ instance, onClose }: Props) {
@@ -50,15 +55,12 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
       .then((nextStatus) => {
         if (cancelled) return;
         setStatus(nextStatus);
-        const initial =
-          [nextStatus.selectedMode, nextStatus.activeMode].find(
-            (candidate): candidate is DisplayModeSpec =>
-              candidate !== null &&
-              nextStatus.desiredProfile.advertisedModes.some(
-                (mode) => modeKey(mode) === modeKey(candidate),
-              ),
-          ) ?? nextStatus.desiredProfile.preferredMode;
-        setSelectedKey(modeKey(initial));
+        const modes = displayModes(nextStatus);
+        const preferences = [nextStatus.selectedMode, nextStatus.activeMode, nextStatus.desiredProfile.preferredMode];
+        const initial = preferences.flatMap((wanted) =>
+          wanted ? modes.filter((mode) => matchesTiming(mode, wanted)) : [],
+        )[0] ?? modes[0];
+        setSelectedKey(initial ? modeKey(initial) : "");
         setError(null);
       })
       .catch((nextError) => {
@@ -73,12 +75,11 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
   }, [instance.instanceId]);
 
   const selectedMode = useMemo(
-    () =>
-      status?.desiredProfile.advertisedModes.find(
-        (mode) => modeKey(mode) === selectedKey,
-      ) ?? null,
+    () => status ? displayModes(status).find((mode) => modeKey(mode) === selectedKey) ?? null : null,
     [selectedKey, status],
   );
+  const preferredModeUnavailable = status?.availableModes !== undefined &&
+    !status.availableModes.some((mode) => matchesTiming(mode, status.desiredProfile.preferredMode));
 
   async function applyMode() {
     if (!selectedMode) return;
@@ -150,7 +151,11 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
               </div>
             </div>
 
-            {status.profileUpdateRequired ? (
+            {preferredModeUnavailable ? (
+              <div className="rounded border border-amber-400/40 bg-amber-400/10 p-3 text-sm text-amber-100">
+                {translateSource("Xorg does not offer the client’s preferred mode on this rental. Choose an available mode below.")}
+              </div>
+            ) : status.profileUpdateRequired ? (
               <div className="rounded border border-amber-400/40 bg-amber-400/10 p-3 text-sm text-amber-100">
                 {isDocker
                   ? translateSource("The installed container EDID differs from your desired profile. Apply can switch only modes already available in X11; it does not replace EDID. Re-provision explicitly if the requested mode is unavailable.")
@@ -166,17 +171,17 @@ export function InstanceDisplayModal({ instance, onClose }: Props) {
 
             <label className="block">
               <span className="mb-2 block text-sm font-medium text-[#d7e6f7]">
-                {translate("generated.052f8adb4237c3a4")}
+                {isDocker ? translateSource("Available remote display modes") : translate("generated.052f8adb4237c3a4")}
               </span>
               <Dropdown
                 value={selectedKey}
-                disabled={applying}
+                disabled={applying || displayModes(status).length === 0}
                 onValueChange={(nextValue) => setSelectedKey(nextValue)}
               >
-                {status.desiredProfile.advertisedModes.map((mode) => (
+                {displayModes(status).map((mode) => (
                   <DropdownOption key={modeKey(mode)} value={modeKey(mode)}>
                     {modeLabel(mode)}
-                    {modeKey(mode) === modeKey(status.desiredProfile.preferredMode)
+                    {matchesTiming(mode, status.desiredProfile.preferredMode)
                       ? translate("generated.36248cd2a36664d6")
                       : ""}
                   </DropdownOption>

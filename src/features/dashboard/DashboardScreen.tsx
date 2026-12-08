@@ -16,6 +16,7 @@ import { ModalBody, ModalFrame } from "../../components/ui/ModalFrame";
 import { SpriteIcon } from "../../components/ui/SpriteIcon";
 import { StatusPill } from "../../components/ui/StatusPill";
 import { SocialLinks } from "../../components/ui/SocialLinks";
+import { FeedbackProgramEntry } from "../feedback/FeedbackProgramEntry";
 import {
   VAST_BILLING_URL,
   VAST_API_KEY_URL,
@@ -110,6 +111,7 @@ interface Props {
   onResumeProvisioningExisting: (instanceId: number) => Promise<string | null>;
   onStartPlayExisting: (instanceId: number) => Promise<string | null>;
   launchLibrary: LaunchLibraryResponse | null;
+  sharedStorageProfiles: NonNullable<PersistedAppState["sharedStorageProfiles"]>;
   launchLibraryLoading: boolean;
   launchSoftwareJob: LaunchSoftwareJob | null;
   launchingSoftwareAppId: string | null;
@@ -142,7 +144,7 @@ interface Props {
     instanceId: number,
   ) => Promise<EmbeddedMoonlightInstanceStatus | null>;
   onRebootInstanceServices: (instanceId: number) => Promise<string | null>;
-  onDestroyInstance: (instanceId: number, skipBackup?: boolean) => Promise<void>;
+  onDestroyInstance: (instanceId: number) => Promise<void>;
   onSaveInstanceStorageSelected: (
     instanceId: number,
     selectedPaths: string[],
@@ -193,6 +195,7 @@ export function DashboardScreen({
   onResumeProvisioningExisting,
   onStartPlayExisting,
   launchLibrary,
+  sharedStorageProfiles,
   launchLibraryLoading,
   launchSoftwareJob,
   launchingSoftwareAppId,
@@ -288,6 +291,7 @@ export function DashboardScreen({
   const launchLibraryInstance = rentedInstances.find(
     (instance) => instance.instanceId === launchLibraryInstanceId,
   );
+  const activeStorageProfiles = sharedStorageProfiles.filter((profile) => profile.active);
 
   const hasProvisioningToResume = useMemo(() => {
     const hasActiveProvisioningInstance =
@@ -400,8 +404,8 @@ export function DashboardScreen({
     await onRebootInstanceServices(instanceId);
   }
 
-  async function handleDestroy(instanceId: number, skipBackup?: boolean) {
-    await onDestroyInstance(instanceId, skipBackup);
+  async function handleDestroy(instanceId: number) {
+    await onDestroyInstance(instanceId);
     await onLoadRentedInstances();
   }
 
@@ -479,6 +483,7 @@ export function DashboardScreen({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2">
+            <FeedbackProgramEntry />
             <SocialLinks />
             <Button
               variant={systemHealth?.ok === false ? "danger" : "secondary"}
@@ -1100,6 +1105,11 @@ export function DashboardScreen({
         <LaunchLibraryModal
           instanceId={launchLibraryInstance.instanceId}
           instanceLabel={launchLibraryInstance.label}
+          docker={launchLibraryInstance.executionBackend === "docker"}
+          profileLabel={activeStorageProfiles.length === 1 ? activeStorageProfiles[0].displayName : undefined}
+          profileId={activeStorageProfiles.length === 1 ? activeStorageProfiles[0].id : undefined}
+          profileScope={JSON.stringify(activeStorageProfiles
+            .map(({ id, provider, bucket, prefix }) => [id, provider, bucket, prefix]))}
           launchPcAvailable={launchLibraryInstance.executionBackend === "kvm" ? undefined :
             launchLibraryInstance.executionBackend === "docker" &&
             launchLibraryInstance.status.trim().toLowerCase() === "running" &&
@@ -1141,7 +1151,6 @@ export function DashboardScreen({
         onClose={() => setSyncInstanceId(null)}
         onLoadObjects={onListSyncableStorageObjects}
         onConfirmSync={handleSyncSelection}
-        allowDeletion={rentedInstances.find((instance) => instance.instanceId === syncInstanceId)?.executionBackend !== "docker"}
       />
 
       <SharedStorageExportModal

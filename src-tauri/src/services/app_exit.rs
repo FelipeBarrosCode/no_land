@@ -223,7 +223,7 @@ async fn destroy_rentals_and_quit(
             }
             let result = tokio::time::timeout(Duration::from_secs(65), async {
                 let reservation =
-                    InstanceLifecycleService::reserve_destroy(context.inner(), id, true).await?;
+                    InstanceLifecycleService::reserve_destroy(context.inner(), id).await?;
                 if let Some(moonlight) =
                     app.try_state::<crate::moonlight::composition::MoonlightManager>()
                 {

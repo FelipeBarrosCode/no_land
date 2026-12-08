@@ -345,6 +345,17 @@ export async function launchInstanceSoftware(
   });
 }
 
+export function restoreInstanceSoftware(
+  instanceId: number,
+  appId: string,
+  bundleId: string,
+  profileId: string,
+): Promise<LaunchSoftwareJob> {
+  return invokeSafe<LaunchSoftwareJob>("restore_instance_software", {
+    instanceId, appId, bundleId, profileId,
+  });
+}
+
 export async function getLaunchInstanceSoftwareJob(
   jobId: string,
 ): Promise<LaunchSoftwareJob> {
@@ -1077,8 +1088,8 @@ export async function rebootInstanceServices(
 }
 
 
-export async function destroyInstance(instanceId: number, skipBackup = false): Promise<void> {
-  return invokeSafe<void>("destroy_instance", { instanceId, skipBackup });
+export async function destroyInstance(instanceId: number): Promise<void> {
+  return invokeSafe<void>("destroy_instance", { instanceId });
 }
 
 

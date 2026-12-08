@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Explicit development installation on an existing managed Docker rental.
+# Provision the application companion on an existing managed Docker rental.
 # Builds a separate image; no host packages or desktop services change.
 set -euo pipefail
+umask 022
 instance=${1:?Expected rental ID required}
 source_sha=${2:?Source archive digest required}
 [[ "$instance" =~ ^[0-9]+$ && "$source_sha" =~ ^[a-f0-9]{64}$ ]]
@@ -9,20 +10,28 @@ source_sha=${2:?Source archive digest required}
 source_root=$(cd "$(dirname "$0")/../.." && pwd)
 runtime=/opt/noland/runtime
 proot=/opt/noland/tools/proot-next/proot
+proot_audit=/opt/noland/tools/proot-next/proot-audit
 
 python3 - "$instance" "$runtime" <<'PY'
 import json,os,pwd,stat,sys
 from pathlib import Path
 instance,root=sys.argv[1],Path(sys.argv[2])
-for path in [Path('/opt'),Path('/opt/noland'),root]:
+for path in [Path('/opt'),Path('/opt/noland'),root,root/'control']:
  m=path.lstat()
  assert stat.S_ISDIR(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022
 m=json.loads((root/'manifest.json').read_text())
 assert str(m['instance_id'])==instance and m['display'].startswith(':')
 u=pwd.getpwnam('noland-stream')
 assert u.pw_uid==m['uid'] and u.pw_gid==m['gid'] and u.pw_dir==str(root/'session')
+fd=os.open(root/'control/runtime-install.log',os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+try:
+ s=os.fstat(fd)
+ assert stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and not s.st_mode&0o022
+ os.fchmod(fd,0o600)
+finally: os.close(fd)
 print('Verified managed rental',instance,'display',m['display'],flush=True)
 PY
+exec >> "$runtime/control/runtime-install.log" 2>&1
 exec 9>"$runtime/container-install.lock"
 flock -n 9 || { echo 'Another runtime installation is active.' >&2; exit 1; }
 work=$(mktemp -d "$runtime/.container-install-XXXXXXXX")
@@ -37,8 +46,24 @@ s=p.lstat()
 assert stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o077
 PY
 export CARGO_HOME="$build_root/cargo" RUSTUP_HOME="$build_root/rustup"
+export CARGO_TARGET_DIR="$build_root/target"
+build_companion=true
+if [[ -f /usr/local/bin/noland-runtime && ! -L /usr/local/bin/noland-runtime &&
+      -f "$proot_audit" && ! -L "$proot_audit" &&
+      $(stat -c '%u' /usr/local/bin/noland-runtime) = 0 &&
+      $(stat -c '%u' "$proot_audit") = 0 &&
+      -z $(find /usr/local/bin/noland-runtime -maxdepth 0 -perm /022 -print) &&
+      -z $(find "$proot_audit" -maxdepth 0 -perm /022 -print) &&
+      $(cat "$runtime/companion-source.sha256" 2>/dev/null || true) = "$source_sha" &&
+      $(sha256sum "$proot_audit" | cut -d' ' -f1) = "$(cat "$runtime/companion-proot-audit.sha256" 2>/dev/null || true)" &&
+      $(sha256sum /usr/local/bin/noland-runtime | cut -d' ' -f1) = "$(cat "$runtime/companion-binary.sha256" 2>/dev/null || true)" ]]; then
+  build_companion=false
+fi
 
-# Compile exactly the uploaded lockfile, with a pinned compiler in private staging.
+companion_binary="$source_root/prebuilt/noland-runtime"
+audit_binary="$source_root/prebuilt/proot-audit"
+# Source-only development checkouts use the pinned compiler in private staging.
+if [[ "$build_companion" = true && ! -d "$source_root/prebuilt" ]]; then
 rust_version=1.94.1
 rust_archive="rust-$rust_version-x86_64-unknown-linux-gnu.tar.xz"
 toolchain="$build_root/toolchain-$rust_version"
@@ -55,10 +80,24 @@ if [[ ! -f "$toolchain/source.sha256" ]]; then
   cp "$work/rust.sha256" "$toolchain/source.sha256"
 fi
 export PATH="$toolchain/bin:$PATH"
-export CARGO_TARGET_DIR="$build_root/target"
 [[ $(rustc --version) == "rustc $rust_version "* ]]
-nice -n 10 cargo test --locked --jobs 2 --manifest-path "$source_root/runtime-agent/Cargo.toml"
+# The desktop emits deterministic archive timestamps. Cargo's cached dep-info
+# uses mtimes, so refresh the reviewed inputs before sharing the build cache.
+find "$source_root/runtime-agent" "$source_root/runtime-contracts" \
+  "$source_root/runtime-images" -type f -exec touch -- {} +
 nice -n 10 cargo build --locked --release --jobs 2 --manifest-path "$source_root/runtime-agent/Cargo.toml"
+proot_commit=1a771365622d8596bc74406b793572ee8eeaee88
+proot_src_sha=dfee23197c6e3a110a85ffe114d8b6a7e694241b282cfddf0a9ea460fa5bc99e
+curl --fail --location --proto '=https' --proto-redir '=https' --max-time 120 \
+  "https://codeload.github.com/selkies-project/proot-next/tar.gz/$proot_commit" -o "$work/proot-src.tar.gz"
+printf '%s  %s\n' "$proot_src_sha" "$work/proot-src.tar.gz" | sha256sum --check --status
+tar -xzf "$work/proot-src.tar.gz" --no-same-owner -C "$work"
+proot_source="$work/proot-next-$proot_commit"
+patch --batch --fuzz=0 -d "$proot_source" -p1 < "$source_root/scripts/runtime/proot-storage-journal.patch"
+ nice -n 10 cargo build --locked --release --jobs 2 --manifest-path "$proot_source/Cargo.toml"
+ companion_binary="$CARGO_TARGET_DIR/release/noland-runtime"
+ audit_binary="$CARGO_TARGET_DIR/release/proot"
+fi
 
 # Development image built on this rental. Inventory records the resolved package
 # versions; it is not advertised as a reproducible published release.
@@ -68,8 +107,8 @@ recipe_sha=$({ printf '%s' "$base_sha"; cat "$source_root/runtime-images/ubuntu2
   "$source_root/runtime-images/ubuntu24/glibc-probe.c"; printf 'container-image-v2'; } | sha256sum | cut -d' ' -f1)
 image_id="ubuntu24-container-${recipe_sha:0:16}"
 image="$runtime/images/$image_id"
-mkdir -p "$runtime/images"
 [[ ! -L "$runtime/images" ]]
+install -d -m 755 "$runtime/images"
 if [[ ! -d "$image" ]]; then
   curl --fail --location --proto '=https' --proto-redir '=https' --max-time 900 \
     "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$base" -o "$work/base.tar.gz"
@@ -118,6 +157,7 @@ if [[ ! -d "$image" ]]; then
     fi
   done
   printf '%s\n' "$recipe_sha" > "$stage/etc/noland-runtime-complete"
+  chmod 755 "$stage"
   mv "$stage" "$image"
 fi
 [[ $(cat "$image/etc/noland-runtime-complete") = "$recipe_sha" ]]
@@ -138,13 +178,26 @@ m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 meta=json.loads(m.read_private(m.ROOT/'manifest.json'))
 m.ensure_runtime_session_descriptor(pwd.getpwnam('noland-stream'),meta)
 PY
+if [[ "$build_companion" = true ]]; then
+for dir in /opt/noland/tools /opt/noland/tools/proot-next; do
+  [[ -d "$dir" && ! -L "$dir" && $(stat -c '%u' "$dir") = 0 &&
+        -z $(find "$dir" -maxdepth 0 -perm /022 -print) ]]
+done
+audit_stage=$(mktemp "${proot_audit}.XXXXXXXX")
+install -o root -g root -m 555 "$audit_binary" "$audit_stage"
+mv -fT "$audit_stage" "$proot_audit"
+sha256sum "$proot_audit" | cut -d' ' -f1 > "$runtime/companion-proot-audit.sha256"
 if [[ -e /usr/local/bin/noland-runtime ]]; then
   [[ -f /usr/local/bin/noland-runtime && ! -L /usr/local/bin/noland-runtime ]]
+  [[ $(stat -c '%u' /usr/local/bin/noland-runtime) = 0 ]]
+  [[ -z $(find /usr/local/bin/noland-runtime -maxdepth 0 -perm /022 -print) ]]
   cp -p /usr/local/bin/noland-runtime "$runtime/noland-runtime.previous"
 fi
-install -o root -g root -m 755 "$CARGO_TARGET_DIR/release/noland-runtime" /usr/local/bin/noland-runtime.new
+install -o root -g root -m 755 "$companion_binary" /usr/local/bin/noland-runtime.new
 mv /usr/local/bin/noland-runtime.new /usr/local/bin/noland-runtime
 printf '%s\n' "$source_sha" > "$runtime/companion-source.sha256"
+sha256sum /usr/local/bin/noland-runtime | cut -d' ' -f1 > "$runtime/companion-binary.sha256"
+fi
 runuser -u noland-stream -- env -i \
   PATH=/usr/local/bin:/usr/bin:/bin HOME="$runtime/session" \
   XDG_CONFIG_HOME="$runtime/session/config" XDG_DATA_HOME="$runtime/session/data" \

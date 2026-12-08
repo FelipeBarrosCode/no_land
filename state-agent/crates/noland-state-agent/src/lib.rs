@@ -7,6 +7,7 @@ mod cloud_catalog;
 mod collector;
 mod deletion;
 pub mod docker_upload;
+mod hosted;
 #[cfg(test)]
 mod index_test_support;
 pub mod observer;
@@ -123,6 +124,8 @@ pub struct StateAgent {
     /// flushes, and retains only proof-bearing pending attribution facts.
     pub(crate) collector: Mutex<collector::CollectorState>,
     pub(crate) collector_started: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub(crate) docker_tracking: docker_upload::tracking::Tracking,
     /// Fixture-local coalescing age; None retains the real one-second deadline.
     #[cfg(test)]
     pub(crate) streaming_partial_builder_age: Option<Duration>,
@@ -154,6 +157,8 @@ impl StateAgent {
             catalog: cloud_catalog::CatalogRefreshes::default(),
             collector: Mutex::new(collector::CollectorState::default()),
             collector_started: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            docker_tracking: docker_upload::tracking::Tracking::default(),
             #[cfg(test)]
             streaming_partial_builder_age: None,
         })
@@ -258,6 +263,7 @@ impl StateAgent {
             }
             Metrics::inc(&self.metrics.apps_discovered_total);
         }
+        hosted::index(self)?;
         // Process observation sees paths inside the runtime's mount namespace.
         // Repair indexed identities without changing their IDs or prior backup history.
         for mut app in self.db.list_apps()? {
@@ -505,6 +511,8 @@ impl StateAgent {
 
     pub fn spawn_background(self: &Arc<Self>) {
         if self.config.docker_session.is_some() {
+            #[cfg(target_os = "linux")]
+            docker_upload::tracking::spawn(Arc::downgrade(self));
             return;
         }
         collector::spawn_background(self);

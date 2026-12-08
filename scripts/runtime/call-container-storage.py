@@ -16,6 +16,42 @@ def trusted_json(path):
     return json.loads(path.read_text())
 
 
+def dispatch(call, request, expected):
+    allowed = {"GetHealth", "ListApps", "RefreshIndex", "ListRecentOperations",
+               "ListDockerUploadApps", "GetUploadPreparation",
+               "StartBackup", "ListCloudCatalog", "StartRestore",
+               "GetOperationStatus", "CancelOperation", "RetryOperation",
+               "PrepareDeletion", "StartDeletion"}
+    method = request["method"]
+    if method not in allowed:
+        raise RuntimeError("Unsupported container storage operation")
+    health = call({"id": "health", "method": "GetHealth", "params": {}}).get("result", {})
+    if health.get("storage_mode") != "docker-on-demand" or health.get("pre_upload_sync_required") is not True:
+        raise RuntimeError("Install the Docker sync-before-upload agent before uploading")
+    if method in ("StartRestore", "RetryOperation") and health.get("scoped_restore_supported") is not True:
+        raise RuntimeError("Update the Docker storage agent before syncing backup bundles")
+    if expected and health.get("instance_id") != expected:
+        raise RuntimeError("Storage agent session changed")
+    if method == "GetHealth":
+        return {"id": request["id"], "result": health}
+    if not expected:
+        raise RuntimeError("Storage agent identity is required")
+    if method in ("PrepareDeletion", "StartDeletion"):
+        params = request.get("params", {})
+        if params.get("target") != "cloud":
+            raise RuntimeError("Only cloud backup deletion is supported by the Docker bridge")
+        if method == "StartDeletion" and params.get("confirmed") is not True:
+            raise RuntimeError("Cloud backup deletion requires an explicitly confirmed preview")
+    if method == "RetryOperation":
+        operation_id = request["params"]["operation_id"]
+        status = call({"id": "retry-check", "method": "GetOperationStatus",
+                       "params": {"operation_id": operation_id, "projection": "progress"}})
+        operation = status.get("result", {})
+        if operation.get("operation_id") != operation_id or operation.get("kind") != "restore":
+            raise RuntimeError("Only a verified restore can be retried through the Docker bridge")
+    return call(request)
+
+
 def main():
     instance = sys.argv[1]
     if not instance.isdecimal() or os.geteuid() != 0:
@@ -37,11 +73,6 @@ def main():
         raise RuntimeError("Storage request too large")
     envelope = json.loads(payload)
     request = envelope["request"]
-    allowed = {"GetHealth", "ListDockerUploadApps", "GetUploadPreparation",
-                "StartBackup", "ListCloudCatalog", "StartRestore",
-                "GetOperationStatus", "CancelOperation"}
-    if request["method"] not in allowed:
-        raise RuntimeError("Unsupported container storage operation")
     binary = Path("/usr/local/bin/noland-state-agent")
     info = binary.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
@@ -52,7 +83,7 @@ def main():
 
     def call(value):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(60)
+            connection.settimeout(300 if value["method"] == "PrepareDeletion" else 60)
             connection.connect("/run/noland/state-agent.sock")
             pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if uid != user.pw_uid or Path(f"/proc/{pid}/exe").resolve() != binary:
@@ -68,18 +99,7 @@ def main():
                 raise RuntimeError("Mismatched storage response")
             return result
 
-    health = call({"id": "health", "method": "GetHealth", "params": {}}).get("result", {})
-    if health.get("storage_mode") != "docker-on-demand" or health.get("pre_upload_sync_required") is not True:
-        raise RuntimeError("Install the Docker sync-before-upload agent before uploading")
-    if request["method"] == "StartRestore" and health.get("scoped_restore_supported") is not True:
-        raise RuntimeError("Update the Docker storage agent before syncing backup bundles")
-    expected = envelope.get("agentInstanceId")
-    if expected and health.get("instance_id") != expected:
-        raise RuntimeError("Storage agent session changed")
-    if request["method"] != "GetHealth" and not expected:
-        raise RuntimeError("Storage agent identity is required")
-    result = call(request) if request["method"] != "GetHealth" else {"id": request["id"], "result": health}
-    print(json.dumps(result))
+    print(json.dumps(dispatch(call, request, envelope.get("agentInstanceId"))))
 
 
 if __name__ == "__main__":

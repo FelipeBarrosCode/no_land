@@ -1,13 +1,17 @@
 //! Docker storage transport. Never invokes the KVM/systemd bootstrap.
 use super::{
-    agent_handoff, provider_profiles::shared_profile_manager,
-    rclone_adapter::mint_ephemeral_session, shared_storage_manager::SharedStorageManager,
+    agent_handoff,
+    operation_monitor::{select_existing_operation, ExistingOperation, OperationMatch},
+    provider_profiles::shared_profile_manager,
+    rclone_adapter::mint_ephemeral_session,
+    shared_storage_manager::SharedStorageManager,
 };
 use crate::{
     errors::{AppError, AppResult},
     models::app_state::{BackupPerformanceMode, SharedStorageObjectEntry},
     services::{
         app_context::{ActiveAgentOperation, AppContext},
+        launch_library::DockerLegacyWorkspace,
         remote_exec::RemoteExec,
     },
 };
@@ -15,7 +19,7 @@ use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, sync::atomic::Ordering, time::Duration};
 use tokio::io::AsyncWriteExt;
 
-struct Agent {
+pub(super) struct Agent {
     remote: RemoteExec,
     pin: PathBuf,
     rental: u64,
@@ -110,7 +114,11 @@ pub(crate) async fn remote(context: &AppContext, rental: u64) -> AppResult<Remot
 }
 
 impl Agent {
-    async fn connect(context: &AppContext, remote: &RemoteExec, rental: u64) -> AppResult<Self> {
+    pub(super) async fn connect(
+        context: &AppContext,
+        remote: &RemoteExec,
+        rental: u64,
+    ) -> AppResult<Self> {
         crate::services::runtime_backend::require_docker_test_build()?;
         if !crate::services::docker_play::is_docker(context, rental).await? {
             return Err(AppError::InvalidInput("Rental backend changed".into()));
@@ -142,7 +150,7 @@ impl Agent {
         Ok(agent)
     }
 
-    async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
+    pub(super) async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
         let script = include_str!("../../../../scripts/runtime/call-container-storage.py");
         let line = format!(
@@ -167,7 +175,8 @@ impl Agent {
             "request": {"id": id, "method": method, "params": params},
         }))
         .map_err(|e| AppError::Serialization(e.to_string()))?;
-        let output = tokio::time::timeout(Duration::from_secs(90), async {
+        let timeout = Duration::from_secs(if method == "PrepareDeletion" { 315 } else { 90 });
+        let output = tokio::time::timeout(timeout, async {
             let mut child = command
                 .spawn()
                 .map_err(|e| AppError::Command(e.to_string()))?;
@@ -216,6 +225,81 @@ pub(crate) async fn list(
     let agent = Agent::connect(context, remote, rental).await?;
     let apps = agent.call("ListDockerUploadApps", json!({})).await?;
     Ok(inventory_entries(&apps))
+}
+
+pub(crate) async fn launch_app_records(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+) -> AppResult<Vec<agent_handoff::AgentAppRecord>> {
+    let agent = Agent::connect(context, remote, rental).await?;
+    agent_handoff::parse_agent_apps(&agent.call("ListApps", json!({})).await?)
+}
+
+pub(crate) async fn launch_catalog_records(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+) -> AppResult<Option<Vec<agent_handoff::AgentCatalogAppRecord>>> {
+    let (epoch, params) = {
+        let state = context.state.read().await;
+        let mut profiles = state
+            .shared_storage_profiles
+            .iter()
+            .filter(|profile| profile.active);
+        let Some(profile) = profiles.next() else {
+            return Ok(None);
+        };
+        if profiles.next().is_some() {
+            return Err(AppError::InvalidInput(
+                "Select one active Shared Storage profile.".into(),
+            ));
+        }
+        let active = SharedStorageManager::profile_from_state(&state, Some(&profile.id))?;
+        let mut key = super::provider_profiles::repository_key_from_state(&state, &profile.id)?;
+        let encoded = hex::encode(key);
+        key.fill(0);
+        (
+            context.storage_catalog_epoch.load(Ordering::SeqCst),
+            agent_handoff::catalog_browse_params(&active, &encoded)?,
+        )
+    };
+    let agent = Agent::connect(context, remote, rental).await?;
+    if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+        return Err(AppError::Cancelled);
+    }
+    let catalog = agent.call("ListCloudCatalog", params).await?;
+    if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+        return Err(AppError::Cancelled);
+    }
+    Ok(Some(agent_handoff::parse_agent_catalog(&catalog)?))
+}
+
+pub(crate) async fn refresh_launch_inventory(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+) -> AppResult<()> {
+    Agent::connect(context, remote, rental)
+        .await?
+        .call("RefreshIndex", json!({}))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn launch_app_recent_operations(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    app_id: &str,
+) -> AppResult<Value> {
+    Agent::connect(context, remote, rental)
+        .await?
+        .call(
+            "ListRecentOperations",
+            json!({"app_id": app_id, "limit": 100}),
+        )
+        .await
 }
 
 fn inventory_entries(apps: &Value) -> Vec<SharedStorageObjectEntry> {
@@ -365,7 +449,30 @@ pub(crate) async fn upload(
 }
 
 async fn verify_destination(context: &AppContext) -> AppResult<()> {
+    verify_profile_destination(context, None).await
+}
+
+pub(super) async fn deletion_credentials(context: &AppContext) -> AppResult<Value> {
     let active = SharedStorageManager::resolve_active_profile(context).await?;
+    if active.profile.provider != crate::models::application_bundle::StorageProvider::GoogleDrive {
+        return Err(AppError::InvalidInput(
+            "Docker cloud deletion requires the active Google Drive profile.".into(),
+        ));
+    }
+    let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
+    verify_profile_destination(context, Some(&active.profile.id)).await?;
+    let params = profile_credentials(context, Some(&active.profile.id)).await?;
+    if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+        return Err(AppError::Cancelled);
+    }
+    Ok(params)
+}
+
+async fn verify_profile_destination(
+    context: &AppContext,
+    profile_id: Option<&str>,
+) -> AppResult<()> {
+    let active = SharedStorageManager::resolve_profile(context, profile_id).await?;
     if active.profile.provider == crate::models::application_bundle::StorageProvider::GoogleDrive {
         let result =
             super::drive_destination::verify(context, Some(&active.profile.id), false).await?;
@@ -383,7 +490,11 @@ async fn verify_destination(context: &AppContext) -> AppResult<()> {
 }
 
 async fn credentials(context: &AppContext) -> AppResult<Value> {
-    let active = SharedStorageManager::resolve_active_profile(context).await?;
+    profile_credentials(context, None).await
+}
+
+async fn profile_credentials(context: &AppContext, profile_id: Option<&str>) -> AppResult<Value> {
+    let active = SharedStorageManager::resolve_profile(context, profile_id).await?;
     let session = mint_ephemeral_session(
         &active.profile.provider,
         &active.credentials,
@@ -396,7 +507,14 @@ async fn credentials(context: &AppContext) -> AppResult<Value> {
     let key = shared_profile_manager()
         .retrieve_repository_key(context, &active.profile)
         .await?;
-    Ok(json!({"session": session, "master_key_hex": hex::encode(key)}))
+    let mut params = json!({
+        "session": session,
+        "master_key_hex": hex::encode(key),
+    });
+    if profile_id.is_some() {
+        params["client_storage_identity"] = agent_handoff::operation_storage_identity(&session);
+    }
+    Ok(params)
 }
 
 pub(crate) async fn catalog(
@@ -422,7 +540,6 @@ pub(crate) async fn restore(
     rental: u64,
     paths: &[String],
 ) -> AppResult<String> {
-    let _invalidate = super::browse::BrowseMutationGuard::new(context);
     if paths.is_empty() {
         return Err(AppError::InvalidInput(
             "Select a backup bundle to sync.".into(),
@@ -434,22 +551,54 @@ pub(crate) async fn restore(
         .collect::<AppResult<Vec<_>>>()?;
     selections.sort();
     selections.dedup();
+    restore_bundles(context, remote, rental, selections, None).await
+}
+
+pub(crate) async fn restore_bundles(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    selections: Vec<(String, String)>,
+    profile_id: Option<&str>,
+) -> AppResult<String> {
+    let _invalidate = super::browse::BrowseMutationGuard::new(context);
     let agent = Agent::connect(context, remote, rental).await?;
-    verify_destination(context).await?;
-    let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
+    verify_profile_destination(context, profile_id).await?;
+    let epoch = {
+        let state = context.state.read().await;
+        if let Some(profile_id) = profile_id {
+            let mut active = state
+                .shared_storage_profiles
+                .iter()
+                .filter(|profile| profile.active);
+            if !active
+                .next()
+                .is_some_and(|profile| profile.id == profile_id)
+                || active.next().is_some()
+            {
+                return Err(AppError::Cancelled);
+            }
+        }
+        context.storage_catalog_epoch.load(Ordering::SeqCst)
+    };
+    let mut registration_errors = Vec::new();
     for (app, bundle) in selections {
-        let mut params = credentials(context).await?;
+        let mut params = profile_credentials(context, profile_id).await?;
         params["app_id"] = json!(app);
         params["bundle_id"] = json!(bundle);
         params["mode"] = json!("complete_application");
         if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
             return Err(AppError::Cancelled);
         }
-        let queued = agent.call("StartRestore", params).await?;
-        let id = queued["operation_id"]
-            .as_str()
-            .ok_or_else(|| AppError::State("Docker restore returned no operation ID".into()))?
-            .to_owned();
+        let id = if profile_id.is_some() {
+            start_or_resume_library_restore(&agent, &app, &bundle, params).await?
+        } else {
+            let queued = agent.call("StartRestore", params).await?;
+            queued["operation_id"]
+                .as_str()
+                .ok_or_else(|| AppError::State("Docker restore returned no operation ID".into()))?
+                .to_owned()
+        };
         context
             .retain_agent_operation(ActiveAgentOperation {
                 instance_id: rental,
@@ -467,7 +616,7 @@ pub(crate) async fn restore(
                     .await?;
                 agent_handoff::emit_operation_progress(context, rental, "restore", &id, &status);
                 match status["state"].as_str() {
-                    Some("COMPLETED") => return Ok(()),
+                    Some("COMPLETED") => return Ok(status),
                     Some("FAILED" | "INTERRUPTED" | "ROLLED_BACK") => {
                         return Err(AppError::Provisioning(
                             status["last_error"]
@@ -482,15 +631,155 @@ pub(crate) async fn restore(
             }
         })
         .await;
-        if !matches!(&outcome, Ok(Ok(()))) {
+        if !matches!(&outcome, Ok(Ok(_))) {
             let _ = agent
                 .call("CancelOperation", json!({"operation_id": id}))
                 .await;
         }
         context.clear_agent_operation(rental, &id).await;
-        outcome.map_err(|_| AppError::Timeout("Docker restore timed out".into()))??;
+        let status = outcome.map_err(|_| AppError::Timeout("Docker restore timed out".into()))??;
+        // Restore and Play already handles registration, including old completed
+        // restores. Download Games needs the same import without launching.
+        if profile_id.is_none() {
+            let registration = register_downloaded_workspace(
+                context, remote, rental, &app, &bundle, &status, epoch,
+            )
+            .await;
+            match registration {
+                Ok(()) => {}
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(error) => registration_errors.push(format!("{app}: {error}")),
+            }
+        }
+    }
+    if !registration_errors.is_empty() {
+        return Err(AppError::Provisioning(format!(
+            "Files were restored, but No Land Runtime could not register: {}",
+            registration_errors.join("; ")
+        )));
     }
     Ok("Selected backup bundles synced to the Docker desktop".into())
+}
+
+async fn register_downloaded_workspace(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    app: &str,
+    bundle: &str,
+    status: &Value,
+    epoch: u64,
+) -> AppResult<()> {
+    let details = &status["progress"]["detail_json"];
+    let workspace = match details.get("runtime_import") {
+        Some(Value::Null) => None,
+        Some(import) => {
+            if details["bundle_id"].as_str() != Some(bundle)
+                || status["app_id"].as_str() != Some(app)
+            {
+                return Err(AppError::State(
+                    "Runtime import belongs to a different restore".into(),
+                ));
+            }
+            let workspace = import["display_name"].as_str().and_then(|name| {
+                DockerLegacyWorkspace::from_backup(app, name, import["source_executable"].as_str()?)
+            });
+            Some(
+                workspace
+                    .ok_or_else(|| AppError::State("Invalid runtime import metadata".into()))?,
+            )
+        }
+        // Older agents don't include the manifest's import information. Their
+        // catalog only exposes the latest app identity; never guess for an older bundle.
+        None => launch_catalog_records(context, remote, rental)
+            .await
+            .unwrap_or_default()
+            .and_then(|records| {
+                records.into_iter().find(|record| {
+                    record.app_id == app
+                        && record.latest_complete_bundle_id.as_deref() == Some(bundle)
+                })
+            })
+            .and_then(|record| DockerLegacyWorkspace::from_catalog(&record)),
+    };
+    if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
+        return Err(AppError::Cancelled);
+    }
+    if let Some(workspace) = workspace {
+        if !workspace.register(context, remote, rental).await? {
+            return Err(AppError::State(
+                "Restored runtime workspace was not found".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn start_or_resume_library_restore(
+    agent: &Agent,
+    app_id: &str,
+    bundle_id: &str,
+    mut params: Value,
+) -> AppResult<String> {
+    let recent = agent
+        .call(
+            "ListRecentOperations",
+            json!({
+                "app_id": app_id, "limit": 100, "projection": "matching",
+            }),
+        )
+        .await?;
+    let operations = recent["operations"]
+        .as_array()
+        .ok_or_else(|| AppError::State("Docker restore history is unavailable".into()))?;
+    let request = OperationMatch {
+        kind: "restore",
+        app_id,
+        bundle_id: Some(bundle_id),
+        mode: "complete_application",
+        storage_identity: &params["client_storage_identity"],
+        regenerable_caches: "include",
+    };
+    match select_existing_operation(operations, &request, None) {
+        Some(ExistingOperation::Running(id) | ExistingOperation::Tracked(id)) => Ok(id),
+        Some(ExistingOperation::Interrupted(id)) => {
+            agent
+                .call(
+                    "RetryOperation",
+                    json!({
+                        "operation_id": id,
+                        "session": params["session"],
+                        "master_key_hex": params["master_key_hex"],
+                    }),
+                )
+                .await?;
+            Ok(id)
+        }
+        Some(ExistingOperation::UnboundRunning(id)) => Err(AppError::State(format!(
+            "Restore {id} is already running. Wait for it or recover it from Shared Storage."
+        ))),
+        None => {
+            // An active restore for a different backup/profile must not be
+            // replaced just because it didn't match the selected restore.
+            if operations.iter().any(|operation| {
+                operation["kind"].as_str() == Some("restore")
+                    && operation["running"].as_bool() == Some(true)
+            }) {
+                return Err(AppError::State(
+                    "Another restore is running for this application.".into(),
+                ));
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            params["client_operation_id"] = json!(id);
+            let queued = agent.call("StartRestore", params).await?;
+            if queued["operation_id"].as_str() != Some(id.as_str()) {
+                return Err(AppError::State(
+                    "Docker restore returned a different operation ID.".into(),
+                ));
+            }
+            Ok(id)
+        }
+    }
 }
 
 pub(crate) async fn cancel(
@@ -504,6 +793,21 @@ pub(crate) async fn cancel(
         .call("CancelOperation", json!({"operation_id": id}))
         .await?;
     Ok("Cancellation requested".into())
+}
+
+pub(crate) async fn operation_status(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+    operation: &str,
+) -> AppResult<Value> {
+    Agent::connect(context, remote, rental)
+        .await?
+        .call(
+            "GetOperationStatus",
+            json!({"operation_id": operation, "projection": "progress"}),
+        )
+        .await
 }
 
 #[cfg(test)]

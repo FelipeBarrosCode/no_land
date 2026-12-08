@@ -30,6 +30,15 @@ prepare_native_tools() (
     # installation separate from desktop startup; never disable its sandbox.
     command -v flatpak >/dev/null 2>&1 || set -- "$@" flatpak ca-certificates
     command -v gpg >/dev/null 2>&1 || set -- "$@" gpg
+    command -v rclone >/dev/null 2>&1 || set -- "$@" rclone
+    command -v xdg-mime >/dev/null 2>&1 || set -- "$@" xdg-utils
+    command -v update-mime-database >/dev/null 2>&1 || set -- "$@" shared-mime-info
+    command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 &&
+        command -v ar >/dev/null 2>&1 || set -- "$@" build-essential
+    command -v curl >/dev/null 2>&1 || set -- "$@" curl
+    command -v xz >/dev/null 2>&1 || set -- "$@" xz-utils
+    python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' \
+        >/dev/null 2>&1 || set -- "$@" python3-gi gir1.2-gtk-3.0
     if [ "$#" -eq 0 ]; then
         printf '%s\n' pass
         return
@@ -107,7 +116,13 @@ prepare_native_tools() (
         command -v pipewire-pulse >/dev/null 2>&1 &&
         command -v wireplumber >/dev/null 2>&1 &&
         command -v pactl >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1 &&
-        command -v flatpak >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1; then
+         command -v flatpak >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 &&
+         command -v rclone >/dev/null 2>&1 &&
+         command -v xdg-mime >/dev/null 2>&1 && command -v update-mime-database >/dev/null 2>&1 &&
+        command -v cc >/dev/null 2>&1 && command -v make >/dev/null 2>&1 &&
+        command -v ar >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 &&
+        command -v xz >/dev/null 2>&1 &&
+        python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
         printf '%s\n' pass
     else
         printf '%s\n' not_detected

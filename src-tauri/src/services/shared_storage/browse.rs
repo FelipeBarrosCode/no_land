@@ -392,19 +392,8 @@ async fn load_frozen(
     let remote = resolve_frozen_remote(context, frozen).await?;
     if frozen.docker {
         let params = if let Some(active) = &frozen.active {
-            let session = mint_ephemeral_session(
-                &active.profile.provider,
-                &active.credentials,
-                &active.provider_fields,
-                active.profile.bucket.as_deref(),
-                active.profile.prefix.as_deref(),
-                &active.remote_name,
-                &uuid::Uuid::new_v4().to_string(),
-            )?;
-            Some(json!({
-                "session": session,
-                "master_key_hex": hex::encode(frozen.master.as_ref().expect("cloud key").0.as_slice()),
-            }))
+            let key = frozen.master.as_ref().expect("cloud key");
+            Some(super::agent_handoff::catalog_browse_params(active, &hex::encode(key.0))?)
         } else {
             None
         };
