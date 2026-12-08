@@ -11,6 +11,8 @@ pub struct ProvisioningEvent {
     pub details: Option<String>,
     pub timestamp: DateTime<Utc>,
     pub is_error: bool,
+    #[serde(default)]
+    pub instance_id: Option<u64>,
 }
 
 impl ProvisioningEvent {
@@ -25,6 +27,7 @@ impl ProvisioningEvent {
             details,
             timestamp: Utc::now(),
             is_error: false,
+            instance_id: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl ProvisioningEvent {
             details,
             timestamp: Utc::now(),
             is_error: true,
+            instance_id: None,
         }
     }
 }

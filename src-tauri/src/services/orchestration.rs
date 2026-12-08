@@ -295,7 +295,21 @@ impl OrchestrationService {
         request: OrchestrationStartRequest,
     ) -> AppResult<()> {
         let mut guard = context.orchestration_guard.lock().await;
+        if context.quit_rental_cleanup.load(Ordering::SeqCst) {
+            return Err(AppError::Command(
+                "Cannot start provisioning while shutting down rentals to quit.".into(),
+            ));
+        }
+        if let OrchestrationStartRequest::ExistingInstance(id) = &request {
+            super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(*id)?;
+        }
         if *guard {
+            let current = context.provisioning_instance_id.load(Ordering::SeqCst);
+            if current != 0 {
+                super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(
+                    current,
+                )?;
+            }
             if matches!(&request, OrchestrationStartRequest::ApprovedRental(_)) {
                 return Err(AppError::Command("A provisioning flow is already running. Paid MCP requests are never queued to replace it.".into()));
             }
@@ -326,6 +340,14 @@ impl OrchestrationService {
             *guard = false;
             return Err(error);
         }
+        let target = match &request {
+            OrchestrationStartRequest::ExistingInstance(id) => *id,
+            _ => 0,
+        };
+        context
+            .provisioning_instance_id
+            .store(target, Ordering::SeqCst);
+        context.cancel_requested.store(false, Ordering::SeqCst);
         drop(guard);
 
         let health = run_system_health_report(&app, &context).await;
@@ -344,6 +366,7 @@ impl OrchestrationService {
                 .join("; ");
             {
                 let mut guard = context.orchestration_guard.lock().await;
+                context.provisioning_instance_id.store(0, Ordering::SeqCst);
                 *guard = false;
             }
             return Err(AppError::Provisioning(format!(
@@ -351,7 +374,6 @@ impl OrchestrationService {
             )));
         }
 
-        context.cancel_requested.store(false, Ordering::SeqCst);
         context.provisioning_epoch.fetch_add(1, Ordering::SeqCst);
         Self::spawn_run(app, context, request);
         Ok(())
@@ -425,14 +447,11 @@ impl OrchestrationService {
                 }
             }
 
-            {
-                let mut guard = context.orchestration_guard.lock().await;
-                *guard = false;
-            }
-
             let pending = {
-                let mut pending = context.pending_start.lock().await;
-                pending.take()
+                let mut guard = context.orchestration_guard.lock().await;
+                context.provisioning_instance_id.store(0, Ordering::SeqCst);
+                *guard = false;
+                context.pending_start.lock().await.take()
             };
 
             if let Some(next_request) = pending {
@@ -648,6 +667,8 @@ async fn run_orchestration(
         .await;
     }
 
+    super::runtime_backend::require_new_rental(offer.execution_backend)?;
+
     match vast.list_instances().await {
         Ok(existing_instances) => {
             let existing_count = existing_instances
@@ -679,7 +700,7 @@ async fn run_orchestration(
         &app,
         &context,
         OrchestrationState::CreatingInstance,
-        "No active rented instance found. Creating a new reservation.",
+        "Preparing a new reservation for the selected offer.",
         Some(format!("Offer {} selected", offer.id)),
         false,
     )
@@ -762,108 +783,20 @@ async fn run_orchestration(
         "-e PASS": env_pass
     });
 
-    // Optional feedback journal is durable before the paid request, but cannot
-    // become an eligible session until Vast returns a real contract ID.
-    let creation = super::provider_creation::ProviderCreationService::prepare(
+    use super::provider_creation::ProviderCreationService;
+    let creation = ProviderCreationService::prepare(
         &context,
         &offer,
         &initial_state.credentials.vast_api_key,
+        &initial_state.server_preferences.template_hash,
+        initial_state.server_preferences.storage_gb,
     )
     .await?;
-    let pending_feedback = creation.feedback_session_id.clone();
-    let mut instance = match instance_manager
-        .create_instance(
-            &vast,
-            &context,
-            pending_feedback.as_deref(),
-            &creation.provider_label,
-            offer.id,
-            &initial_state.server_preferences.template_hash,
-            initial_state.server_preferences.storage_gb,
-            Some(env_vars),
-        )
-        .await
-    {
-        Ok(instance) => {
-            info!(
-                "Provisioning create_instance success offer_id={} instance_id={} status={} ssh={}:{}",
-                offer.id, instance.id, instance.status, instance.ssh_host, instance.ssh_port
-            );
-            instance
-        }
-        Err(error) => {
-            if matches!(&error, AppError::ProviderCreationRejected(_)) {
-                super::provider_creation::ProviderCreationService::rejected(&context, &creation)
-                    .await;
-            }
-            warn!(
-                "Provisioning create_instance failed offer_id={} error={}",
-                offer.id, error
-            );
-            if is_no_such_ask_error(&error) {
-                let existing = match vast.list_instances().await {
-                    Ok(instances) => find_active_rented_instance(instances),
-                    Err(error) => {
-                        warn!(
-                            "Create-instance fallback could not list instances; skipping fallback reuse: {}",
-                            error
-                        );
-                        None
-                    }
-                };
-                if let Some(existing) = existing {
-                    emit_transition(
-                        &app,
-                        &context,
-                        OrchestrationState::WaitingForInstance,
-                        "Selected offer became unavailable. Reusing your existing rented server.",
-                        Some(format!(
-                            "Instance {} status {}",
-                            existing.id, existing.status
-                        )),
-                        false,
-                    )
-                    .await;
-
-                    context
-                        .update_state(|state| {
-                            state.instance.instance_id = Some(existing.id);
-                            state.instance.machine_id = existing.machine_id.clone();
-                            state.instance.feedback_session_id = None;
-                            state.instance.feedback_journal_ref = None;
-                            state.instance.status = existing.status.clone();
-                            state.instance.ssh_host = existing.ssh_host.clone();
-                            state.instance.ssh_port = existing.ssh_port;
-                            state.instance.ssh_user = context.config.ssh_user.clone();
-                            state.instance.ssh_command = existing.ssh_command.clone();
-                            state.instance.hourly_price = existing.hourly_price;
-                            state.instance.compute_hourly_price = existing.compute_hourly_price;
-                            state.instance.storage_hourly_price = existing.storage_hourly_price;
-                        })
-                        .await?;
-
-                    let _ = hydrate_state_from_server_record(&context, existing.id, false).await?;
-
-                    return Box::pin(run_existing_instance_orchestration(
-                        app,
-                        context,
-                        existing.id,
-                    ))
-                    .await;
-                }
-
-                return Err(AppError::Provisioning(format!(
-                    "Create-instance failed because the selected offer is no longer available, and no active fallback instance was found in your account. Root error: {}",
-                    error
-                )));
-            }
-
-            return Err(error);
-        }
-    };
+    let mut instance = ProviderCreationService::submit(&context, &creation, env_vars).await?;
     if instance.machine_id.is_none() {
         instance.machine_id = offer.machine_id.clone();
     }
+    bind_provisioning_target(&context, instance.id).await?;
     ensure_not_cancelled(&context)?;
 
     emit_transition(
@@ -882,6 +815,7 @@ async fn run_orchestration(
     context
         .update_state(|state| {
             state.instance.instance_id = Some(instance.id);
+            state.instance.execution_backend = instance.execution_backend();
             state.instance.machine_id = instance.machine_id.clone();
             state.instance.feedback_session_id = None;
             state.instance.feedback_journal_ref = None;
@@ -1014,7 +948,7 @@ async fn run_orchestration(
     instance =
         verify_instance_reserved_in_account(&app, &context, &vast, instance.id, Some(offer.id))
             .await?;
-    ensure_instance_is_vm_runtime(&instance)?;
+    super::runtime_backend::require_provisioning_backend(&instance)?;
     ensure_not_cancelled(&context)?;
 
     // ssh_user: who we authenticate as over SSH (typically root on cloud VMs)
@@ -2060,7 +1994,7 @@ async fn run_existing_instance_orchestration(
 
     instance =
         verify_instance_reserved_in_account(&app, &context, &vast, instance.id, offer_id).await?;
-    ensure_instance_is_vm_runtime(&instance)?;
+    super::runtime_backend::require_provisioning_backend(&instance)?;
     ensure_not_cancelled(&context)?;
 
     // ssh_user: who we authenticate as over SSH (typically root on cloud VMs)
@@ -3421,18 +3355,6 @@ fn parse_reboot_marker_value(stdout: &str, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn is_no_such_ask_error(error: &AppError) -> bool {
-    match error {
-        AppError::Api(message) | AppError::NotFound(message) => {
-            let normalized = message.to_ascii_lowercase();
-            normalized.contains("no_such_ask")
-                || normalized.contains("instance type by id")
-                || normalized.contains("not available")
-        }
-        _ => false,
-    }
-}
-
 fn looks_like_ssh_connectivity_refusal(stderr: &str) -> bool {
     let normalized = stderr.to_ascii_lowercase();
     normalized.contains("connection refused")
@@ -3468,18 +3390,6 @@ async fn reservation_snapshot_from_list(
         .await?
         .into_iter()
         .find(|candidate| candidate.id == instance_id))
-}
-
-fn find_active_rented_instance(
-    instances: Vec<crate::models::vast::VastInstance>,
-) -> Option<crate::models::vast::VastInstance> {
-    instances.into_iter().find(|instance| {
-        let status = instance.status.to_ascii_lowercase();
-        !status.contains("destroy")
-            && !status.contains("stopped")
-            && !status.contains("exited")
-            && !instance.ssh_host.is_empty()
-    })
 }
 
 async fn verify_instance_reserved_in_account(
@@ -3529,14 +3439,21 @@ async fn verify_instance_reserved_in_account(
 
         let listed = reservation_snapshot_from_list(vast, instance_id).await?;
         if let Some(mut instance) = listed {
-            if instance.image_runtype.trim().is_empty() {
-                if let Some(snapshot) = &last_get_instance_snapshot {
-                    if snapshot.id == instance_id {
-                        instance.image_runtype = snapshot.image_runtype.clone();
-                        instance.hosting_type = snapshot.hosting_type.clone();
-                    }
+            if let Some(snapshot) = last_get_instance_snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.id == instance_id)
+            {
+                if !instance.has_runtime_metadata() {
+                    instance.image_runtype = snapshot.image_runtype.clone();
+                    instance.vm = snapshot.vm;
+                } else if snapshot.has_runtime_metadata()
+                    && snapshot.execution_backend() != instance.execution_backend()
+                {
+                    instance.image_runtype = "conflicting Vast runtime metadata".into();
+                    instance.vm = None;
                 }
             }
+            let execution_backend = instance.execution_backend();
 
             if is_inactive_instance_status(&instance.status) {
                 return Err(AppError::Provisioning(format!(
@@ -3552,6 +3469,7 @@ async fn verify_instance_reserved_in_account(
             context
                 .update_state(move |state| {
                     state.instance.instance_id = Some(instance_id);
+                    state.instance.execution_backend = execution_backend;
                     state.instance.offer_id = offer_id.or(state.instance.offer_id);
                     state.instance.status = status.clone();
                     state.instance.ssh_host = ssh_host.clone();
@@ -3629,29 +3547,6 @@ async fn verify_instance_reserved_in_account(
 
     Err(AppError::Provisioning(format!(
         "Instance {instance_id} was not confirmed under your Vast account reservations after {VERIFY_ATTEMPTS} checks. {diagnostic}"
-    )))
-}
-
-fn ensure_instance_is_vm_runtime(instance: &crate::models::vast::VastInstance) -> AppResult<()> {
-    if instance.is_vm_runtime() {
-        return Ok(());
-    }
-
-    let runtime = if instance.image_runtype.trim().is_empty() {
-        "unknown"
-    } else {
-        instance.image_runtype.trim()
-    };
-
-    let hosting_type = if instance.hosting_type.trim().is_empty() {
-        "unknown"
-    } else {
-        instance.hosting_type.trim()
-    };
-
-    Err(AppError::Provisioning(format!(
-        "Instance {} is not running as a VM (runtime='{}', hosting_type='{}'). Noland now requires VM runtime for streaming reliability. Please choose a VM-backed offer and recreate the instance.",
-        instance.id, runtime, hosting_type
     )))
 }
 
@@ -3855,6 +3750,7 @@ async fn hydrate_state_from_server_record(
             state.instance.instance_id = Some(instance_id);
             if include_instance_metadata {
                 state.instance.offer_id = offer_id;
+                state.instance.execution_backend = record.execution_backend;
                 state.instance.machine_id = record.machine_id.clone();
                 state.instance.feedback_session_id = record.feedback_session_id.clone();
                 state.instance.feedback_journal_ref = record.feedback_journal_ref.clone();
@@ -4009,6 +3905,7 @@ async fn ensure_server_record(
 
             record.offer_id = offer_id.or(record.offer_id);
             if app_state.instance.instance_id == Some(instance_id) {
+                record.execution_backend = app_state.instance.execution_backend;
                 if app_state.instance.machine_id.is_some() {
                     record.machine_id = app_state.instance.machine_id.clone();
                 }
@@ -4175,6 +4072,15 @@ async fn emit_step_skipped(
         false,
     )
     .await;
+}
+
+async fn bind_provisioning_target(context: &AppContext, instance_id: u64) -> AppResult<()> {
+    let _provisioning = context.orchestration_guard.lock().await;
+    super::instance_lifecycle::InstanceLifecycleService::ensure_not_destroying(instance_id)?;
+    context
+        .provisioning_instance_id
+        .store(instance_id, Ordering::SeqCst);
+    Ok(())
 }
 
 fn ensure_not_cancelled(context: &AppContext) -> AppResult<()> {

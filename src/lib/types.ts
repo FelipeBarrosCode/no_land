@@ -240,11 +240,64 @@ export interface InstanceNetworkState {
   } | null;
 }
 
+// Nested relay diagnostics retain the Rust supervisor's snake_case wire names.
+export interface DockerRelayMediaCounters {
+  local_udp_received: number;
+  quic_datagrams_queued: number;
+  quic_datagrams_received: number;
+  local_udp_sent: number;
+  oversize_drops: number;
+  invalid_media_drops: number;
+  unowned_peer_drops: number;
+  no_local_peer_drops: number;
+  local_send_timeout_drops: number;
+  local_send_error_drops: number;
+  local_receive_refused: number;
+  quic_too_large_drops: number;
+  quic_send_errors: number;
+  send_queue_pressure_events: number;
+}
+
+export interface DockerRelaySnapshot {
+  version: number;
+  sequence: number;
+  elapsed_ms: number;
+  state: "starting" | "active" | "stopped" | "failed";
+  failure: "session_failed" | "datagrams_unavailable" | "capacity_below_budget" | "lifetime_expired"
+    | "turn_allocation_failed" | "turn_transport_failed" | "quic_setup_failed" | null;
+  route?: "direct" | "cloudflare_turn";
+  rtt_us: number | null;
+  sampled_rtt_change_us: number | null;
+  max_datagram_bytes: number | null;
+  max_media_payload_bytes: number | null;
+  required_datagram_bytes: number;
+  gamestream_packet_ceiling: number;
+  quic_path_udp_payload_mtu: number | null;
+  quic_path_sent_packets: number;
+  // Cumulative desktop outbound packets declared lost by QUIC, not video loss.
+  quic_path_lost_packets: number;
+  quic_path_lost_bytes: number;
+  quic_path_congestion_events: number;
+  quic_path_sent_pmtud_probes: number;
+  quic_path_lost_pmtud_probes: number;
+  media: DockerRelayMediaCounters;
+}
+
+export interface DockerRelaySessionDiagnostics {
+  generation: string;
+  running: boolean;
+  sample_age_ms: number | null;
+  issue: "missing" | "invalid" | "unsupported_version" | "read_timed_out" | "stale" | "helper_exited" | "lease_closed" | null;
+  snapshot: DockerRelaySnapshot | null;
+}
+
 export interface InstanceConnectionStatusResponse {
   instanceId: number;
   network: InstanceNetworkState;
   manualTurnSwitchingEnabled: boolean;
   automaticSelectionEnabled: boolean;
+  dockerPreference?: ConnectionPreference | null;
+  dockerRelay?: DockerRelaySessionDiagnostics | null;
 }
 
 export interface CloudflareTurnSettingsState {
@@ -306,6 +359,7 @@ export interface ServerPreferences {
   minReliability: number;
   storageGb: number;
   templateHash: string;
+  dockerTemplateHash: string;
   maxHourlyPrice: number;
   minHourlyPrice: number;
   requireVerified: boolean;
@@ -328,8 +382,37 @@ export interface OfferCountryAvailability {
   offerCount: number;
 }
 
+export type ExecutionBackend = "kvm" | "docker";
+
+export interface OfferSearchCoverage {
+  executionBackend: ExecutionBackend;
+  fetchedAt: string;
+  countryCode: string | null;
+  returnedRows: number;
+  uniqueOffers: number;
+  uniquePhysicalMachines: number;
+  rowsWithoutMachineId: number;
+  partitions: {
+    category: string;
+    limit: number;
+    returnedRows: number | null;
+    uniquePhysicalMachines: number | null;
+    rowsWithoutMachineId: number | null;
+    truncated: boolean;
+    failed: boolean;
+  }[];
+}
+
+export interface OfferSearchPage {
+  offers: OfferCandidate[];
+  coverage: OfferSearchCoverage;
+  hasNextPage: boolean;
+}
+
 export interface OfferCandidate {
   id: number;
+  candidateKey: string;
+  executionBackend: ExecutionBackend;
   machineId: string | null;
   hostId: number | null;
   hostLabel: string;
@@ -363,6 +446,7 @@ export interface OfferCandidate {
 
 export interface InstanceState {
   instanceId: number | null;
+  executionBackend?: ExecutionBackend | null;
   machineId: string | null;
   feedbackSessionId?: string | null;
   feedbackJournalRef?: string | null;
@@ -453,6 +537,7 @@ export interface InstanceDisplayStatus {
   outputName: string | null;
   activeMode: DisplayModeSpec | null;
   selectedMode: DisplayModeSpec | null;
+  availableModes?: DisplayModeSpec[];
   xorgActive: boolean;
   sunshineActive: boolean;
   profileUpdateRequired: boolean;
@@ -465,6 +550,7 @@ export interface ApplyDisplayModeResult {
 
 export interface ProvisionedServerState {
   instanceId: number;
+  executionBackend?: ExecutionBackend | null;
   machineId: string | null;
   feedbackSessionId?: string | null;
   feedbackJournalRef?: string | null;
@@ -493,6 +579,7 @@ export interface ProvisionedServerState {
   micAutoConnect: boolean;
   display: RemoteDisplayState;
   network: InstanceNetworkState;
+  dockerConnectionPreference?: ConnectionPreference;
   lastState: OrchestrationState;
   lastError: string | null;
   steps: ProvisionedServerSteps;
@@ -552,17 +639,46 @@ export interface NolandLatencyConfig {
   vsyncEnabled: boolean;
 }
 
+export type MoonlightDecoderPreference = "automatic" | "software" | "hardware";
+
+export interface MoonlightDecoderSelectionSupport {
+  decoderSelectionSupported: boolean;
+}
+
+export interface MoonlightVideoPreferences {
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  codecPreference: Array<"h264" | "hevc" | "av1">;
+  decoderPreference: MoonlightDecoderPreference;
+  hdr: boolean;
+  yuv444: boolean;
+}
+
+export interface MoonlightAudioPreferences {
+  configuration: "stereo" | "surround51" | "surround71";
+  playOnHost: boolean;
+  targetBufferMs: number;
+  maximumBufferMs: number;
+}
+
 export interface MoonlightHostLatencyPreferencesResponse {
   hostId: string;
   effective: {
+    video: MoonlightVideoPreferences;
+    audio: MoonlightAudioPreferences;
     latency: NolandLatencyConfig;
   };
   overrides: {
+    video?: Partial<MoonlightVideoPreferences> | null;
+    audio?: Partial<MoonlightAudioPreferences> | null;
     latency?: Partial<NolandLatencyConfig> | null;
   } | null;
 }
 
 export interface RentedInstanceSummary {
+  executionBackend?: ExecutionBackend | null;
   performanceOverlayEnabled: boolean;
   instanceId: number;
   label: string;
@@ -608,6 +724,7 @@ export interface LaunchLibraryItem {
   displayName: string;
   aliases: string[];
   installed: boolean;
+  targetState: "verified" | "missing" | "unknown";
   inSharedStorage: boolean;
   latestBundleId: string | null;
   sourceLabels: string[];
@@ -620,7 +737,24 @@ export interface LaunchLibraryItem {
 export interface LaunchLibraryResponse {
   instanceId: number;
   launchPcAvailable: boolean;
+  cloudCatalogState: "notChecked" | "available" | "empty" | "failed";
+  catalogUnavailableReason?: string;
+  inventoryUnavailableReason?: string;
+  catalogReadOnly?: boolean;
   items: LaunchLibraryItem[];
+}
+
+export interface LaunchLibraryRestore {
+  requestId: string;
+  instanceId: number;
+  appId: string;
+  displayName: string;
+  bundleId: string;
+  profileId: string;
+  job: LaunchSoftwareJob | null;
+  progress: SharedStorageProgressEvent | null;
+  error: string | null;
+  dismissed: boolean;
 }
 
 export interface LaunchSoftwareJob {
@@ -646,6 +780,7 @@ export interface ServerPreferencesUpdate {
   minReliability: number;
   storageGb: number;
   templateHash: string;
+  dockerTemplateHash?: string;
   maxHourlyPrice: number;
   minHourlyPrice: number;
   requireVerified: boolean;
@@ -720,6 +855,7 @@ export interface PersistedAppState {
   sunshine: SunshineState;
   moonlight: MoonlightState;
   moonlightPreferences: MoonlightPreferences;
+  moonlightPreferencesApplyToEmbedded?: boolean;
   sharedStorage: SharedStorageState;
   sharedStorageProfiles?: ProfileReference[];
   autoShutdown: AutoShutdownState;
@@ -780,6 +916,7 @@ export interface SearchOffersRequest {
 }
 
 export interface ProvisioningEvent {
+  instanceId?: number | null;
   state: OrchestrationState;
   message: string;
   details?: string;
@@ -951,6 +1088,7 @@ export interface SharedStorageProfile {
 }
 
 export interface SharedStorageTestResult {
+  profileId?: string;
   authenticated: boolean;
   canList: boolean;
   canWrite: boolean;
@@ -999,6 +1137,7 @@ export interface ProfileReference {
   bucket?: string | null;
   prefix?: string | null;
   active?: boolean;
+  destinationReady?: boolean;
 }
 
 export interface BackupStatusResponse {
@@ -1023,6 +1162,7 @@ export interface SharedStorageObjectEntry {
   name: string;
   parentPath: string;
   isDir: boolean;
+  uploadUnavailableReason?: string;
 }
 
 export type SharedStorageBrowseTarget = "cloud" | "remote_pc";
@@ -1053,6 +1193,7 @@ export interface StorageDeletionProgress {
   validated_packs: number;
   completed_objects: number;
   total_objects: number;
+  verified_objects?: number;
   completed_packs: number;
   total_packs: number;
   verified_absent_bytes: number;
@@ -1064,7 +1205,21 @@ export interface StorageDeletionProgress {
     rclone_invocations: number;
     remote_stat_calls: number;
     remote_list_calls: number;
+    remote_download_calls?: number;
+    bytes_downloaded?: number;
   };
+  phases?: {
+    phase: string;
+    elapsed_ms: number;
+    storage: StorageDeletionProgress["storage_metrics"];
+    commands: {
+      attempts: number;
+      command_ms: number;
+      retry_wait_ms: number;
+      retries: number;
+      deletes: number;
+    };
+  }[];
 }
 
 export type BackupFinalizationStage =

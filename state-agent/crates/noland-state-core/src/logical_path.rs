@@ -129,7 +129,93 @@ pub struct LogicalRootMap {
     pub custom_roots: BTreeMap<String, PathBuf>,
 }
 
+/// Explicit session paths. Lexical mapping only; callers still verify remote
+/// filesystem ownership/mounts and entry policy before reading or writing.
+#[derive(Debug, Clone)]
+pub struct LogicalSessionPaths {
+    pub home: PathBuf,
+    pub config: PathBuf,
+    pub data: PathBuf,
+    pub cache: PathBuf,
+}
+
+impl LogicalSessionPaths {
+    pub fn validate(&self) -> Result<()> {
+        for path in [&self.home, &self.config, &self.data, &self.cache] {
+            let text = path
+                .to_str()
+                .ok_or_else(|| StateError::UnsafePath("non-UTF8 session path".into()))?;
+            if !path.is_absolute()
+                || path.parent().is_none()
+                || text.contains('\\')
+                || text.chars().any(char::is_control)
+                || text.split('/').any(|part| part == ".." || part == ".")
+            {
+                return Err(StateError::UnsafePath(
+                    "invalid explicit session path".into(),
+                ));
+            }
+        }
+        if self.config == self.data
+            || self.config == self.cache
+            || self.data == self.cache
+            || [&self.config, &self.data, &self.cache].contains(&&self.home)
+        {
+            return Err(StateError::UnsafePath(
+                "ambiguous explicit session roots".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl LogicalRootMap {
+    pub fn from_session_paths(paths: &LogicalSessionPaths) -> Result<Self> {
+        paths.validate()?;
+        Ok(Self {
+            home: Some(paths.home.clone()),
+            xdg_config_home: Some(paths.config.clone()),
+            xdg_data_home: Some(paths.data.clone()),
+            xdg_cache_home: Some(paths.cache.clone()),
+            documents: Some(paths.home.join("Documents")),
+            downloads: Some(paths.home.join("Downloads")),
+            games: Some(paths.home.join("Games")),
+            // Steam roots are discovered explicitly, not assumed from HOME.
+            ..Self::default()
+        })
+    }
+
+    /// A fresh map for one runtime app. Never install it as the agent-global map.
+    pub fn for_private_runtime(
+        app_id: &AppId,
+        data_root: &Path,
+        install_root: &Path,
+    ) -> Result<Self> {
+        if app_id.as_str().is_empty()
+            || !install_root.is_absolute()
+            || install_root.parent().is_none()
+            || install_root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || data_root.starts_with(install_root)
+            || install_root.starts_with(data_root)
+        {
+            return Err(StateError::UnsafePath(
+                "invalid private runtime roots".into(),
+            ));
+        }
+        let mut roots = Self::from_session_paths(&LogicalSessionPaths {
+            home: data_root.into(),
+            config: data_root.join(".config"),
+            data: data_root.join(".local/share"),
+            cache: data_root.join(".cache"),
+        })?;
+        roots
+            .app_install_roots
+            .insert(app_id.to_string(), install_root.into());
+        Ok(roots)
+    }
+
     pub fn from_home(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         Self {
@@ -354,6 +440,68 @@ pub fn validate_symlink_target_within_root(relative_path: &str, target: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_docker_roots_do_not_infer_conventional_xdg_or_steam() {
+        let home = PathBuf::from("/opt/noland/runtime/session");
+        let roots = LogicalRootMap::from_session_paths(&LogicalSessionPaths {
+            config: home.join("config"),
+            data: home.join("data"),
+            cache: home.join("cache"),
+            home: home.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            roots.resolve(&LogicalRoot::XdgConfigHome),
+            Some(home.join("config"))
+        );
+        assert!(roots.steam_root.is_none());
+        assert_eq!(
+            LogicalRootMap::from_home("/home/user").xdg_config_home,
+            Some("/home/user/.config".into())
+        );
+    }
+
+    #[test]
+    fn runtime_maps_are_app_local_and_transfer_without_source_paths() {
+        let a = AppId::noland("runtime:one");
+        let b = AppId::noland("runtime:two");
+        let first = LogicalRootMap::for_private_runtime(
+            &a,
+            Path::new("/source/private/one"),
+            Path::new("/source/apps/one"),
+        )
+        .unwrap();
+        let second = LogicalRootMap::for_private_runtime(
+            &b,
+            Path::new("/target/private/two"),
+            Path::new("/target/apps/two"),
+        )
+        .unwrap();
+        let logical = first
+            .classify(Path::new(
+                "/source/private/one/.config/fixture/settings.json",
+            ))
+            .unwrap();
+        assert_eq!(logical.logical_root, LogicalRoot::XdgConfigHome);
+        assert_eq!(
+            join_validated(
+                &second.resolve(&logical.logical_root).unwrap(),
+                &logical.relative_path
+            )
+            .unwrap(),
+            PathBuf::from("/target/private/two/.config/fixture/settings.json")
+        );
+        assert!(second
+            .resolve(&LogicalRoot::AppInstallRoot { app_id: a })
+            .is_none());
+        assert!(LogicalRootMap::for_private_runtime(
+            &b,
+            Path::new("/home/app"),
+            Path::new("/home")
+        )
+        .is_err());
+    }
 
     #[test]
     fn symlink_parent_steps_stay_inside_root_and_precede_named_components() {

@@ -1,0 +1,164 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index c5b21a7..1085503 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -26,6 +26,7 @@ mod exec;
+ pub mod fs;
+ mod guest_stub;
+ pub mod launch;
++pub mod noland_storage;
+ mod procs;
+ mod seccomp;
+ mod state;
+diff --git a/src/main.rs b/src/main.rs
+index 58b0084..17996ac 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -34,8 +34,18 @@ fn main() {
+             std::process::exit(125);
+         }
+     };
++    if let Err(e) = proot_next::noland_storage::start() {
++        eprintln!("proot storage journal: {e}");
++    }
+     match launch::run(config) {
+-        Ok(code) => std::process::exit(code),
++        Ok(code) => {
++            if code == 0 {
++                if let Err(e) = proot_next::noland_storage::finish() {
++                    eprintln!("proot storage journal: {e}");
++                }
++            }
++            std::process::exit(code)
++        }
+         Err(e) => {
+             eprintln!("proot: {e}");
+             std::process::exit(1);
+diff --git a/src/noland_storage.rs b/src/noland_storage.rs
+new file mode 100644
+index 0000000..4f2035c
+--- /dev/null
++++ b/src/noland_storage.rs
+@@ -0,0 +1,102 @@
++//! Optional write-intent journal for managed app backups.
++use std::collections::BTreeSet;
++use std::ffi::OsStr;
++use std::fs::{File, OpenOptions};
++use std::io::{self, Write};
++use std::os::unix::{
++    ffi::OsStrExt,
++    fs::{MetadataExt, OpenOptionsExt},
++};
++use std::path::{Path, PathBuf};
++use std::sync::{Mutex, OnceLock};
++
++struct Journal {
++    file: File,
++    roots: [PathBuf; 2],
++    seen: BTreeSet<Vec<u8>>,
++    failed: bool,
++}
++
++static JOURNAL: OnceLock<Mutex<Journal>> = OnceLock::new();
++
++pub fn start() -> io::Result<()> {
++    let Some(path) = std::env::var_os("PROOT_NOLAND_STORAGE_LOG") else {
++        return Ok(());
++    };
++    let root = |key| {
++        std::env::var_os(key)
++            .map(PathBuf::from)
++            .filter(|p| p.is_absolute())
++            .ok_or_else(|| io::Error::other("invalid storage journal scope"))
++    };
++    let roots = [
++        root("PROOT_NOLAND_STORAGE_INSTALL")?,
++        root("PROOT_NOLAND_STORAGE_HOME")?,
++    ];
++    let mut file = OpenOptions::new()
++        .append(true)
++        .create(true)
++        .mode(0o600)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
++        .open(path)?;
++    let info = file.metadata()?;
++    if !info.is_file()
++        || info.uid() != unsafe { libc::geteuid() }
++        || info.nlink() != 1
++        || info.mode() & 0o077 != 0
++    {
++        return Err(io::Error::other("unsafe storage journal file"));
++    }
++    file.write_all(b"S\0")?;
++    JOURNAL
++        .set(Mutex::new(Journal {
++            file,
++            roots,
++            seen: BTreeSet::new(),
++            failed: false,
++        }))
++        .map_err(|_| io::Error::other("storage journal already initialized"))
++}
++
++pub(crate) fn write_intent(host: &[u8]) {
++    let Some(journal) = JOURNAL.get() else {
++        return;
++    };
++    let Ok(mut journal) = journal.lock() else {
++        return;
++    };
++    let path = Path::new(OsStr::from_bytes(host));
++    if journal.failed
++        || !journal.roots.iter().any(|root| path.starts_with(root))
++        || journal.seen.contains(host)
++    {
++        return;
++    }
++    if journal.seen.len() >= 10_000 {
++        journal.failed = true;
++        return;
++    }
++    let mut record = Vec::with_capacity(host.len() + 2);
++    record.push(b'W');
++    record.extend_from_slice(host);
++    record.push(0);
++    if journal.file.write_all(&record).is_err() {
++        journal.failed = true;
++        return;
++    }
++    journal.seen.insert(host.to_vec());
++}
++
++pub fn finish() -> io::Result<()> {
++    let Some(journal) = JOURNAL.get() else {
++        return Ok(());
++    };
++    let mut journal = journal
++        .lock()
++        .map_err(|_| io::Error::other("storage journal lock failed"))?;
++    if journal.failed {
++        return Err(io::Error::other("storage journal write failed"));
++    }
++    journal.file.write_all(b"E\0")?;
++    journal.file.sync_data()
++}
+diff --git a/src/syscall/notify.rs b/src/syscall/notify.rs
+index 9763877..5ab0805 100644
+--- a/src/syscall/notify.rs
++++ b/src/syscall/notify.rs
+@@ -563,6 +563,7 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
+         r.valid()?;
+         if flags & WRITE_INTENT != 0 {
+             r.check_writable(&resolved)?;
++            crate::noland_storage::write_intent(&resolved.host);
+         }
+         if is_fifo(&resolved) && flags & libc::O_NONBLOCK as i64 == 0 {
+             // The tracee waits on the FIFO for the other end itself, never this worker: on its
+@@ -801,6 +802,7 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
+         r.valid()?;
+         if flags & WRITE_INTENT != 0 {
+             r.check_writable(&resolved)?;
++            crate::noland_storage::write_intent(&resolved.host);
+         }
+         // As `do_open`: the tracee, not this worker, waits on a FIFO for its other end. A lookup
+         // the caller restricted keeps its own path, which an alias would take outside it.

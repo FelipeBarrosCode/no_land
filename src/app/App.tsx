@@ -1,22 +1,18 @@
 import { translate, translateSource, useLocalization } from "../lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { appQuitDialogReady, cancelAppQuit, confirmAppExit as exitApp, takeAppQuitRequest } from "../lib/backend";
 import { mcpStatus } from "../lib/mcp";
 import { BlockingLoaderOverlay } from "../components/ui/BlockingLoaderOverlay";
+import { HashRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { CloudStorageActivity } from "../features/shared-storage-manager/CloudStorageActivity";
-import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Button } from "../components/ui/Button";
 import { Card } from "../components/ui/Card";
 import { ModalBody, ModalFrame } from "../components/ui/ModalFrame";
 import { SocialLinks } from "../components/ui/SocialLinks";
-import { DashboardScreen } from "../features/dashboard/DashboardScreen";
-import { FeedbackProgramEntry } from "../features/feedback/FeedbackProgramEntry";
-import { OnboardingScreen } from "../features/onboarding/OnboardingScreen";
-import { ProvisioningScreen } from "../features/provisioning/ProvisioningScreen";
-import { SettingsScreen } from "../features/settings/SettingsScreen";
+import { FeedbackStatusMonitor } from "../features/feedback/FeedbackProgramEntry";
 import { StreamWindowScreen } from "../features/moonlight/StreamWindowScreen";
 import { McpApprovals } from "../features/settings/McpApprovals";
 import { useMcpUiBridge } from "../lib/useMcpUiBridge";
@@ -29,6 +25,11 @@ import { notifyInstancesNeedAttention } from "../lib/instanceNotifications";
 import { notifySpendAlert } from "../lib/spendNotifications";
 import { createSpendAlertQueue } from "../lib/spendAlertQueue";
 
+const DashboardScreen = lazy(() => import("../features/dashboard/DashboardScreen").then((module) => ({ default: module.DashboardScreen })));
+const OnboardingScreen = lazy(() => import("../features/onboarding/OnboardingScreen").then((module) => ({ default: module.OnboardingScreen })));
+const ProvisioningScreen = lazy(() => import("../features/provisioning/ProvisioningScreen").then((module) => ({ default: module.ProvisioningScreen })));
+const SettingsScreen = lazy(() => import("../features/settings/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
+
 import {
   checkForAppUpdate,
   installPendingAppUpdate,
@@ -40,6 +41,7 @@ function RootRoute() {
   const appState = useAppStore((state) => state.appState);
   const busy = useAppStore((state) => state.busy);
   const offers = useAppStore((state) => state.offers);
+  const offersCoverage = useAppStore((state) => state.offersCoverage);
   const rentedInstances = useAppStore((state) => state.rentedInstances);
   const embeddedMoonlightStatus = useAppStore(
     (state) => state.embeddedMoonlightStatus,
@@ -69,6 +71,7 @@ function RootRoute() {
   );
   const startPlayExisting = useAppStore((state) => state.startPlayExisting);
   const launchLibrary = useAppStore((state) => state.launchLibrary);
+  const sharedStorageProfiles = useAppStore((state) => state.sharedStorageProfiles);
   const launchLibraryLoading = useAppStore((state) => state.launchLibraryLoading);
   const launchSoftwareJob = useAppStore((state) => state.launchSoftwareJob);
   const launchingSoftwareAppId = useAppStore(
@@ -140,6 +143,7 @@ function RootRoute() {
     const interval = window.setInterval(() => void reconcileInstances(), 60_000);
     window.addEventListener("focus", reconcileInstances);
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    void reconcileInstances();
     return () => {
       window.clearInterval(interval);
       window.removeEventListener("focus", reconcileInstances);
@@ -152,8 +156,15 @@ function RootRoute() {
       return;
     }
 
-    const interval = window.setInterval(() => {
-      void loadEmbeddedMoonlightStatus(embeddedMoonlightStatus.instanceId);
+    let checking = false;
+    const interval = window.setInterval(async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        await loadEmbeddedMoonlightStatus(embeddedMoonlightStatus.instanceId, { background: true });
+      } finally {
+        checking = false;
+      }
     }, 1000);
 
     return () => {
@@ -194,6 +205,7 @@ function RootRoute() {
     <DashboardScreen
       appState={appState}
       offers={offers}
+      offersCoverage={offersCoverage}
       rentedInstances={rentedInstances}
       embeddedMoonlightStatus={embeddedMoonlightStatus}
       searchingOffers={searchingOffers}
@@ -218,6 +230,7 @@ function RootRoute() {
       onResumeProvisioningExisting={resumeProvisioningExisting}
       onStartPlayExisting={startPlayExisting}
       launchLibrary={launchLibrary}
+      sharedStorageProfiles={sharedStorageProfiles}
       launchLibraryLoading={launchLibraryLoading}
       launchSoftwareJob={launchSoftwareJob}
       launchingSoftwareAppId={launchingSoftwareAppId}
@@ -251,6 +264,11 @@ function RootRoute() {
 }
 
 function ProvisioningRoute() {
+  const location = useLocation();
+  const docker = location.state?.backend === "docker" ? {
+    instanceId: typeof location.state.instanceId === "string" ? location.state.instanceId : undefined,
+    checkViaSsh: location.state.checkViaSsh === true,
+  } : undefined;
   const appState = useAppStore((state) => state.appState);
   const logs = useAppStore((state) => state.logs);
   const busy = useAppStore((state) => state.busy);
@@ -305,6 +323,7 @@ function ProvisioningRoute() {
 
   return (
     <ProvisioningScreen
+      docker={docker}
       appState={appState}
       logs={logs}
       busy={busy}
@@ -486,13 +505,14 @@ function CloseWithInstancesModal({
       </div>
       <ModalBody className="space-y-4 px-5 py-5">
         <Card className="border border-[#9a6536] bg-[#3a2518]/60 text-[1.1rem] text-[#ffd3a3]">
-          {translate("quit.billingWarning")}
+          {translateSource("Quitting permanently destroys every rental on the connected Vast.ai account, including stopped rentals and rentals not shown in the current list. No backup will run, and unsaved data will be lost.")}
         </Card>
-        <p>{activeJobs == null ? translate("quit.jobsUnknown") : translate("quit.activeJobs", { count: activeJobs })}</p>
-        {error && <p className="border border-red-500/40 bg-red-900/20 p-3 text-red-300">{translateSource(error)}</p>}
+        <p>{activeJobs == null ? translateSource("Agent job status is unavailable. Active work will be interrupted.") : `${translateSource("Active agent jobs:")} ${activeJobs}. ${translateSource("Active work will be interrupted.")}`}</p>
+        {deleting && <p role="status">{translateSource("Stopping provisioning, destroying rentals, and checking Vast.ai before quitting…")}</p>}
+        {error && <p role="alert" className="border border-red-500/40 bg-red-900/20 p-3 text-red-300">{translateSource(error)}</p>}
         <div className="grid gap-2 sm:grid-cols-2">
           <Button variant="primary" data-mcp-allow="true" onClick={onContinue} disabled={deleting}>{translate("quit.keepOpen")}</Button>
-          <Button variant="danger" onClick={onQuit} disabled={deleting}>{translate("quit.leaveRunning")}</Button>
+          <Button variant="danger" onClick={onQuit} disabled={deleting}>{translateSource("Destroy all rentals and quit")}</Button>
           <Button variant="ghost" data-mcp-allow="true" onClick={onManageInstances} disabled={deleting}>{translate("quit.manageInstances")}</Button>
         </div>
       </ModalBody>
@@ -527,12 +547,16 @@ export function App() {
   const bindEvents = useAppStore((state) => state.bindEvents);
   const loading = useAppStore((state) => state.loading);
   const error = useAppStore((state) => state.error);
+  const libraryRestores = useAppStore((state) => state.libraryRestores);
+  const dismissLibraryRestore = useAppStore((state) => state.dismissLibraryRestore);
+  const launchRestoredSoftware = useAppStore((state) => state.launchRestoredSoftware);
   const clearError = useAppStore((state) => state.clearError);
   const exportCrashReport = useAppStore((state) => state.exportCrashReport);
   const lastDiagnosticReport = useAppStore((state) => state.lastDiagnosticReport);
   const systemHealth = useAppStore((state) => state.systemHealth);
   const blockingAction = useAppStore((state) => state.blockingAction);
   const isBlocking = useAppStore((state) => state.isBlocking);
+  const destroyInstance = useAppStore((state) => state.destroyInstance);
   const cancelSharedStorageOperation = useAppStore(
     (state) => state.cancelSharedStorageOperation,
   );
@@ -791,10 +815,10 @@ export function App() {
   }
 
   async function quitWindow() {
+    if (closeActionRunningRef.current) return;
     closeActionRunningRef.current = true;
     setDeletingBeforeClose(true);
     setCloseGuardError(null);
-    setCloseGuardOpen(false);
     try {
       await exitApp();
     } catch (error) {
@@ -947,6 +971,22 @@ export function App() {
 
   return (
     <>
+      <div className="fixed bottom-4 right-4 z-[90] grid max-w-sm gap-2" aria-live="polite">
+        {Object.entries(libraryRestores)
+          .filter(([, restore]) => !restore.dismissed && restore.job?.finishedAt &&
+            sharedStorageProfiles.some((profile) => profile.active && profile.id === restore.profileId))
+          .map(([key, restore]) => (
+            <div key={key} className="border border-[#3f476c] bg-[#0d132b] p-4 text-white shadow-lg">
+              <p>{restore.error
+                ? `${restore.displayName}: ${restore.error}`
+                : `${restore.displayName} is restored and ready to launch.`}</p>
+              <div className="mt-2 flex gap-4 text-sm">
+                {!restore.error && <button type="button" className="text-neon-lime" onClick={() => void launchRestoredSoftware(key)}>Launch</button>}
+                <button type="button" className="text-[#a8bed6]" onClick={() => dismissLibraryRestore(key)}>Dismiss</button>
+              </div>
+            </div>
+          ))}
+      </div>
       {error && (
         <div className="fixed right-4 top-4 z-[100] max-w-md border-2 border-[#ff687d] bg-[#431a28] px-4 py-3 text-[1.2rem] text-[#ffd3dc] shadow-[0_0_0_2px_#090a17,inset_0_0_0_2px_#60243a]">
           <div className="flex items-start justify-between gap-3">
@@ -1009,14 +1049,19 @@ export function App() {
               : undefined
           }
           stopRequested={provisioningStopRequested}
+          onDestroyWithoutBackup={destroyInstance}
         />
       )}
 
       <CloudStorageActivity />
 
-      <FeedbackProgramEntry />
+      <FeedbackStatusMonitor />
       <McpApprovals />
       <HashRouter>
+        <Suspense fallback={<div role="status" aria-busy="true" className="flex min-h-dvh items-center justify-center">
+          <span aria-hidden="true" className="h-10 w-10 animate-spin rounded-full border-[3px] border-neon-cyan border-t-transparent" />
+          <span className="sr-only">{translate("generated.47d2a515ef2f05b8")}</span>
+        </div>}>
         <Routes>
           <Route path="/" element={<RootRoute />} />
           <Route path="/provisioning" element={<ProvisioningRoute />} />
@@ -1062,6 +1107,7 @@ export function App() {
           />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </Suspense>
       </HashRouter>
     </>
   );

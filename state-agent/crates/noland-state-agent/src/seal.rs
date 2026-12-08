@@ -62,8 +62,18 @@ pub(crate) async fn run_seal_for_operation(
 
     op.state = SealState::Reconciling.as_str().into();
     agent.db.upsert_operation(&op)?;
+    crate::hosted::index(agent)?;
+    // Hosted capture is on-demand. A launcher upgrade or an unobserved
+    // save write cannot be ruled out by the legacy clean-app fast path.
+    for app in agent.db.list_apps()? {
+        if crate::hosted::is_hosted(&app.app_id) && agent.db.latest_commit(&app.app_id)?.is_some() {
+            agent.db.mark_dirty(&app.app_id, None, true)?;
+        }
+    }
     for dirty in agent.db.list_dirty_apps()? {
-        reconcile_app(agent, &dirty.app_id)?;
+        if !crate::hosted::is_hosted(&dirty.app_id) {
+            reconcile_app(agent, &dirty.app_id)?;
+        }
     }
 
     op.state = SealState::BackingUpDirtyApps.as_str().into();
@@ -89,7 +99,7 @@ pub(crate) async fn run_seal_for_operation(
             agent,
             &dirty.app_id,
             mode,
-            BackupPerformanceMode::Balanced,
+            BackupPerformanceMode::Fast,
             provider,
             master,
             Some(child_id),
@@ -135,6 +145,9 @@ pub(crate) async fn run_seal_for_operation(
                 return Err(StateError::Conflict(
                     "a seal backup changed before final publication".into(),
                 ));
+            }
+            if crate::hosted::is_hosted(&commit.app_id) {
+                crate::hosted::verify_committed_parent(provider, master, &manifest).await?;
             }
         }
         op.state = SealState::Checkpointing.as_str().into();

@@ -39,6 +39,20 @@ pub struct PackIndexEntry {
     pub nonce: Vec<u8>,
 }
 
+impl PackIndexEntry {
+    pub fn record_end(&self) -> Result<u64> {
+        if self.offset < PACK_HEADER_LEN
+            || self.nonce.len() != NONCE_LEN
+            || u64::from(self.ciphertext_len) < AEAD_TAG_LEN
+        {
+            return Err(StateError::Integrity("Invalid pack record bounds".into()));
+        }
+        self.offset
+            .checked_add(RECORD_HEADER_LEN + u64::from(self.ciphertext_len))
+            .ok_or_else(|| StateError::Integrity("Invalid pack record offset".into()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltPack {
     pub pack_id: String,

@@ -8,6 +8,22 @@ use serde_json::Value;
 
 const RESPONSE_LIMIT: usize = 512 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApiVersion {
+    V1,
+    V2,
+}
+
+impl ApiVersion {
+    pub(super) fn path(self, path: &str) -> String {
+        let prefix = match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        };
+        format!("/{prefix}{path}")
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Failure {
     pub message: String,
@@ -61,7 +77,20 @@ impl FeedbackHttp {
         body: Option<&Value>,
         request_id: Option<&str>,
     ) -> Result<Value, Failure> {
-        self.request_with_revision(method, path, token, body, request_id, None)
+        self.versioned(ApiVersion::V1, method, path, token, body, request_id)
+            .await
+    }
+
+    pub async fn versioned(
+        &self,
+        version: ApiVersion,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+        request_id: Option<&str>,
+    ) -> Result<Value, Failure> {
+        self.request_with_revision(method, &version.path(path), token, body, request_id, None)
             .await
     }
 
@@ -73,7 +102,7 @@ impl FeedbackHttp {
     ) -> Result<Value, Failure> {
         self.request_with_revision(
             Method::DELETE,
-            path,
+            &ApiVersion::V1.path(path),
             Some(token),
             None,
             None,
@@ -109,10 +138,11 @@ impl FeedbackHttp {
             .base
             .as_ref()
             .ok_or_else(|| Failure::local("Feedback service is not configured in this build"))?;
-        let client = self.client.as_ref().ok_or_else(|| {
-            Failure::local("Feedback HTTP support is unavailable; rental functions are unaffected")
-        })?;
-        let mut request = client.request(method, format!("{base}/v1{path}"));
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| Failure::local("Feedback HTTP support is unavailable"))?;
+        let mut request = client.request(method, format!("{base}{path}"));
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }

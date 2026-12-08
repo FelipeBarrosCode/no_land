@@ -8,10 +8,13 @@ import {
 } from "../../lib/backend";
 import type {
   MoonlightFrameBufferMode,
+  MoonlightHostLatencyPreferencesResponse,
   MoonlightPacingMode,
   NolandLatencyConfig,
   RentedInstanceSummary,
 } from "../../lib/types";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
+import { EmbeddedStreamPreferencesSummary } from "./EmbeddedStreamPreferencesSummary";
 
 interface Props {
   instance: RentedInstanceSummary;
@@ -77,16 +80,29 @@ export function InstanceMoonlightOptionsModal({ instance, onClose }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [latency, setLatency] = useState<NolandLatencyConfig>(EMPTY_LATENCY);
+  const [preferences, setPreferences] =
+    useState<MoonlightHostLatencyPreferencesResponse | null>(null);
 
   const hostId = `instance-${instance.instanceId}`;
+  const loaded = !loading && preferences?.hostId === hostId;
+  const validationError = loaded
+    ? !latency.vsyncEnabled && latency.pacingMode !== "off"
+      ? translate("moonlight.latency.pacingError")
+      : latency.frameBufferMode !== "off" && latency.adaptiveLateFrameDropEnabled
+        ? translate("moonlight.latency.bufferError")
+        : null
+    : null;
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setPreferences(null);
+    setError(null);
     moonlightGetHostLatencyPreferences(hostId)
       .then((response) => {
         if (cancelled) return;
         setLatency({ ...EMPTY_LATENCY, ...response.effective.latency });
+        setPreferences(response);
         setError(null);
       })
       .catch((nextError) => {
@@ -105,10 +121,23 @@ export function InstanceMoonlightOptionsModal({ instance, onClose }: Props) {
   }
 
   async function save() {
+    if (!loaded || !preferences || saving || validationError) return;
+    const changes = Object.entries(latency).filter(
+      ([key, value]) => value !== preferences.effective.latency[key as keyof NolandLatencyConfig],
+    );
+    if (changes.length === 0) {
+      onClose();
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
-      await moonlightUpdateHostLatencyPreferences(hostId, latency);
+      // The endpoint replaces the latency patch. Preserve existing overrides,
+      // but do not turn untouched inherited defaults into host overrides.
+      await moonlightUpdateHostLatencyPreferences(hostId, {
+        ...preferences.overrides?.latency,
+        ...Object.fromEntries(changes),
+      });
       onClose();
     } catch (nextError) {
       setError(errorMessage(nextError));
@@ -141,8 +170,9 @@ export function InstanceMoonlightOptionsModal({ instance, onClose }: Props) {
       <ModalBody className="space-y-4 p-5">
         {loading ? (
           <p className="text-[#a8bed6]">{translate("generated.e1348b3458708ca8")}</p>
-        ) : (
+        ) : loaded && preferences ? (
           <>
+            <EmbeddedStreamPreferencesSummary preferences={preferences} />
             <ToggleRow
               label={translate("generated.044899d0a0485f06")}
               description={translate("generated.1886c38e5dd5174d")}
@@ -180,47 +210,52 @@ export function InstanceMoonlightOptionsModal({ instance, onClose }: Props) {
               }
             />
 
+            <ToggleRow
+              label={translate("generated.052810dae19607f5")}
+              description={translate("moonlight.latency.vsyncHelp")}
+              checked={latency.vsyncEnabled}
+              disabled={saving}
+              onChange={(checked) => updateLatency({ vsyncEnabled: checked })}
+            />
+
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="block">
                 <span className="mb-2 block text-sm font-medium text-[#d7e6f7]">
                   {translate("generated.3d82644280c832dc")}
                 </span>
-                <select
-                  className="w-full rounded border border-[#354269] bg-[#080d1f] px-3 py-2 text-white outline-none focus:border-neon-cyan"
+                <Dropdown
                   value={latency.pacingMode}
                   disabled={saving}
-                  onChange={(event) =>
+                  onValueChange={(nextValue) =>
                     updateLatency({
-                      pacingMode: event.target.value as MoonlightPacingMode,
+                      pacingMode: nextValue as MoonlightPacingMode,
                     })
                   }
                 >
-                  <option value="off">{translate("generated.ca7981b46ecf2c17")}</option>
-                  <option value="automatic">{translate("generated.d461a493a3753877")}</option>
-                  <option value="software">{translate("generated.9b3289a385a5301e")}</option>
-                  <option value="hardwareMultiple">{translate("generated.a2562853e81c4347")}</option>
-                </select>
+                  <DropdownOption value="off">{translate("generated.ca7981b46ecf2c17")}</DropdownOption>
+                  <DropdownOption value="automatic">{translate("generated.d461a493a3753877")}</DropdownOption>
+                  <DropdownOption value="software">{translate("generated.9b3289a385a5301e")}</DropdownOption>
+                  <DropdownOption value="hardwareMultiple">{translate("generated.a2562853e81c4347")}</DropdownOption>
+                </Dropdown>
               </label>
               <label className="block">
                 <span className="mb-2 block text-sm font-medium text-[#d7e6f7]">
                   {translate("generated.174bb641a341407c")}
                 </span>
-                <select
-                  className="w-full rounded border border-[#354269] bg-[#080d1f] px-3 py-2 text-white outline-none focus:border-neon-cyan"
+                <Dropdown
                   value={latency.frameBufferMode}
                   disabled={saving}
-                  onChange={(event) =>
+                  onValueChange={(nextValue) =>
                     updateLatency({
-                      frameBufferMode: event.target
-                        .value as MoonlightFrameBufferMode,
+                      frameBufferMode: nextValue as MoonlightFrameBufferMode,
                     })
                   }
                 >
-                  <option value="off">{translate("generated.7976238fbfa4a2ac")}</option>
-                  <option value="oneFrame">{translate("generated.7b6ae5d47c287709")}</option>
-                  <option value="twoFrames">{translate("generated.d2e40bcf12edaec0")}</option>
-                  <option value="threeFrames">{translate("generated.32f0047e2904db75")}</option>
-                </select>
+                  <DropdownOption value="off">{translate("generated.7976238fbfa4a2ac")}</DropdownOption>
+                  <DropdownOption value="oneFrame">{translate("generated.7b6ae5d47c287709")}</DropdownOption>
+                  <DropdownOption value="twoFrames">{translate("generated.d2e40bcf12edaec0")}</DropdownOption>
+                  <DropdownOption value="threeFrames">{translate("generated.32f0047e2904db75")}</DropdownOption>
+                </Dropdown>
               </label>
             </div>
 
@@ -228,7 +263,13 @@ export function InstanceMoonlightOptionsModal({ instance, onClose }: Props) {
               {translate("generated.364c7533383aad88")}
             </p>
           </>
-        )}
+        ) : null}
+
+        {validationError ? (
+          <p role="alert" className="rounded border border-amber-400/50 p-3 text-sm text-amber-200">
+            {validationError}
+          </p>
+        ) : null}
 
         {error ? (
           <div className="rounded border border-red-400/50 bg-red-950/50 p-3 text-sm text-red-200">
@@ -241,7 +282,7 @@ export function InstanceMoonlightOptionsModal({ instance, onClose }: Props) {
         <Button variant="ghost" disabled={saving} onClick={onClose}>
           {translate("generated.19766ed6ccb2f4a3")}
         </Button>
-        <Button loading={saving} loadingText={translate("generated.23e39291d6135814")} onClick={() => void save()}>
+        <Button disabled={!loaded || Boolean(validationError)} loading={saving} loadingText={translate("generated.23e39291d6135814")} onClick={() => void save()}>
           {translate("generated.1509f561f2416598")}
         </Button>
       </div>

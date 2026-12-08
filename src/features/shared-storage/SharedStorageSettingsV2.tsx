@@ -1,15 +1,18 @@
+import { ask } from "@tauri-apps/plugin-dialog";
 import { translate, translateSource } from "../../lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { InputField } from "../../components/ui/InputField";
 import { AIPromptHelper } from "../../components/ui/AIPromptHelper";
+import { checkSharedStorageBucketAccess } from "../../lib/backend";
 import { useAppStore } from "../../store/appStore";
 import type {
   ProviderDefinition,
   SharedStorageTestResult,
   ProfileReference,
 } from "../../lib/types";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 interface Props {
   busy: boolean;
@@ -23,8 +26,8 @@ interface Props {
     bucket: string | null,
     prefix: string | null,
     displayName: string,
-  ) => Promise<void>;
-  onTestConnection: (profileId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  onTestConnection: (profileId: string, prepareDestination?: boolean) => Promise<void>;
   onSetActiveProfile: (profileId: string) => Promise<void>;
   onDisconnect: (profileId: string) => Promise<void>;
   onLoadProviders: () => Promise<void>;
@@ -60,8 +63,7 @@ export function SharedStorageSettingsV2({
   const [showProviderPicker, setShowProviderPicker] = useState(false);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [displayName, setDisplayName] = useState("");
-  const [bucket, setBucket] = useState<string | null>(null);
-  const [prefix, setPrefix] = useState<string | null>(null);
+  const [bucketAccess, setBucketAccess] = useState<{ key: string; error: string | null } | null>(null);
 
   // Track the end of an OAuth session so completing authorization can land on
   // the connected-provider card instead of bouncing back to the initial form.
@@ -99,21 +101,74 @@ export function SharedStorageSettingsV2({
     setOauthJustCompleted(false);
     setSelectedProvider(null);
     setFormValues({});
-    setBucket(null);
-    setPrefix(null);
     setDisplayName("");
   }, [oauthJustCompleted, profiles]);
 
   const connectedProfile = profiles.find((profile) => profile.active) ?? profiles[0] ?? null;
+  const destinationReady = connectedProfile?.destinationReady === true;
+  const profileTestResult = testResult?.profileId === connectedProfile?.id ? testResult : null;
+  const driveVerification = useRef<string | null>(null);
+  const driveVerificationKey = connectedProfile?.provider === "google_drive"
+    ? JSON.stringify([connectedProfile.id, connectedProfile.prefix]) : null;
+  useEffect(() => {
+    if (busy || !connectedProfile || !driveVerificationKey ||
+        driveVerification.current === driveVerificationKey) return;
+    driveVerification.current = driveVerificationKey;
+    void onTestConnection(connectedProfile.id, false);
+  }, [busy, connectedProfile, driveVerificationKey, onTestConnection]);
   const selectedProviderFields = selectedProvider?.fields ?? [];
-  const hasDedicatedBucketField = selectedProviderFields.some((field) => field.key === "bucket");
-  const hasDedicatedPrefixField = selectedProviderFields.some((field) => field.key === "prefix");
-  const staticCredentialFields = selectedProviderFields.filter(
-    (field) => !["bucket", "prefix"].includes(field.key),
+  const destinationField = selectedProviderFields.find(
+    (field) => ["bucket", "space_name", "container"].includes(field.key),
+  );
+  const missingFields = selectedProviderFields.filter((field) => field.required && !formValues[field.key]?.trim());
+  const destinationName = destinationField ? (formValues[destinationField.key]?.trim() ?? "") : "";
+  let destinationError: string | undefined;
+  if (destinationName && ([".", ".."].includes(destinationName) || /[\s\p{Cc}/\\:]/u.test(destinationName))) {
+    destinationError = "Enter a destination name without spaces, slashes, or a URL.";
+  } else if (destinationName && selectedProvider?.provider === "backblaze_b2" && (
+    !/^[a-z0-9.-]{6,63}$/i.test(destinationName) || /^b2-|^\.|\.$|\.\./i.test(destinationName)
+    || /^\d+(\.\d+){3}$/.test(destinationName)
+  )) {
+    destinationError = "Enter a valid Backblaze bucket name: 6–63 letters, digits, hyphens, or periods.";
+  }
+  const prefix = formValues.prefix?.trim().replace(/^\/+|\/+$/g, "") ?? "";
+  const prefixError = destinationField && prefix && (
+    /[\\\p{Cc}]/u.test(prefix) || prefix.split("/").some((part) => ["", ".", ".."].includes(part))
+  ) ? "Use a prefix without empty segments, dot segments, or backslashes." : undefined;
+  const canConnect = !busy && displayName.trim().length >= 2 && missingFields.length === 0
+    && !destinationError && !prefixError;
+  const showFallbackPrefix = !selectedProviderFields.some(
+    (field) => ["prefix", "folder", "remote_path"].includes(field.key),
   );
   const oauthProviderFields = selectedProviderFields.filter(
     (field) => !["client_id", "client_secret"].includes(field.key),
   );
+
+  const bucketProfileId = !selectedProvider && connectedProfile?.bucket ? connectedProfile.id : null;
+  const bucketAccessKey = bucketProfileId && JSON.stringify([
+    bucketProfileId, connectedProfile?.provider, connectedProfile?.bucket, connectedProfile?.prefix,
+  ]);
+  const currentBucketAccess = bucketAccess?.key === bucketAccessKey ? bucketAccess : null;
+
+  useEffect(() => {
+    if (!bucketProfileId || !bucketAccessKey) return;
+    setBucketAccess(null);
+    let stale = false;
+    const timer = setTimeout(() => {
+      void checkSharedStorageBucketAccess(bucketProfileId).then(
+        (error) => { if (!stale) setBucketAccess({ key: bucketAccessKey, error }); },
+        () => {
+          if (!stale) {
+            setBucketAccess({ key: bucketAccessKey, error: "Automatic bucket access checking is unavailable in this app session." });
+          }
+        },
+      );
+    }, 0);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [bucketProfileId, bucketAccessKey]);
 
   const categorizedProviders = providers.reduce<Record<string, ProviderDefinition[]>>(
     (acc, p) => {
@@ -129,7 +184,15 @@ export function SharedStorageSettingsV2({
 
   function handleProviderSelect(provider: ProviderDefinition) {
     setSelectedProvider(provider);
-    setFormValues({});
+    const defaults: Record<string, string> = {};
+    if (!provider.isOauth) {
+      for (const { key, fieldType } of provider.fields) {
+        if (typeof fieldType === "object" && fieldType !== null && fieldType.options[0]) {
+          defaults[key] = fieldType.options[0].value;
+        }
+      }
+    }
+    setFormValues(defaults);
     setDisplayName(provider.label);
     setShowProviderPicker(false);
   }
@@ -139,20 +202,46 @@ export function SharedStorageSettingsV2({
   }
 
   async function handleConnect() {
-    if (!selectedProvider) return;
-    const effectiveBucket = (bucket || formValues["bucket"] || "").trim() || null;
-    const effectivePrefix = (prefix || formValues["prefix"] || "").trim() || null;
-    await onConnectProvider(
+    if (!selectedProvider || !canConnect) return;
+    const fields = { ...formValues };
+    const effectiveBucket = destinationName || null;
+    const effectivePrefix = fields.prefix?.trim() || null;
+    if (destinationField && effectiveBucket) fields[destinationField.key] = effectiveBucket;
+    if (effectivePrefix) fields.prefix = effectivePrefix;
+    const saved = await onConnectProvider(
       selectedProvider.provider,
-      formValues,
+      fields,
       effectiveBucket,
       effectivePrefix,
-      displayName,
+      displayName.trim(),
     );
-    setSelectedProvider(null);
-    setFormValues({});
-    setBucket(null);
-    setPrefix(null);
+    if (saved) {
+      setSelectedProvider(null);
+      setFormValues({});
+    }
+  }
+
+  async function handleDestinationAction(profile: ProfileReference) {
+    try {
+      if (profile.provider === "google_drive") {
+        await onTestConnection(profile.id, !profile.destinationReady);
+        return;
+      }
+      const target = [profile.bucket, profile.prefix].filter(Boolean).join("/");
+      const action = profile.destinationReady
+        ? translateSource("Verify backup access again")
+        : translateSource("Create or verify storage destination");
+      const message = profile.destinationReady
+        ? translateSource("No Land will send the saved credential to the selected instance to upload, verify, and remove one disposable test file. Provider charges may apply. Continue?")
+        : translateSource("No Land will send the saved credential to the selected instance. If the destination is missing and the credential allows creation, it will create it. It will upload, verify, and remove one disposable test file. Provider charges may apply. Continue?");
+      const approved = await ask(
+        [profile.displayName, target, message].filter(Boolean).join("\n\n"),
+        { title: action, kind: "warning" },
+      );
+      if (approved) await onTestConnection(profile.id, !profile.destinationReady);
+    } catch {
+      // A failed or dismissed native confirmation grants no creation request.
+    }
   }
 
   return (
@@ -205,7 +294,9 @@ All data is encrypted before upload and can only be decrypted with your reposito
             </div>
             <div className="flex items-center justify-between">
               <span className="text-sm text-gray-400">{translate("generated.920e413c7d411b61")}</span>
-              <span className="text-sm text-green-400">{translate("generated.22965568d22a14ee")}</span>
+              <span className={destinationReady ? "text-sm text-green-400" : "text-sm text-amber-300"}>
+                {destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
+              </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-sm text-gray-400">{translate("generated.13d6ff07b8a5d792")}</span>
@@ -261,16 +352,26 @@ All data is encrypted before upload and can only be decrypted with your reposito
             </div>
           )}
 
-          {testResult && (
+          {bucketProfileId && (
+            <p role="status" className="mb-4 rounded border border-[#3f476c] bg-[#0b0f23]/60 p-3 text-sm text-gray-200">
+              {!currentBucketAccess
+                ? translateSource("Checking list access from this computer…")
+                : currentBucketAccess.error
+                  ? translateSource(currentBucketAccess.error)
+                  : translateSource("List access confirmed from this computer. This does not verify backup access from an instance.")}
+            </p>
+          )}
+
+          {profileTestResult && (
             <div className={`mb-4 p-3 rounded border text-sm ${
-              testResult.error
+              profileTestResult.error
                 ? "bg-red-900/30 border-red-500/50 text-red-300"
                 : "bg-green-900/30 border-green-500/50 text-green-300"
             }`}>
-              {testResult.error || "Connection test passed successfully"}
-              {testResult.latencyMs != null && (
+              {profileTestResult.error || translateSource("Destination checks passed")}
+              {profileTestResult.latencyMs != null && (
                 <span className="ml-2 text-gray-400">
-                  ({testResult.latencyMs}{translate("generated.abe01774f0229206")}
+                  ({profileTestResult.latencyMs}{translate("generated.abe01774f0229206")}
                 </span>
               )}
             </div>
@@ -283,15 +384,18 @@ All data is encrypted before upload and can only be decrypted with your reposito
             </p>
           </div>
 
+          {!destinationReady && <p className="mb-3 text-sm text-gray-300">
+            {translateSource("Create or verify the destination before starting a backup. Google Drive verification checks the configured folder and repository subfolders directly.")}
+          </p>}
           <div className="flex gap-2 flex-wrap">
             <Button
               variant="secondary"
-              onClick={() => onTestConnection(connectedProfile.id)}
+              onClick={() => handleDestinationAction(connectedProfile)}
               disabled={busy}
               loading={busy}
               loadingText={translate("generated.6c02a28421f8ad91")}
             >
-              {translate("generated.c02977b07ec93816")}
+              {destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
             </Button>
             <Button
               variant="ghost"
@@ -392,7 +496,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
               placeholder={translate("generated.7bad6ea57de19d52")}
             />
 
-            {staticCredentialFields.map((field) => {
+            {selectedProviderFields.map((field) => {
               if (field.key === "private_key") {
                 return (
                   <label key={field.key} className="flex flex-col gap-2 text-base">
@@ -416,18 +520,17 @@ All data is encrypted before upload and can only be decrypted with your reposito
                 return (
                   <label key={field.key} className="flex flex-col gap-2 text-base">
                     <span className="font-display text-[10px] uppercase tracking-[0.14em] text-[#9ad9ff]">{translateSource(field.label)}</span>
-                    <select
-                      className="border border-[#3f476c] bg-[#0b0f23] px-3 py-2 text-[1.1rem] text-[#dff8ff] outline-none shadow-[inset_0_0_0_2px_#121731] focus:border-neon-cyan"
+                    <Dropdown
                       value={formValues[field.key] || field.fieldType.options[0]?.value || ""}
-                      onChange={(e) => handleFieldChange(field.key, e.currentTarget.value)}
+                      onValueChange={(nextValue) => handleFieldChange(field.key, nextValue)}
                       disabled={busy}
                     >
                       {field.fieldType.options.map((option) => (
-                        <option key={option.value} value={option.value}>
+                        <DropdownOption key={option.value} value={option.value}>
                           {translateSource(option.label)}
-                        </option>
+                        </DropdownOption>
                       ))}
-                    </select>
+                    </Dropdown>
                   </label>
                 );
               }
@@ -452,32 +555,39 @@ All data is encrypted before upload and can only be decrypted with your reposito
                   onChange={(e) => handleFieldChange(field.key, e.currentTarget.value)}
                   placeholder={field.placeholder ? translateSource(field.placeholder) : ""}
                   type={typeof field.fieldType === "string" && field.fieldType === "password" ? "password" : "text"}
+                  required={field.required}
+                  error={field.key === destinationField?.key ? destinationError : field.key === "prefix" ? prefixError : undefined}
                   disabled={busy}
                 />
               );
             })}
 
-            {!hasDedicatedBucketField && (
-              <InputField
-                label={translate("generated.ebb53106f5eb44b5")}
-                value={bucket || ""}
-                onChange={(e) => setBucket(e.currentTarget.value || null)}
-                placeholder={translate("generated.800f2e137fa1c022")}
-              />
-            )}
-            {!hasDedicatedPrefixField && (
+            {showFallbackPrefix && (
               <InputField
                 label={translate("generated.9eb94e768d3f763e")}
-                value={prefix || ""}
-                onChange={(e) => setPrefix(e.currentTarget.value || null)}
+                value={formValues.prefix || ""}
+                onChange={(e) => handleFieldChange("prefix", e.currentTarget.value)}
                 placeholder={translate("generated.d00182a96d461ba3")}
+                error={prefixError}
+                disabled={busy}
               />
             )}
 
+            {missingFields.length > 0 && (
+              <p className="text-sm text-gray-400">
+                {translateSource("Required fields:")} {missingFields.map((field) => translateSource(field.label)).join(", ")}
+              </p>
+            )}
+            {destinationField && (
+              <p className="text-sm text-gray-400">
+                {translateSource("After you connect, No Land checks list access from this computer without writing to storage.")}
+              </p>
+            )}
+            {storeError && <p role="alert" className="text-sm text-red-300">{storeError}</p>}
             <Button
               variant="primary"
               onClick={handleConnect}
-              disabled={busy || displayName.trim().length < 2}
+              disabled={!canConnect}
               loading={busy}
               loadingText={translate("generated.5f04ae9ed6a865bb")}
             >
@@ -538,18 +648,17 @@ All data is encrypted before upload and can only be decrypted with your reposito
                   return (
                     <label key={field.key} className="flex flex-col gap-2 text-base">
                       <span className="font-display text-[10px] uppercase tracking-[0.14em] text-[#9ad9ff]">{translateSource(field.label)}</span>
-                      <select
-                        className="border border-[#3f476c] bg-[#0b0f23] px-3 py-2 text-[1.1rem] text-[#dff8ff] outline-none shadow-[inset_0_0_0_2px_#121731] focus:border-neon-cyan"
+                      <Dropdown
                         value={formValues[field.key] || field.fieldType.options[0]?.value || ""}
-                        onChange={(e) => handleFieldChange(field.key, e.currentTarget.value)}
+                        onValueChange={(nextValue) => handleFieldChange(field.key, nextValue)}
                         disabled={busy}
                       >
                         {field.fieldType.options.map((option) => (
-                          <option key={option.value} value={option.value}>
+                          <DropdownOption key={option.value} value={option.value}>
                             {translateSource(option.label)}
-                          </option>
+                          </DropdownOption>
                         ))}
-                      </select>
+                      </Dropdown>
                       {field.helpText && <span className="text-xs text-gray-400">{translateSource(field.helpText)}</span>}
                     </label>
                   );

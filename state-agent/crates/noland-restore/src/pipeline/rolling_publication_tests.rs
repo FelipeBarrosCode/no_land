@@ -154,6 +154,16 @@ fn ready_subset_publishes_and_refills_workers_before_a_slow_peer_finishes() {
     transaction.commit().unwrap();
     assert_eq!(report.restore.published_entries, payloads.len());
     assert_eq!(report.io.file_syncs, payloads.len() as u64);
+    assert_eq!(
+        report.io.file_sync_latency_buckets.iter().sum::<u64>(),
+        report.io.file_syncs
+    );
+    assert!(report.io.file_sync_syscall_us <= report.io.file_sync_us);
+    assert!(report.io.file_sync_max_us <= report.io.file_sync_syscall_us);
+    assert_eq!(
+        report.io.publication_wait_us,
+        report.io.publication_capacity_wait_us + report.io.publication_drain_wait_us
+    );
     let total_bytes = payloads.iter().map(|bytes| bytes.len() as u64).sum::<u64>();
     assert_eq!(final_bytes, (total_bytes, total_bytes, total_bytes));
     assert!(report.io.peak_unpublished_files <= MAX_UNPUBLISHED_FILES as u64);
@@ -164,6 +174,80 @@ fn ready_subset_publishes_and_refills_workers_before_a_slow_peer_finishes() {
         assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, 0o640);
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Explicit filesystem experiment, not a timing assertion in normal CI.
+/// Uses fresh isolated fixtures and checks every published file after each run.
+#[test]
+#[ignore = "writes isolated fsync benchmark fixtures; run explicitly on target storage"]
+fn durability_worker_benchmark() {
+    for round in 0..3 {
+        // Alternate order to reduce warm-up/order bias.
+        for (workers, sync_workers) in if round % 2 == 0 {
+            [(5, 0), (7, 0), (5, 7)]
+        } else {
+            [(5, 7), (7, 0), (5, 0)]
+        } {
+            let root = test_dir("durability-benchmark");
+            let payloads = (0..4096u64)
+                .map(|index| {
+                    let mut bytes = vec![b'x'; 4096];
+                    bytes[..8].copy_from_slice(&index.to_le_bytes());
+                    bytes
+                })
+                .collect::<Vec<_>>();
+            let plan = test_plan(
+                &root,
+                test_manifest(
+                    payloads
+                        .iter()
+                        .enumerate()
+                        .map(|(index, bytes)| file(&format!("game/{index}"), bytes))
+                        .collect(),
+                ),
+            );
+            let roots = LogicalRootMap::from_home(root.join("home"));
+            let mut transaction = RestoreTransaction::new(&plan, &roots, None);
+            let started = Instant::now();
+            let mut pipeline = Pipeline::with_verification_factory(
+                &mut transaction,
+                workers,
+                PipelineIoMetrics {
+                    overlap_file_syncs: true,
+                    ..Default::default()
+                },
+                |workers, _| {
+                    if sync_workers == 0 {
+                        VerificationPool::new(workers)
+                    } else {
+                        VerificationPool::new_staged(workers, sync_workers)
+                    }
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+            for payload in &payloads {
+                pipeline
+                    .consume(&noland_cas::blake3_hex(payload), payload)
+                    .unwrap();
+            }
+            let report = pipeline.finish().unwrap();
+            transaction.commit().unwrap();
+            println!(
+                "DURABILITY_BENCH {}",
+                serde_json::json!({
+                "round": round, "workers": workers, "sync_workers": sync_workers, "files": payloads.len(),
+                    "elapsed_ms": started.elapsed().as_millis(), "io": report.io
+                })
+            );
+            for (index, payload) in payloads.iter().enumerate() {
+                let path = root.join("home/.local/share/game").join(index.to_string());
+                assert_eq!(fs::read(&path).unwrap(), *payload);
+                assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -531,7 +615,18 @@ fn a_file_changed_while_its_sync_is_paused_cannot_publish() {
             .wait_for_paused_syncs(1, Duration::from_secs(5)));
         let partial = destination_partial_path(&destination, plan.restore_id).unwrap();
         match mutation {
-            "contents" => fs::write(&partial, b"edit").unwrap(),
+            "contents" => {
+                fs::write(&partial, b"edit").unwrap();
+                // Linux may assign both same-size writes the same coarse clock
+                // tick. This test exercises rejection of a changed identity,
+                // not a filesystem guarantee of unique timestamps per write.
+                fs::File::options()
+                    .write(true)
+                    .open(&partial)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                    .unwrap();
+            }
             "mode" => fs::set_permissions(&partial, fs::Permissions::from_mode(0o644)).unwrap(),
             "inode" => {
                 fs::rename(&partial, root.join("old-partial")).unwrap();

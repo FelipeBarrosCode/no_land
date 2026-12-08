@@ -1,3 +1,4 @@
+use noland_network_contracts::runtime_qualification::ExecutionBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::IpAddr;
@@ -213,6 +214,8 @@ pub struct VastInstance {
     pub network_probe_listen_port: u16,
     #[serde(default)]
     pub network_probe_host_ip: String,
+    #[serde(default)]
+    pub(crate) docker_relay_udp_port: Option<u16>,
     pub ssh_command: String,
     pub public_ip: String,
     pub gpu_name: String,
@@ -224,6 +227,8 @@ pub struct VastInstance {
     pub storage_hourly_price: f64,
     #[serde(default)]
     pub image_runtype: String,
+    #[serde(default)]
+    pub vm: Option<bool>,
     #[serde(default)]
     pub hosting_type: String,
 }
@@ -249,15 +254,13 @@ impl VastInstance {
             .unwrap_or_default()
             .to_string();
 
-        let ssh_host = field_as_str(value, &["ssh_host", "sshHostname", "ssh_hostname"])
-            .filter(|host| !host.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| public_ip.clone());
-
-        let ssh_port = field_as_u64(value, &["ssh_port", "sshPort"])
-            .map(|port| port as u16)
-            .filter(|port| *port > 0)
-            .unwrap_or_else(|| extract_ssh_port_from_ports(value));
+        let proxy_host = field_as_str(value, &["ssh_host", "sshHostname", "ssh_hostname"])
+            .filter(|host| !host.trim().is_empty());
+        let proxy_port = field_as_u64(value, &["ssh_port", "sshPort"])
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0);
+        let ssh_host = proxy_host.unwrap_or(&public_ip).to_string();
+        let ssh_port = proxy_port.unwrap_or_else(|| extract_ssh_port_from_ports(value));
         let (wireguard_listen_port, wireguard_port, wireguard_host_ip) =
             extract_wireguard_mapping_from_ports(value);
         let network_probe_listen_port = default_network_probe_listen_port();
@@ -295,7 +298,7 @@ impl VastInstance {
             })
             .unwrap_or_default();
 
-        Some(Self {
+        let mut instance = Self {
             id,
             machine_id: value
                 .get("machine_id")
@@ -315,6 +318,7 @@ impl VastInstance {
             network_probe_port,
             network_probe_listen_port,
             network_probe_host_ip,
+            docker_relay_udp_port: None,
             ssh_command,
             public_ip,
             gpu_name: value
@@ -327,8 +331,22 @@ impl VastInstance {
             compute_hourly_price: compute_hourly_price(value),
             storage_hourly_price: storage_hourly_price(value),
             image_runtype,
+            vm: value.get("vm").and_then(Value::as_bool),
             hosting_type,
-        })
+        };
+        if instance.execution_backend() == Some(ExecutionBackend::Docker) {
+            instance.docker_relay_udp_port = docker_relay_udp_port(value, &instance.public_ip);
+            (instance.ssh_host, instance.ssh_port) = docker_ssh_endpoint(
+                value,
+                &instance.public_ip,
+                &instance.image_runtype,
+                proxy_host,
+                proxy_port,
+            )
+            .map(|(host, port)| (host.to_string(), port))
+            .unwrap_or_default();
+        }
+        Some(instance)
     }
 
     pub fn ssh_ready(&self) -> bool {
@@ -358,9 +376,24 @@ impl VastInstance {
         self.status.trim().eq_ignore_ascii_case("inactive")
     }
 
-    pub fn is_vm_runtime(&self) -> bool {
-        let runtime = self.image_runtype.trim().to_ascii_lowercase();
-        runtime == "vm" || runtime == "kvm" || runtime == "qemu"
+    pub fn has_runtime_metadata(&self) -> bool {
+        self.vm.is_some() || !self.image_runtype.trim().is_empty()
+    }
+
+    pub fn execution_backend(&self) -> Option<ExecutionBackend> {
+        use ExecutionBackend::{Docker, Kvm};
+        let runtime = match self.image_runtype.trim().to_ascii_lowercase().as_str() {
+            "vm" | "kvm" | "qemu" => Some(Kvm),
+            "docker" | "jupyter" | "jupyter_direct" | "jupyter_proxy" | "ssh" | "ssh_direct"
+            | "ssh_proxy" | "args" | "entrypoint" => Some(Docker),
+            _ => None,
+        };
+        match (runtime, self.vm) {
+            (Some(Kvm), Some(false)) | (Some(Docker), Some(true)) => None,
+            (Some(backend), _) => Some(backend),
+            (None, Some(vm)) => Some(if vm { Kvm } else { Docker }),
+            _ => None,
+        }
     }
 
     pub fn wireguard_endpoint_host(&self) -> String {
@@ -385,6 +418,71 @@ impl VastInstance {
         }
         self.wireguard_endpoint_host()
     }
+}
+
+fn docker_relay_udp_port(value: &Value, public_ip: &str) -> Option<u16> {
+    use noland_network_contracts::docker_stream::DOCKER_RELAY_UDP_PORT;
+
+    if public_ip.parse::<IpAddr>().is_err() || !is_routable_host_ip(public_ip) {
+        return None;
+    }
+    let key = format!("{DOCKER_RELAY_UDP_PORT}/udp");
+    let mapping = value.get("ports")?.get(key)?;
+    let entries = match mapping {
+        Value::Array(entries) => entries.as_slice(),
+        Value::Object(_) => std::slice::from_ref(mapping),
+        _ => return None,
+    };
+    let host_port = |entry| {
+        field_as_u64(entry, &["HostPort"])
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+    };
+    let port = host_port(entries.first()?)?;
+    // Vast can report IPv4 and IPv6 bindings for the same public port.
+    entries
+        .iter()
+        .all(|entry| host_port(entry) == Some(port))
+        .then_some(port)
+}
+
+fn docker_ssh_endpoint<'a>(
+    value: &Value,
+    public_ip: &'a str,
+    runtype: &str,
+    proxy_host: Option<&'a str>,
+    proxy_port: Option<u16>,
+) -> Option<(&'a str, u16)> {
+    // Match Vast CLI ssh-url: an explicit container SSH mapping takes precedence.
+    if public_ip.parse::<IpAddr>().is_ok() && is_routable_host_ip(public_ip) {
+        let direct_port = value.pointer("/ports/22~1tcp").and_then(|mapping| {
+            let entry = if mapping.is_array() {
+                mapping.get(0)?
+            } else {
+                mapping
+            };
+            field_as_u64(entry, &["HostPort"])
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+        });
+        if let Some(port) = direct_port {
+            return Some((public_ip, port));
+        }
+    }
+
+    let (host, port) = (proxy_host?, proxy_port?);
+    if matches!(
+        runtype.trim().to_ascii_lowercase().as_str(),
+        "jupyter" | "jupyter_proxy" | "jupyter_direct"
+    ) {
+        // For Jupyter runtimes Vast's CLI uses the next port for SSH, not a retry.
+        let proxy_number = host.strip_prefix("ssh")?.strip_suffix(".vast.ai")?;
+        if proxy_number.is_empty() || !proxy_number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, port.checked_add(1)?));
+    }
+    Some((host, port))
 }
 
 fn is_routable_host_ip(host: &str) -> bool {
@@ -1011,6 +1109,60 @@ pub fn region_to_code(full_name: &str) -> String {
 mod tests {
     use super::{VastInstance, VastOffer};
     use serde_json::json;
+
+    #[test]
+    fn docker_relay_needs_one_explicit_udp_mapping_and_public_address() {
+        let mut row = json!({"id": 123, "image_runtype": "jupyter", "public_ipaddr": "177.74.253.144",
+            "ports": {"6240/tcp": [{"HostPort": "50025"}], "51820/udp": [{"HostPort": "50026"}]}});
+        let port =
+            |row: &serde_json::Value| VastInstance::from_value(row).unwrap().docker_relay_udp_port;
+        assert_eq!(port(&row), None);
+        row["ports"]["6240/udp"] = json!([{"HostPort": "50024"}]);
+        assert_eq!(port(&row), Some(50024));
+        row["public_ipaddr"] = json!("127.0.0.1");
+        assert_eq!(port(&row), None);
+        row["public_ipaddr"] = json!("177.74.253.144");
+        row["ports"]["6240/udp"] = json!([{"HostPort": "65536"}]);
+        assert_eq!(port(&row), None);
+        row["ports"]["6240/udp"] =
+            json!([{"HostIp":"0.0.0.0", "HostPort": 41622}, {"HostIp":"::", "HostPort": "41622"}]);
+        assert_eq!(port(&row), Some(41622));
+        row["ports"]["6240/udp"] = json!([{"HostPort": 41622}, {}]);
+        assert_eq!(port(&row), None);
+        row["ports"]["6240/udp"] = json!([{"HostPort": 50024}, {"HostPort": 50025}]);
+        assert_eq!(port(&row), None);
+        row["ports"]["6240/udp"] = json!([{"HostPort": "50024"}]);
+        row["image_runtype"] = json!("vm");
+        assert_eq!(port(&row), None);
+    }
+
+    #[test]
+    fn docker_jupyter_uses_vast_ssh_proxy_port_and_prefers_direct_mapping() {
+        let mut row = json!({
+            "id": 123, "image_runtype": "jupyter", "ssh_host": "ssh8.vast.ai",
+            "ssh_port": 20598, "public_ipaddr": "177.74.253.144",
+            "ports": {"5900/tcp": [{"HostPort": "50058"}]},
+        });
+        let endpoint = |row: &serde_json::Value| {
+            let rental = VastInstance::from_value(row).unwrap();
+            (rental.ssh_host, rental.ssh_port)
+        };
+        assert_eq!(endpoint(&row), ("ssh8.vast.ai".into(), 20599));
+        row["ports"]["22/tcp"] = json!([{"HostPort": "50023"}]);
+        assert_eq!(endpoint(&row), ("177.74.253.144".into(), 50023));
+        row["ports"]["22/tcp"] = json!([{"HostPort": "65536"}]);
+        assert_eq!(endpoint(&row), ("ssh8.vast.ai".into(), 20599));
+        row["ssh_port"] = json!(65535);
+        assert_eq!(endpoint(&row), (String::new(), 0));
+        row["ssh_port"] = json!(20598);
+        row["ssh_host"] = json!("ssh8.vast.ai.example");
+        assert_eq!(endpoint(&row), (String::new(), 0));
+        row["ssh_host"] = json!("ssh8.vast.ai");
+        for runtype in ["ssh", "vm"] {
+            row["image_runtype"] = json!(runtype);
+            assert_eq!(endpoint(&row), ("ssh8.vast.ai".into(), 20598));
+        }
+    }
 
     #[test]
     fn physical_machine_identity_is_lossless_and_never_an_offer_host_or_hosting_alias() {

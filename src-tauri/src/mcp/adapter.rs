@@ -138,10 +138,12 @@ impl Backend for DesktopBackend {
         if tool == "instance_create" {
             let state = self.context.load_state().await;
             let cache = self.context.offer_cache.read().await;
-            let offer = cache
+            let mut matches = cache
                 .iter()
-                .find(|o| Some(o.id) == args["offer_id"].as_u64())
-                .ok_or("Search offers again before renting")?;
+                .filter(|offer| Some(offer.id) == args["offer_id"].as_u64());
+            let offer = matches.next().filter(|_| matches.next().is_none()).ok_or(
+                "Search offers again before renting; the offer ID must identify one candidate",
+            )?;
             if crate::services::app_context::rental_fingerprint(offer, &state)
                 != text(args, "offer_fingerprint")?
             {
@@ -216,6 +218,7 @@ impl Backend for DesktopBackend {
         // is running. The cache is memory-only, like the existing secure store.
         let _ = self.sanitize(Value::Null).await;
         let app = &self.app;
+        use crate::services::instance_lifecycle::{ActionAccess, InstanceLifecycleService};
         let _action = if matches!(
             tool,
             "ssh_exec"
@@ -234,10 +237,17 @@ impl Backend for DesktopBackend {
         ) || (tool == "instance_power" && args["action"] == "start")
         {
             Some(
-                crate::services::instance_lifecycle::InstanceLifecycleService::begin_action(
+                InstanceLifecycleService::begin_compatible_action(
                     &self.context,
                     id(&args)?,
                     tool,
+                    if remote::workspace_transfer(tool, &args) {
+                        ActionAccess::WorkspaceTransfer
+                    } else if matches!(tool, "files_upload" | "files_download") {
+                        ActionAccess::FileTransfer
+                    } else {
+                        ActionAccess::Exclusive
+                    },
                 )
                 .await
                 .map_err(|e| e.to_string())?,
@@ -326,6 +336,7 @@ impl Backend for DesktopBackend {
                     .await
                     .map_err(|e| e.details.unwrap_or(e.message))?;
                 Ok(json!(offers
+                    .offers
                     .iter()
                     .map(|offer| {
                         let mut value = json!(offer);
@@ -344,11 +355,10 @@ impl Backend for DesktopBackend {
                 let offer = args["offer_id"].as_u64().ok_or("offer_id required")?;
                 let gb = args["storage_gb"].as_u64().ok_or("storage_gb required")? as u32;
                 let cache = self.context.offer_cache.read().await;
-                let candidate = cache
-                    .iter()
-                    .find(|o| o.id == offer)
+                let mut matches = cache.iter().filter(|candidate| candidate.id == offer);
+                let candidate = matches.next().filter(|_| matches.next().is_none())
                     .cloned()
-                    .ok_or("Search offers again before renting")?;
+                    .ok_or("Search offers again before renting; the offer ID must identify one candidate")?;
                 drop(cache);
                 OrchestrationService::start_approved_rental(
                     app.clone(),
@@ -401,7 +411,8 @@ impl Backend for DesktopBackend {
                 )
             }
             "instance_destroy" => pack(
-                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?).await,
+                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?)
+                    .await,
             ),
             "instance_power" => {
                 if text(&args, "action")? == "stop" {

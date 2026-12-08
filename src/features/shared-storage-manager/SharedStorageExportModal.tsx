@@ -1,4 +1,4 @@
-import { translate } from "../../lib/i18n";
+import { translate, translateSource } from "../../lib/i18n";
 import { useEffect, useMemo, useState } from "react";
 import { BlockingLoaderOverlay, type BlockingActionState } from "../../components/ui/BlockingLoaderOverlay";
 import { Button } from "../../components/ui/Button";
@@ -20,6 +20,7 @@ interface Props {
     selectedPaths: string[],
   ) => Promise<void>;
   onRefreshIndexing?: (instanceId: number) => Promise<void>;
+  syncBeforeUpload?: boolean;
 }
 
 function buildChildrenMap(entries: SharedStorageObjectEntry[]) {
@@ -45,7 +46,8 @@ export function SharedStorageExportModal({
   instanceId,
   onClose,
   onConfirmExport,
-  onRefreshIndexing
+  onRefreshIndexing,
+  syncBeforeUpload = false,
 }: Props) {
   const browse = useStorageBrowse(open, instanceId, "remote_pc");
   const entries = browse.entries;
@@ -60,7 +62,7 @@ export function SharedStorageExportModal({
 
   useEffect(() => {
     if (browse.snapshot?.freshness === "fresh") {
-      const available = new Set(entries.map(entry => entry.path));
+      const available = new Set(entries.filter(entry => !entry.uploadUnavailableReason).map(entry => entry.path));
       setSelectedPaths(paths => paths.filter(path => available.has(path)));
     }
   }, [browse.snapshot, entries]);
@@ -92,8 +94,14 @@ export function SharedStorageExportModal({
           ) : (
             <span className="w-5 text-[#7ab6ff]">•</span>
           )}
-          <input type="checkbox" checked={isChecked} onChange={() => toggleSelected(entry.path)} className="h-4 w-4" />
-          <span className="truncate text-[1.15rem] text-[#d7e8ff]">{entry.name}{entry.isDir ? "/" : ""}</span>
+          <input type="checkbox" checked={isChecked} disabled={Boolean(entry.uploadUnavailableReason)}
+            aria-label={entry.name} onChange={() => toggleSelected(entry.path)} className="h-4 w-4" />
+          <span className="min-w-0 text-[1.15rem] text-[#d7e8ff]">
+            <span className="block truncate">{entry.name}{entry.isDir ? "/" : ""}</span>
+            {entry.uploadUnavailableReason && <span className="block text-xs text-[#b4c8de]">
+              {translateSource("Discovered — not ready to upload")}: {entry.uploadUnavailableReason}
+            </span>}
+          </span>
         </div>
         {entry.isDir && isExpanded && children.map((child) => renderNode(child, depth + 1))}
       </div>
@@ -108,6 +116,9 @@ export function SharedStorageExportModal({
           <div>
             <h2 className="font-display text-base text-white">{translate("storage.games.upload")}</h2>
             <p className="text-[1.2rem] text-[#b4c8de]">{translate("storage.backup.select")}</p>
+            {syncBeforeUpload && <p className="text-sm text-[#b4c8de]">
+              {translateSource("Each selected app is rescanned and synchronized before its encrypted upload.")}
+            </p>}
           </div>
           <Button variant="ghost" onClick={onClose} disabled={busy || loading}>{translate("generated.7d9eb7acb13e2462")}</Button>
         </div>
@@ -129,9 +140,9 @@ export function SharedStorageExportModal({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <StorageDeleteAction instanceId={instanceId} target="remote_pc" selectedPaths={selectedPaths}
-              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error} onBusyChange={setLoading} onStarted={onClose} />
-            {onRefreshIndexing && (
+            {!syncBeforeUpload && <StorageDeleteAction instanceId={instanceId} target="remote_pc" selectedPaths={selectedPaths}
+              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error} onBusyChange={setLoading} onStarted={onClose} />}
+            {(onRefreshIndexing || syncBeforeUpload) && (
               <Button
                 variant="ghost"
                 disabled={busy || loading || browse.preparingHelper || browse.refreshing}
@@ -147,7 +158,7 @@ export function SharedStorageExportModal({
                       startedAt: Date.now()
                     });
                     try {
-                      await onRefreshIndexing(instanceId);
+                      if (!syncBeforeUpload) await onRefreshIndexing?.(instanceId);
                       browse.reload();
                       setSelectedPaths([]);
                     } finally {

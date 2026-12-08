@@ -963,6 +963,11 @@ unsigned int LiTestClientConnectivity(const char* testServer, unsigned short ref
 // In order to safely use these functions, you must set CAPABILITY_PULL_RENDERER on the video decoder.
 typedef void* VIDEO_FRAME_HANDLE;
 bool LiWaitForNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit);
+// NoLand extension for suspension-aware pull renderers. Allows dequeue/discard
+// before an IDR has been acknowledged; the caller MUST gate decoder submission
+// on an IDR and complete every dequeued frame (including discarded frames).
+// Unlike the playback API, this does not assert prior IDR acknowledgement.
+bool LiWaitForNextVideoFrameForProcessing(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit);
 bool LiPollNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit);
 bool LiPeekNextVideoFrame(PDECODE_UNIT* decodeUnit);
 void LiWakeWaitForVideoFrame(void);

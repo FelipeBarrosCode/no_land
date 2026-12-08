@@ -11,7 +11,7 @@ import type {
   LifecycleAgentStatus,
   ManualLocationInput,
   MoonlightPreferences,
-  OfferCandidate,
+  OfferSearchPage,
   OnboardingPayload,
   PlatformCredentialsUpdate,
   PersistedAppState,
@@ -45,6 +45,7 @@ import type {
   MicrophoneDevice,
   MoonlightPairingSessionResponse,
   MoonlightHostLatencyPreferencesResponse,
+  MoonlightDecoderSelectionSupport,
   NolandLatencyConfig,
   EmbeddedMoonlightInstanceStatus,
   PostWireGuardSetupState,
@@ -170,8 +171,8 @@ export async function setOsLocation(
 export async function searchOffers(
   page = 1,
   pageSize = 24,
-): Promise<OfferCandidate[]> {
-  return invokeSafe<OfferCandidate[]>("search_offers", { page, pageSize });
+): Promise<OfferSearchPage> {
+  return invokeSafe<OfferSearchPage>("search_offers", { page, pageSize });
 }
 
 export async function listAvailableOfferCountries(): Promise<
@@ -181,10 +182,10 @@ export async function listAvailableOfferCountries(): Promise<
 }
 
 export async function selectOffer(
-  offerId: number,
+  candidateKey: string,
   storageGb: number,
 ): Promise<PersistedAppState> {
-  return invokeSafe<PersistedAppState>("select_offer", { offerId, storageGb });
+  return invokeSafe<PersistedAppState>("select_offer", { candidateKey, storageGb });
 }
 
 export async function startPlayFlow(): Promise<void> {
@@ -282,12 +283,56 @@ export async function instanceRuntimeAction(instanceId: number, action: string, 
   return invokeSafe<unknown>("instance_runtime_action", { instanceId, action, file, appId, artifactSha256 });
 }
 
+const catalogReads = new Map<string, {
+  registration: Promise<void>;
+  result: Promise<LaunchLibraryResponse>;
+  cancel: () => void;
+}>();
+const MAX_CATALOG_READS = 128;
+
 export async function getInstanceLaunchLibrary(
   instanceId: number,
+  requestId?: string,
 ): Promise<LaunchLibraryResponse> {
-  return invokeSafe<LaunchLibraryResponse>("get_instance_launch_library", {
-    instanceId,
+  if (!requestId) {
+    return invokeSafe<LaunchLibraryResponse>("get_instance_launch_library", { instanceId });
+  }
+  if (catalogReads.has(requestId) || catalogReads.size >= MAX_CATALOG_READS) {
+    throw new Error("Too many or duplicate catalog requests.");
+  }
+  let cancelled = false;
+  const registration = invokeSafe<void>("register_instance_launch_library_read", { requestId });
+  const result = registration.then(() => {
+    if (cancelled) throw new Error("Catalog request cancelled.");
+    return invokeSafe<LaunchLibraryResponse>(
+      "get_instance_launch_library_for_request", { instanceId, requestId },
+    );
   });
+  const request = { registration, result, cancel: () => { cancelled = true; } };
+  catalogReads.set(requestId, request);
+  try {
+    return await result;
+  } finally {
+    if (catalogReads.get(requestId) === request) {
+      catalogReads.delete(requestId);
+    }
+  }
+}
+
+export async function cancelInstanceLaunchLibraryRead(requestId: string): Promise<void> {
+  const request = catalogReads.get(requestId);
+  if (!request) return;
+  request.cancel();
+  // Never let cancel overtake registration. An early cancel skips the read;
+  // after dispatch, native claim and cancel are serialized against the same ID.
+  try {
+    await request.registration;
+    await invokeSafe<void>("cancel_instance_launch_library_read", { requestId });
+  } finally {
+    // Even if cancellation IPC fails, wait for the bounded read's cleanup before
+    // a superseding read competes for its worker slot.
+    await request.result.then(() => undefined, () => undefined);
+  }
 }
 
 export async function launchInstanceSoftware(
@@ -297,6 +342,17 @@ export async function launchInstanceSoftware(
   return invokeSafe<LaunchSoftwareJob>("launch_instance_software", {
     instanceId,
     appId,
+  });
+}
+
+export function restoreInstanceSoftware(
+  instanceId: number,
+  appId: string,
+  bundleId: string,
+  profileId: string,
+): Promise<LaunchSoftwareJob> {
+  return invokeSafe<LaunchSoftwareJob>("restore_instance_software", {
+    instanceId, appId, bundleId, profileId,
   });
 }
 
@@ -468,6 +524,10 @@ export async function updateServerPreferences(
   return invokeSafe<PersistedAppState>("update_server_preferences", {
     payload,
   });
+}
+
+export async function moonlightGetDecoderSelectionSupport(): Promise<MoonlightDecoderSelectionSupport> {
+  return invokeSafe<MoonlightDecoderSelectionSupport>("moonlight_get_decoder_selection_support");
 }
 
 export async function updateMoonlightPreferences(
@@ -677,7 +737,7 @@ export async function moonlightGetHostLatencyPreferences(
 
 export async function moonlightUpdateHostLatencyPreferences(
   hostId: string,
-  latency: NolandLatencyConfig,
+  latency: Partial<NolandLatencyConfig>,
 ): Promise<MoonlightHostLatencyPreferencesResponse> {
   return invokeSafe<MoonlightHostLatencyPreferencesResponse>(
     "moonlight_update_host_latency_preferences",
@@ -751,11 +811,18 @@ export async function saveStaticProviderCredentials(
   });
 }
 
+// Use a distinct invoke: an older desktop binary must not fall back to a write-capable probe.
+export async function checkSharedStorageBucketAccess(profileId: string): Promise<string | null> {
+  return invokeSafe<string | null>("check_shared_storage_bucket_access", { profileId });
+}
+
 export async function testSharedStorageConnection(
   profileId: string,
+  prepareDestination = false,
 ): Promise<SharedStorageTestResult> {
   return invokeSafe<SharedStorageTestResult>("test_shared_storage_connection", {
     profileId,
+    prepareDestination,
   });
 }
 

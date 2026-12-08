@@ -512,6 +512,7 @@ mod tests {
     fn rows(name: &str) -> Vec<SharedStorageObjectEntry> {
         vec![SharedStorageObjectEntry {
             path: format!("/apps/{name}"),
+            upload_unavailable_reason: None,
             name: name.into(),
             parent_path: "/apps".into(),
             is_dir: true,

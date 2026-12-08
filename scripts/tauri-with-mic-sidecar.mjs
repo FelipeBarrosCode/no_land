@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, w
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { prepareRemoteAgentResources } from './remote-agent-artifacts.mjs';
 import { devResourceConfig } from './dev-resource-config.mjs';
 import { codesignRetryEnv } from './apple-codesign-retry.mjs';
@@ -73,6 +74,23 @@ nativeEnv = buildNativeEnv(target);
 const tauriEnv = {
   ...nativeEnv,
 };
+for (const arch of ['x86_64', 'aarch64']) {
+  const directory = join(repoRoot, 'streaming-images', 'vast-docker', 'bundled', `linux-${arch}`);
+  const manifest = join(directory, 'SHA256SUMS');
+  const required = mode === 'build' && (process.env.CI || process.env.NOLAND_REQUIRE_SIGNED_RELEASE === '1');
+  if (!required && !existsSync(manifest)) continue;
+  const files = ['noland-sunshine-x11-fixed.deb', 'noland-docker-relay-diagnostics', 'proot', 'noland-runtime', 'proot-audit'];
+  const lines = readFileSync(manifest, 'utf8').trim().split(/\r?\n/);
+  if (lines.length !== files.length || !files.every((file) => {
+    const matches = lines.filter((line) => line.slice(66) === file);
+    if (matches.length !== 1 || !/^[a-f0-9]{64}  /.test(matches[0])) return false;
+    const path = join(directory, file);
+    return existsSync(path) && createHash('sha256').update(readFileSync(path)).digest('hex') === matches[0].slice(0, 64);
+  })) {
+    throw new Error(`Incomplete provisioning artifacts for Linux ${arch}: ${directory}`);
+  }
+  tauriEnv[`NOLAND_DOCKER_${arch.toUpperCase()}_CHECKSUMS`] = lines.join(';');
+}
 
 
 

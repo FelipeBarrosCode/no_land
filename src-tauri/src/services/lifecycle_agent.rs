@@ -412,7 +412,8 @@ install -o root -g root -m 0600 {remote_upload} {root_installer}
 rm -f {remote_upload}
 printf '%s  %s\n' {installer_sha256} {root_installer} | sha256sum -c -
 chmod 0700 {root_installer}
-{root_installer} {target_user} {version} {revision} {root_staging}"#,
+NOLAND_REQUIRE_PREBUILT={require_prebuilt} {root_installer} {target_user} {version} {revision} {root_staging}"#,
+        require_prebuilt = u8::from(!cfg!(debug_assertions)),
         root_staging = shell_single_quote(&root_staging),
         remote_upload = shell_single_quote(&remote_upload),
         root_installer = shell_single_quote(&root_installer),
@@ -498,6 +499,7 @@ async fn prepare_capability(
     let active = SharedStorageManager::resolve_active_profile(context)
         .await
         .map_err(|_| AppError::Provisioning("Could not resolve lifecycle storage access".into()))?;
+    active.require_destination_ready()?;
     let profile_id = active.profile.id.clone();
     let mut repository_key = shared_profile_manager()
         .retrieve_repository_key(context, &active.profile)

@@ -15,10 +15,13 @@ import { AutoShutdownSettings } from "./AutoShutdownSettings";
 import { NotificationSettings } from "./NotificationSettings";
 import { McpSettings } from "./McpSettings";
 import { RemoteDesktopPasswordSettings } from "./RemoteDesktopPasswordSettings";
+import { DockerSunshineSettings } from "./DockerSunshineSettings";
 import { LOCALE_OPTIONS, translateSource, useLocalization, type LocalePreference, translate } from "../../lib/i18n";
 import { BudgetSettings } from "../spend/BudgetSettings";
 import {
+  getAppState,
   getInstanceConnectionStatus,
+  moonlightGetDecoderSelectionSupport,
   repairInstanceConnection,
   setInstanceConnectionPreference,
 } from "../../lib/backend";
@@ -44,6 +47,7 @@ import {
   VAST_BILLING_URL,
   VAST_LOGIN_URL,
 } from "../../lib/constants";
+import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 
 type SettingsSection =
   | "profile"
@@ -91,8 +95,8 @@ interface Props {
     bucket: string | null,
     prefix: string | null,
     displayName: string,
-  ) => Promise<void>;
-  onTestStorageConnection: (profileId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  onTestStorageConnection: (profileId: string, prepareDestination?: boolean) => Promise<void>;
   onLoadSharedStorageProfiles: () => Promise<void>;
   onSetActiveStorageProfile: (profileId: string) => Promise<void>;
   onDisconnectStorageProfile: (profileId: string) => Promise<void>;
@@ -156,7 +160,7 @@ const binaryOptions: SelectOption[] = [
 
 const hostAudioOptions: SelectOption[] = [
   { value: "0", label: "Play locally" },
-  { value: "1", label: "Play on cloud machine" },
+  { value: "1", label: "Also play on cloud machine" },
 ];
 
 const codecOptions: SelectOption[] = [
@@ -164,12 +168,6 @@ const codecOptions: SelectOption[] = [
   { value: "1", label: "Force H.264" },
   { value: "2", label: "Force HEVC (H.265)" },
   { value: "3", label: "Force AV1" },
-];
-
-const decoderOptions: SelectOption[] = [
-  { value: "0", label: "Automatic" },
-  { value: "1", label: "Force software decode" },
-  { value: "2", label: "Force hardware decode" },
 ];
 
 function SettingsSubsection({
@@ -203,28 +201,30 @@ function SelectField({
   value,
   options,
   onChange,
+  disabled,
 }: {
   label: string;
   value: string;
   options: SelectOption[];
   onChange: (value: string) => void;
+  disabled?: boolean;
 }) {
   return (
     <label className="flex flex-col gap-2 text-base">
       <span className="font-display text-[10px] uppercase tracking-[0.14em] text-[#9ad9ff]">
         {label}
       </span>
-      <select
+      <Dropdown
         value={value}
-        onChange={(event) => onChange(event.target.value)}
-        className="border border-[#3f476c] bg-[#0b0f23] px-3 py-2 text-[1.2rem] leading-none text-[#dff8ff] outline-none transition focus:border-neon-cyan focus:shadow-[inset_0_0_0_2px_#121731,0_0_0_2px_rgba(68,214,255,0.28)]"
+        disabled={disabled}
+        onValueChange={(nextValue) => onChange(nextValue)}
       >
         {options.map((option) => (
-          <option key={option.value} value={option.value}>
+          <DropdownOption key={option.value} value={option.value}>
             {translateSource(option.label)}
-          </option>
+          </DropdownOption>
         ))}
-      </select>
+      </Dropdown>
     </label>
   );
 }
@@ -261,6 +261,27 @@ export function SettingsScreen({
   onRegenerateEdid,
 }: Props) {
   const { preference, setLocale, t } = useLocalization();
+  const [decoderSelectionSupported, setDecoderSelectionSupported] =
+    useState<boolean | null>(null);
+  const [decoderSupportError, setDecoderSupportError] = useState<string | null>(null);
+  const decoderOptions: SelectOption[] = [
+    { value: "0", label: translate("moonlight.effective.automatic") },
+    { value: "1", label: translate("moonlight.shared.forceSoftware") },
+    { value: "2", label: translate("moonlight.shared.forceHardware") },
+  ];
+  useEffect(() => {
+    let cancelled = false;
+    moonlightGetDecoderSelectionSupport()
+      .then(({ decoderSelectionSupported: supported }) => {
+        if (!cancelled) setDecoderSelectionSupported(supported);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setDecoderSupportError(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [searchParams] = useSearchParams();
   const [section, setSection] = useState<SettingsSection>(() =>
     searchParams.get("section") === "storage"
@@ -304,11 +325,23 @@ export function SettingsScreen({
   >({});
   const [switchingInstanceId, setSwitchingInstanceId] = useState<number | null>(null);
   const [connectionStatusError, setConnectionStatusError] = useState<string | null>(null);
+  const [connectionStatusUnavailable, setConnectionStatusUnavailable] = useState<number[]>([]);
+  const [connectionStatusReceivedAt, setConnectionStatusReceivedAt] = useState<Record<number, number>>({});
+  const [connectionStatusNow, setConnectionStatusNow] = useState(() => performance.now());
 
   const [serverForm, setServerForm] = useState({
     storageGb: appState.serverPreferences.storageGb.toString(),
     templateHash: appState.serverPreferences.templateHash,
   });
+  const savedDockerTemplateHash = appState.serverPreferences.dockerTemplateHash;
+  const [dockerTemplateHash, setDockerTemplateHash] = useState(savedDockerTemplateHash);
+  const trimmedDockerTemplateHash = dockerTemplateHash.trim();
+  const invalidDockerTemplateHash =
+    trimmedDockerTemplateHash !== "" && !/^[0-9a-f]{32}$/i.test(trimmedDockerTemplateHash);
+
+  useEffect(() => {
+    setDockerTemplateHash(savedDockerTemplateHash);
+  }, [savedDockerTemplateHash]);
 
   const [clientForm, setClientForm] = useState<ClientForm>(() => ({
     bitrate: appState.moonlightPreferences.bitrate.toString(),
@@ -334,6 +367,12 @@ export function SettingsScreen({
     showInputDebugHud:
       appState.moonlightPreferences.showInputDebugHud.toString(),
   }));
+  const clientVideoSettingsInvalid =
+    ![clientForm.bitrate, clientForm.width, clientForm.height, clientForm.fps]
+      .every((value) => Number.isInteger(Number(value))) ||
+    Number(clientForm.bitrate) < 1000 || Number(clientForm.bitrate) > 150000 ||
+    Number(clientForm.width) < 640 || Number(clientForm.height) < 360 ||
+    ![30, 60, 90, 120, 144, 240].includes(Number(clientForm.fps));
 
   useEffect(() => {
     setApiKey(appState.credentials.vastApiKey);
@@ -387,28 +426,99 @@ export function SettingsScreen({
     setTurnEnabled(cloudflareTurnSettings?.enabled ?? appState.cloudflareTurn.enabled);
   }, [appState.cloudflareTurn.enabled, cloudflareTurnSettings]);
 
+  const [connectionInventory, setConnectionInventory] = useState<{
+    source: PersistedAppState;
+    servers: PersistedAppState["provisionedServers"];
+  } | null>(null);
+  const connectionServers = connectionInventory?.source === appState
+    ? connectionInventory.servers
+    : appState.provisionedServers;
+
   useEffect(() => {
+    if (section !== "connection") return;
     let cancelled = false;
-    async function loadStatuses() {
-      const results = await Promise.allSettled(
-        appState.provisionedServers.map((server) =>
-          getInstanceConnectionStatus(server.instanceId),
-        ),
-      );
-      if (cancelled) return;
-      const next: Record<number, InstanceConnectionStatusResponse> = {};
-      for (const result of results) {
-        if (result.status === "fulfilled") {
-          next[result.value.instanceId] = result.value;
-        }
+    // A native or MCP launch can register a rental without refreshing the webview.
+    void getAppState().then((current) => {
+      if (!cancelled && current.credentials.vastApiKey === appState.credentials.vastApiKey) {
+        setConnectionInventory({ source: appState, servers: current.provisionedServers });
       }
-      setConnectionStatuses(next);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [section, appState]);
+
+  useEffect(() => {
+    setConnectionStatuses({});
+    setConnectionStatusReceivedAt({});
+    setConnectionStatusUnavailable([]);
+    setConnectionStatusError(null);
+    if (section !== "connection") return;
+
+    let cancelled = false;
+    let inFlight = false;
+    let initialLoad = true;
+    const dockerServers = connectionServers.filter(
+      (server) => server.executionBackend === "docker",
+    );
+    async function loadStatuses() {
+      if (cancelled || document.hidden) return;
+      // Age the displayed sample even if a previous IPC request is still pending.
+      setConnectionStatusNow(performance.now());
+      if (inFlight) return;
+      const servers = initialLoad ? connectionServers : dockerServers;
+      if (servers.length === 0) return;
+      inFlight = true;
+      try {
+        const results = await Promise.allSettled(
+          servers.map((server) => getInstanceConnectionStatus(server.instanceId)),
+        );
+        if (cancelled) return;
+        initialLoad = false;
+        const receivedAt = performance.now();
+        const next: Record<number, InstanceConnectionStatusResponse> = {};
+        const unavailable: number[] = [];
+        results.forEach((result, index) => {
+          const instanceId = servers[index].instanceId;
+          if (result.status === "fulfilled" && result.value.instanceId === instanceId) {
+            next[instanceId] = result.value;
+          } else {
+            unavailable.push(instanceId);
+          }
+        });
+        setConnectionStatuses((current) => {
+          const updated = { ...current };
+          for (const server of servers) delete updated[server.instanceId];
+          return { ...updated, ...next };
+        });
+        setConnectionStatusReceivedAt((current) => {
+          const updated = { ...current };
+          for (const server of servers) {
+            delete updated[server.instanceId];
+            if (next[server.instanceId]) updated[server.instanceId] = receivedAt;
+          }
+          return updated;
+        });
+        setConnectionStatusUnavailable((current) => [
+          ...current.filter((id) => !servers.some((server) => server.instanceId === id)),
+          ...unavailable,
+        ]);
+        setConnectionStatusNow(receivedAt);
+      } finally {
+        inFlight = false;
+      }
     }
     void loadStatuses();
+    // KVM status is loaded once; only Docker's cached local metrics are polled.
+    const timer = dockerServers.length > 0
+      ? window.setInterval(() => void loadStatuses(), 3000)
+      : undefined;
+    const onVisibilityChange = () => { void loadStatuses(); };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
+      if (timer !== undefined) window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [appState.provisionedServers]);
+  }, [section, connectionServers, appState.credentials.vastApiKey]);
 
   async function changeConnectionPreference(
     instanceId: number,
@@ -419,6 +529,7 @@ export function SettingsScreen({
     try {
       const status = await setInstanceConnectionPreference(instanceId, preference);
       setConnectionStatuses((current) => ({ ...current, [instanceId]: status }));
+      setConnectionStatusReceivedAt((current) => ({ ...current, [instanceId]: performance.now() }));
     } catch (error) {
       setConnectionStatusError(errorMessage(error));
     } finally {
@@ -670,7 +781,7 @@ export function SettingsScreen({
           }
         />
         <InputField
-          label={translate("generated.ba60293671c08c9d")}
+          label={translate("generated.72cff20907a9a4f6")}
           value={serverForm.templateHash}
           onChange={(event) =>
             setServerForm((prev) => ({
@@ -679,10 +790,26 @@ export function SettingsScreen({
             }))
           }
         />
+        <div className="min-w-0 md:col-span-2">
+          <InputField
+            label={translate("settings.server.dockerTemplateHash")}
+            value={dockerTemplateHash}
+            onChange={(event) => setDockerTemplateHash(event.target.value)}
+            autoCapitalize="none"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={invalidDockerTemplateHash}
+            aria-describedby="docker-template-hash-hint"
+            error={invalidDockerTemplateHash ? translate("settings.server.dockerTemplateHashInvalid") : undefined}
+          />
+          <p id="docker-template-hash-hint" className="mt-1.5 text-sm text-[#8fb4d4]">
+            {translate("settings.server.dockerTemplateHashHint")}
+          </p>
+        </div>
       </div>
       <div className="mt-4">
         <Button
-          disabled={busy || !serverForm.templateHash.trim()}
+          disabled={busy || !serverForm.templateHash.trim() || invalidDockerTemplateHash}
           onClick={() =>
             onSaveServerPreferences({
               minReliability: appState.serverPreferences.minReliability,
@@ -696,29 +823,27 @@ export function SettingsScreen({
                 ),
               ),
               templateHash: serverForm.templateHash.trim(),
-              maxHourlyPrice: appState.serverPreferences.maxHourlyPrice,
-              minHourlyPrice: appState.serverPreferences.minHourlyPrice,
-              requireVerified: appState.serverPreferences.requireVerified,
-              requireDatacenter: appState.serverPreferences.requireDatacenter,
-              includeOnDemand: appState.serverPreferences.includeOnDemand,
-              includeInterruptible:
-                appState.serverPreferences.includeInterruptible,
-              includeReserved: appState.serverPreferences.includeReserved,
-              requireStaticIp: false,
-              requireAvx: appState.serverPreferences.requireAvx,
-              minGpuCount: 1,
-              minGpuRamGb: appState.serverPreferences.minGpuRamGb,
-              minCpuCores: appState.serverPreferences.minCpuCores,
-              minInetDownMbps: appState.serverPreferences.minInetDownMbps,
-              minInetUpMbps: appState.serverPreferences.minInetUpMbps,
-              geolocationCountryCode:
-                appState.serverPreferences.geolocationCountryCode,
+              dockerTemplateHash: trimmedDockerTemplateHash.toLowerCase(),
             })
           }
         >
           {translate("generated.2f84105cebcdfbc2")}
         </Button>
       </div>
+      {appState.provisionedServers.some((server) => server.executionBackend === "docker") && (
+        <SettingsSubsection
+          title={translateSource("Docker Sunshine settings")}
+          description={translateSource("Read and update Sunshine on each managed Docker rental.")}
+        >
+          <div className="grid gap-3">
+            {appState.provisionedServers.filter((server) => server.executionBackend === "docker")
+              .map((server) => (
+                <DockerSunshineSettings key={server.instanceId} instanceId={server.instanceId}
+                  username={appState.credentials.appUsername} password={appState.credentials.appPassword} />
+              ))}
+          </div>
+        </SettingsSubsection>
+      )}
       <SettingsSubsection
         title={translate("generated.9a12d65bf2f96b18")}
         description={translate("settings.display.source", { source: appState.sunshine.edidSourceLabel || translate("common.unknown") })}
@@ -796,6 +921,7 @@ export function SettingsScreen({
         {translate("generated.7c3ce72f82bf0f7a")}
       </p>
       <div className="mt-4 space-y-4">
+        <SettingHelp>{translate("moonlight.shared.settingsScope")}</SettingHelp>
         <SettingsSubsection
           title={translate("generated.255da5c20861b5ef")}
           description={translate("generated.7289eed4407cdf13")}
@@ -904,7 +1030,7 @@ export function SettingsScreen({
                 }
               />
               <SettingHelp>
-                {translate("generated.49fb42d1f367f2e2")}
+                {translate("moonlight.shared.codecHelp")}
               </SettingHelp>
             </div>
             <div>
@@ -912,13 +1038,24 @@ export function SettingsScreen({
                 label={translate("generated.27ba55a55b481cdc")}
                 value={clientForm.videodec}
                 options={decoderOptions}
+                disabled={decoderSelectionSupported !== true}
                 onChange={(value) =>
                   setClientForm((prev) => ({ ...prev, videodec: value }))
                 }
               />
               <SettingHelp>
-                {translate("generated.759435568bdbd6b1")}
+                {translate("moonlight.shared.decoderHelp")}
               </SettingHelp>
+              {decoderSelectionSupported !== true && (
+                <SettingHelp>
+                  {translate(decoderSupportError
+                    ? "moonlight.shared.decoderSupportError"
+                    : decoderSelectionSupported === null
+                      ? "moonlight.shared.decoderSupportChecking"
+                      : "moonlight.shared.decoderUnsupported")}
+                  {decoderSupportError && ` ${decoderSupportError}`}
+                </SettingHelp>
+              )}
             </div>
             <div>
               <SelectField
@@ -930,7 +1067,7 @@ export function SettingsScreen({
                 }
               />
               <SettingHelp>
-                {translate("generated.5d28b3fdf85470fa")}
+                {translate("moonlight.shared.hdrHelp")}
               </SettingHelp>
             </div>
             <div>
@@ -943,7 +1080,7 @@ export function SettingsScreen({
                 }
               />
               <SettingHelp>
-                {translate("generated.1ba9c5b8f4ae31ab")}
+                {translate("moonlight.shared.chromaHelp")}
               </SettingHelp>
             </div>
           </div>
@@ -964,7 +1101,7 @@ export function SettingsScreen({
                 }
               />
               <SettingHelp>
-                {translate("generated.b3115760b96af5f4")}
+                {translate("moonlight.shared.hostAudioHelp")}
               </SettingHelp>
             </div>
             <div>
@@ -1084,45 +1221,20 @@ export function SettingsScreen({
       </div>
 
       <div className="mt-4">
+        {clientVideoSettingsInvalid && (
+          <p role="alert" className="mb-2 text-sm text-amber-300">
+            {translate("moonlight.shared.validation")}
+          </p>
+        )}
         <Button
-          disabled={busy}
+          disabled={busy || clientVideoSettingsInvalid}
           onClick={() =>
             onSaveMoonlightPreferences({
-              bitrate: Math.max(
-                10000,
-                Math.round(
-                  toNumber(
-                    clientForm.bitrate,
-                    appState.moonlightPreferences.bitrate,
-                  ),
-                ),
-              ),
-              fps: Math.max(
-                30,
-                Math.round(
-                  toNumber(clientForm.fps, appState.moonlightPreferences.fps),
-                ),
-              ),
-              refreshRateMode:
-                clientForm.refreshRateMode === "59.94" ? "59.94" : "60",
-              width: Math.max(
-                1280,
-                Math.round(
-                  toNumber(
-                    clientForm.width,
-                    appState.moonlightPreferences.width,
-                  ),
-                ),
-              ),
-              height: Math.max(
-                720,
-                Math.round(
-                  toNumber(
-                    clientForm.height,
-                    appState.moonlightPreferences.height,
-                  ),
-                ),
-              ),
+              bitrate: Number(clientForm.bitrate),
+              fps: Number(clientForm.fps),
+              refreshRateMode: clientForm.refreshRateMode,
+              width: Number(clientForm.width),
+              height: Number(clientForm.height),
               displayOutput: clientForm.displayOutput.trim()
                 ? clientForm.displayOutput.trim()
                 : null,
@@ -1279,6 +1391,9 @@ export function SettingsScreen({
             <p className="mt-2 max-w-3xl text-[1.05rem] leading-snug text-[#a8bed6]">
               {translate("generated.bee2301df48007b8")}
             </p>
+            <p className="mt-1 max-w-3xl text-[1rem] text-[#a8bed6]">
+              {translateSource("These credentials also enable Cloudflare TURN for Docker streaming.")}
+            </p>
           </div>
           <span className="rounded border border-[#48527a] px-2 py-1 font-display text-[9px] uppercase tracking-[0.12em] text-[#b7d7f2]">
             {cloudflareTurnSettings?.status ?? "loading"}
@@ -1363,14 +1478,131 @@ export function SettingsScreen({
           {translate("generated.457aaf87691571fa")}
         </h3>
         <p className="mt-2 text-[1.05rem] leading-snug text-[#a8bed6]">
-          {translate("generated.ee3d1dff1b2b6f7c")}
+          {translateSource("Choose the route each rental uses on its next connection. Changing the preference leaves the current stream running.")}
         </p>
         <div className="mt-4 grid gap-3">
-          {appState.provisionedServers.length === 0 ? (
+          {connectionServers.length === 0 ? (
             <p className="text-[1rem] text-[#8fb4d4]">{translate("generated.317c3454ab9a1050")}</p>
           ) : (
-            appState.provisionedServers.map((server) => {
+            connectionServers.map((server) => {
               const status = connectionStatuses[server.instanceId];
+              if (server.executionBackend === "docker") {
+                const relay = status?.dockerRelay;
+                const snapshot = relay?.snapshot;
+                const sampleAge = relay?.sample_age_ms == null ? null
+                  : relay.sample_age_ms + Math.max(0,
+                    connectionStatusNow - (connectionStatusReceivedAt[server.instanceId] ?? connectionStatusNow),
+                  );
+                const stale = relay?.issue === "stale" || (sampleAge != null && sampleAge >= 5000);
+                const live = relay?.running && snapshot?.state === "active"
+                  && !relay.issue && sampleAge != null && !stale;
+                const hasPathSample = snapshot?.rtt_us != null;
+                const preference = status?.dockerPreference ?? server.dockerConnectionPreference ?? "auto";
+                const switching = switchingInstanceId === server.instanceId;
+                const turnAvailable = status?.manualTurnSwitchingEnabled
+                  && cloudflareTurnSettings?.status === "valid";
+                return (
+                  <div key={server.instanceId} className="min-w-0 rounded border border-[#343b61] bg-[#0b1027] p-3">
+                    <p className="font-display text-[9px] uppercase tracking-[0.12em] text-white">
+                      {translate("generated.425f233626b3cd02")} {server.instanceId} · {translateSource("Docker QUIC relay")}
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-start justify-between gap-3">
+                      <div className="max-w-xl text-[1rem] text-[#8fb4d4]">
+                        <p>{translateSource("Automatic prefers Direct QUIC and tries Cloudflare TURN if direct cannot connect.")}</p>
+                        <p className="mt-1">
+                          {switching
+                            ? translateSource("Saving the streaming route…")
+                            : relay?.running
+                              ? translateSource("The active stream stays on its current route. Your selection applies on the next connection.")
+                              : translateSource("The selected route applies the next time you start Play.")}
+                        </p>
+                      </div>
+                      <Dropdown
+                        className="min-w-52"
+                        aria-label={`${translateSource("Streaming route for Docker rental")} ${server.instanceId}`}
+                        value={preference}
+                        disabled={busy || switchingInstanceId !== null || !status}
+                        onValueChange={(value) => void changeConnectionPreference(
+                          server.instanceId, value as ConnectionPreference,
+                        )}
+                      >
+                        <DropdownOption value="auto">{translateSource("Automatic")}</DropdownOption>
+                        <DropdownOption value="direct">{translateSource("Direct QUIC")}</DropdownOption>
+                        <DropdownOption value="cloudflare_turn" disabled={!turnAvailable}>
+                          {translateSource("Cloudflare TURN")}
+                        </DropdownOption>
+                      </Dropdown>
+                    </div>
+                    {status && !turnAvailable ? (
+                      <p className="mt-2 text-[0.95rem] text-[#ffcf8a]">
+                        {cloudflareTurnSettings?.status === "valid"
+                          ? translateSource("Cloudflare TURN needs a TURN-capable desktop relay build.")
+                          : translateSource("Enable and validate Cloudflare TURN above to use the relay route.")}
+                      </p>
+                    ) : null}
+                    {!relay ? (
+                      <p className="mt-2 text-[1rem] text-[#8fb4d4]">
+                        {connectionStatusUnavailable.includes(server.instanceId)
+                          ? translateSource("Unable to read relay status. Retrying automatically.")
+                          : status
+                            ? translateSource("No active relay diagnostics. Start Play to create a relay session.")
+                            : translateSource("Loading relay diagnostics…")}
+                      </p>
+                    ) : (
+                      <>
+                        <p className={`mt-2 text-[1rem] ${live ? "text-neon-lime" : "text-[#ffcf8a]"}`}>
+                          {relay.running ? translateSource("Supervisor running") : translateSource("Supervisor stopped")}
+                          {" · "}{snapshot?.state ?? translateSource("No sample")}
+                          {snapshot && ` · ${snapshot.route === "cloudflare_turn"
+                            ? translateSource("Cloudflare TURN") : translateSource("Direct QUIC")}`}
+                          {" · "}{stale ? translateSource("Stale") : live ? translateSource("Live") : translateSource("Not live")}
+                          {sampleAge != null ? ` · ${translateSource("Sample age")}: ${(sampleAge / 1000).toFixed(1)} s` : ""}
+                        </p>
+                        {relay.issue || snapshot?.failure ? (
+                          <p className="mt-1 text-[0.95rem] text-[#ffcf8a]">
+                            {relay.issue ? `${translateSource("Diagnostics issue")}: ${relay.issue.replace(/_/g, " ")}` : ""}
+                            {relay.issue && snapshot?.failure ? " · " : ""}
+                            {snapshot?.failure ? `${translateSource("Relay failure")}: ${snapshot.failure.replace(/_/g, " ")}` : ""}
+                          </p>
+                        ) : null}
+                        {snapshot ? (
+                          <>
+                            {!live ? (
+                              <p className="mt-2 text-[0.95rem] text-[#ffcf8a]">
+                                {translateSource("Last reported values below are not live measurements.")}
+                              </p>
+                            ) : null}
+                            <dl className="mt-3 grid gap-3 text-[1rem] sm:grid-cols-2">
+                              <div>
+                                <dt className="text-[#8fb4d4]">{translateSource("QUIC smoothed RTT")}</dt>
+                                <dd className="tabular-nums text-white">{snapshot.rtt_us == null ? "—" : `${(snapshot.rtt_us / 1000).toFixed(1)} ms`}</dd>
+                              </div>
+                              <div>
+                                <dt className="text-[#8fb4d4]">{translateSource("Outbound QUIC packets declared lost")}</dt>
+                                <dd className="tabular-nums text-white">{hasPathSample ? snapshot.quic_path_lost_packets.toLocaleString() : "—"}</dd>
+                              </div>
+                              <div>
+                                <dt className="text-[#8fb4d4]">{translateSource("Outbound datagram capacity (bytes)")}</dt>
+                                <dd className="tabular-nums text-white">{snapshot.max_datagram_bytes?.toLocaleString() ?? "—"}</dd>
+                              </div>
+                              <div>
+                                <dt className="text-[#8fb4d4]">{translateSource("Oversized media datagrams dropped")}</dt>
+                                <dd className="tabular-nums text-white">{snapshot.media.oversize_drops.toLocaleString()}</dd>
+                              </div>
+                            </dl>
+                            <p className="mt-3 text-[0.95rem] leading-snug text-[#789aba]">
+                              {translateSource("Counters are cumulative for this desktop relay session. QUIC loss is outbound only, includes control and probe traffic, and is not inbound video loss. Oversize drops cover both directions on this relay.")}
+                            </p>
+                            <p className="mt-1 text-[0.95rem] leading-snug text-[#789aba]">
+                              {translateSource("Datagram capacity includes the 2-byte service tag; it is not a WAN or loopback MTU. The conservative packet-size ceiling is unchanged.")}
+                            </p>
+                          </>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                );
+              }
               const network = status?.network ?? server.network;
               return (
                 <div
@@ -1397,28 +1629,29 @@ export function SettingsScreen({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      className="min-w-52 rounded border border-[#48527a] bg-[#111936] px-3 py-2 text-[1rem] text-white"
+                    <Dropdown
+                      className="min-w-52"
+                      aria-label={translate("generated.457aaf87691571fa")}
                       value={network.preference}
                       disabled={busy || switchingInstanceId === server.instanceId || !status}
-                      onChange={(event) =>
+                      onValueChange={(nextValue) =>
                         void changeConnectionPreference(
                           server.instanceId,
-                          event.target.value as ConnectionPreference,
+                          nextValue as ConnectionPreference,
                         )
                       }
                     >
                       {status?.automaticSelectionEnabled ? (
-                        <option value="auto">{translate("generated.8e302a5e0a46fca1")}</option>
+                        <DropdownOption value="auto">{translate("generated.8e302a5e0a46fca1")}</DropdownOption>
                       ) : network.preference === "auto" ? (
-                        <option value="auto" disabled>{translate("generated.99ece9a6d062c12b")}</option>
+                        <DropdownOption value="auto" disabled>{translate("generated.99ece9a6d062c12b")}</DropdownOption>
                       ) : null}
-                      <option value="direct">{translate("generated.941a194944d452cc")}</option>
+                      <DropdownOption value="direct">{translate("generated.941a194944d452cc")}</DropdownOption>
                       {status?.manualTurnSwitchingEnabled &&
                       network.cloudflareTurn.enabled ? (
-                        <option value="cloudflare_turn">{translate("generated.8b51f06b7f19cf3f")}</option>
+                        <DropdownOption value="cloudflare_turn">{translate("generated.8b51f06b7f19cf3f")}</DropdownOption>
                       ) : null}
-                    </select>
+                    </Dropdown>
                     <Button
                       variant="ghost"
                       disabled={busy || switchingInstanceId === server.instanceId || !status}
@@ -1437,8 +1670,9 @@ export function SettingsScreen({
         {connectionStatusError ? (
           <p className="mt-3 text-[1rem] text-[#ff9aae]">{connectionStatusError}</p>
         ) : null}
-        {appState.provisionedServers.some(
-          (server) => !connectionStatuses[server.instanceId]?.manualTurnSwitchingEnabled,
+        {connectionServers.some(
+          (server) => server.executionBackend !== "docker"
+            && !connectionStatuses[server.instanceId]?.manualTurnSwitchingEnabled,
         ) ? (
           <p className="mt-3 text-[0.95rem] text-[#8fb4d4]">
             {translate("generated.3d768a955278c50b")}

@@ -1,0 +1,144 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+
+test('Docker offers refresh on opening, timer and focus, but preserve pagination and approved selections', async () => {
+  const hooks = [];
+  const timeouts = new Map();
+  const intervals = new Map();
+  const listeners = new Map();
+  const calls = [];
+  let cursor = 0;
+  let timerId = 0;
+  const document = { visibilityState: 'visible',
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: (name) => listeners.delete(name) };
+  const window = { location: { protocol: 'http:', hostname: 'localhost' },
+    setTimeout: (fn) => { timeouts.set(++timerId, fn); return timerId; },
+    clearTimeout: (id) => timeouts.delete(id),
+    setInterval: (fn) => { intervals.set(++timerId, fn); return timerId; },
+    clearInterval: (id) => intervals.delete(id),
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: (name) => listeners.delete(name) };
+  function useState(initial) {
+    const index = cursor++;
+    if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial;
+    return [hooks[index], (next) => { hooks[index] = typeof next === 'function' ? next(hooks[index]) : next; }];
+  }
+  const modules = {
+    react: { useState, useRef: (current) => useState({ current })[0],
+      useEffect: (run, deps) => {
+        const index = cursor++;
+        if (!hooks[index] || deps.some((value, i) => !Object.is(value, hooks[index].deps[i]))) {
+          hooks[index]?.cleanup?.();
+          hooks[index] = { deps, cleanup: run() };
+        }
+      } },
+    '../../lib/i18n': { translate: (key) => key },
+    '../../lib/tauri': { invokeSafe: async (command, payload) => {
+      calls.push({ command, payload });
+      return { page: payload.page, offers: [], availableCountries: [] };
+    } },
+  };
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(read('src/features/servers/useDockerTestOffers.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, { exports, require: (name) => modules[name], window, document });
+  const preferences = { dockerTemplateHash: 'template', geolocationCountryCode: 'GLOBAL' };
+  const render = (open = true, paused = false) => {
+    cursor = 0;
+    return exports.useDockerTestOffers(open, preferences, paused);
+  };
+  const flush = async () => {
+    for (const [id, fn] of [...timeouts]) { timeouts.delete(id); fn(); }
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  assert.equal(render().loading, true);
+  await flush();
+  assert.equal(calls[0].payload.refresh, true);
+  assert.equal(calls[0].payload.pageSize, 9);
+  assert.equal(render().loading, false);
+  render().setPage(2);
+  render();
+  await flush();
+  assert.equal(calls.at(-1).payload.page, 2);
+  assert.equal(calls.at(-1).payload.refresh, false);
+  [...intervals.values()][0]();
+  render();
+  await flush();
+  assert.equal(calls.at(-1).payload.refresh, true);
+  render(true, true);
+  assert.equal(intervals.size, 0, 'do not expire a market while reviewing its rental quote');
+  assert.equal(listeners.has('focus'), false);
+  render();
+  document.visibilityState = 'hidden';
+  const count = calls.length;
+  [...intervals.values()][0]();
+  render();
+  await flush();
+  assert.equal(calls.length, count);
+  document.visibilityState = 'visible';
+  listeners.get('focus')();
+  render();
+  await flush();
+  assert.equal(calls.at(-1).payload.refresh, true);
+  render(false);
+  render();
+  await flush();
+  assert.equal(calls.at(-1).payload.refresh, true, 'reopening must not silently reuse the old snapshot');
+});
+
+test('Docker verifies precompiled artifacts before remote setup and never calls the Sunshine builder', () => {
+  const source = read('src-tauri/src/services/docker_provisioning.rs');
+  const readSunshine = source.indexOf('artifacts::read(artifacts::Kind::Sunshine, architecture)');
+  assert.ok(readSunshine > 0);
+  assert.ok(readSunshine > source.indexOf('ProvisionStage::SelectRentalArtifacts'));
+  assert.ok(readSunshine < source.indexOf('job.stage(ProvisionStage::PrepareContainer'));
+  assert.match(source, /upload_artifact\(\s*&remote,\s*&known_hosts,\s*instance_id,\s*"sunshine",\s*sunshine,\s*job,?\s*\)/);
+  assert.match(source, /install_artifact\(&remote, &known_hosts, instance_id, sunshine\)/);
+  assert.doesNotMatch(source, /build-sunshine-x11|cmake --build|package-sunshine-x11/);
+});
+
+test('tracked Sunshine and Linux relay match compiled pins and use the development resolver fallback', () => {
+  const source = read('src-tauri/src/services/docker_provisioning_artifacts.rs');
+  for (const [kind, filename, magic] of [
+    ['Sunshine', 'noland-sunshine-x11-fixed.deb', '!<arch>\n'],
+    ['Relay', 'noland-docker-relay-diagnostics', '\x7fELF'],
+  ]) {
+    const pin = source.match(new RegExp(`Self::${kind} => Descriptor \\{[\\s\\S]*?sha256: "([a-f0-9]{64})"`))[1];
+    const bytes = readFileSync(new URL(`../streaming-images/vast-docker/artifacts/linux-x86_64/${filename}`, import.meta.url));
+    assert.equal(bytes.subarray(0, magic.length).toString(), magic, `${filename} must be a real artifact, not a Git LFS pointer`);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), pin, filename);
+    if (kind === 'Relay') {
+      assert.equal(bytes[4], 2, 'ELF64');
+      assert.equal(bytes[5], 1, 'little-endian');
+      assert.equal(bytes.readUInt16LE(18), 62, 'Linux rental target must be x86-64, not the macOS desktop architecture');
+    }
+  }
+  assert.match(source, /#\[cfg\(debug_assertions\)\]\s*candidates\.push[\s\S]*?\.join\("\.\.\/streaming-images\/vast-docker\/artifacts"\)\s*\.join\(descriptor\.directory\)/);
+  assert.ok(source.indexOf('match (env::var_os') < source.indexOf('let mut candidates'));
+});
+
+test('Apple Silicon desktop relay is native, pinned, bundled and independent of rental overrides', () => {
+  const source = read('src-tauri/src/services/docker_provisioning_artifacts.rs');
+  const bytes = readFileSync(new URL('../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay', import.meta.url));
+  assert.equal(bytes.readUInt32LE(0), 0xfeedfacf);
+  assert.equal(bytes.readUInt32LE(4), 0x0100000c);
+  const pin = source.match(/descriptor\.sha256 = "([a-f0-9]{64})"/)[1];
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), pin);
+  const native = source.split('async fn read_desktop_relay()')[1].split('fn validate_native_executable')[0];
+  assert.match(native, /NOLAND_DESKTOP_RELAY_ARTIFACT/);
+  assert.match(native, /validate_native_executable/);
+  const resources = JSON.parse(read('src-tauri/tauri.conf.json')).bundle.resources;
+  assert.ok(resources.includes('../streaming-images/vast-docker/artifacts/macos-aarch64/noland-docker-relay'));
+  assert.ok(resources.includes('../streaming-images/vast-docker/artifacts/linux-x86_64/noland-docker-relay-diagnostics'));
+  const provisioning = read('src-tauri/src/services/docker_provisioning.rs');
+  assert.ok(provisioning.indexOf('artifacts::read_desktop_relay().await?') <
+    provisioning.indexOf('job.stage(ProvisionStage::PrepareContainer'));
+});

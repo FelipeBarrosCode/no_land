@@ -412,10 +412,10 @@ mod tests {
     #[test]
     fn inspection_and_prerequisite_installation_respect_the_active_application_lock() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Store {
+        let store = Store::from_paths(crate::store::StorePaths {
             data: temp.path().join("data"),
             state: temp.path().join("state"),
-        };
+        });
         store.init().unwrap();
         let _held = crate::portable::lock(&store, "busy").unwrap();
         assert!(inspect(&store, "busy")
@@ -451,10 +451,10 @@ mod tests {
     fn detects_missing_libraries_but_reuses_bundled_dependencies_without_running_them() {
         use crate::store::{Activation, App};
         let temp = tempfile::tempdir().unwrap();
-        let store = Store {
+        let store = Store::from_paths(crate::store::StorePaths {
             data: temp.path().join("data"),
             state: temp.path().join("state"),
-        };
+        });
         store.init().unwrap();
         fs::create_dir(store.data.join("images/fixture")).unwrap();
         atomic_json(

@@ -2963,6 +2963,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bindgen",
+ "blake3",
  "cc",
  "chrono",
  "cmake",
@@ -2973,6 +2974,7 @@ dependencies = [
  "form_urlencoded",
  "fs2",
  "futures-util",
+ "gtk",
  "hex",
  "hmac",
  "keyring",
@@ -2993,6 +2995,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roxmltree",
  "rsa",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
@@ -3015,6 +3018,7 @@ dependencies = [
  "uuid",
  "x25519-dalek",
  "x509-parser",
+ "zstd",
 ]
 
 [[package]]

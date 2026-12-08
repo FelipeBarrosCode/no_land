@@ -134,7 +134,13 @@ impl RootRegistry {
 
     fn register(&mut self, app_id: AppId, kind: impl Into<String>, path: PathBuf) {
         let kind = kind.into();
-        let path = PathBuf::from(canonicalize_lossy(&path));
+        // Hosted save roots are fixed lexical paths. Resolving a swapped root
+        // here could transfer ownership to another title's save directory.
+        let path = if kind == "hosted-state" {
+            path
+        } else {
+            PathBuf::from(canonicalize_lossy(&path))
+        };
         if self
             .entries
             .iter()
@@ -1853,6 +1859,9 @@ impl<'a> AttributionEngine<'a> {
     }
 
     fn launcher_can_attribute_root(&self, session: &AppSession, root: &RegisteredRoot) -> bool {
+        if root.kind == "hosted-state" {
+            return true;
+        }
         if !root.supports_launcher_attribution() {
             return false;
         }

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import clsx from "clsx";
 import { ModalFrame } from "./ModalFrame";
 import { translateSource, useLocalization, translate } from "../../lib/i18n";
 import { getProvisioningModalEstimate } from "../../lib/provisioningEstimates";
 import { secondsSinceDeletionProgress } from "../../lib/storageDeletionProgress";
+import type { StorageDeletionProgress } from "../../lib/types";
 
 export type BlockingLoaderMode = "indeterminate" | "determinate";
 
@@ -23,6 +25,7 @@ export interface BlockingActionState {
   storageOperationIds?: string[];
   stage?: string | null;
   deletionPlan?: { instanceId: number; planId: string; target: "cloud" | "remote_pc" };
+  deletionProgress?: StorageDeletionProgress;
   lastProgressAt?: string | null;
 }
 
@@ -32,6 +35,7 @@ interface Props {
   className?: string;
   onCancel?: () => void;
   onStopProvisioning?: () => void;
+  onDestroyWithoutBackup?: (instanceId: number) => Promise<void>;
   stopRequested?: boolean;
 }
 
@@ -54,6 +58,7 @@ export function BlockingLoaderOverlay({
   className,
   onCancel,
   onStopProvisioning,
+  onDestroyWithoutBackup,
   stopRequested = false,
 }: Props) {
   const { t } = useLocalization();
@@ -61,6 +66,32 @@ export function BlockingLoaderOverlay({
   const paused = action.stage === "MONITORING_PAUSED";
   const lastProgressSeconds = secondsSinceDeletionProgress(action.lastProgressAt ?? null, now);
   const stageRef = useRef<string | null | undefined>(action.stage);
+  const destroyPending = useRef(false);
+  const [destroying, setDestroying] = useState(false);
+  const [destroyError, setDestroyError] = useState<string | null>(null);
+  const canDestroy = action.instanceId != null && Number.isSafeInteger(action.instanceId)
+    && action.instanceId > 0 && !!onDestroyWithoutBackup;
+
+  async function confirmDestroy() {
+    const instanceId = action.instanceId;
+    if (!canDestroy || instanceId == null || !onDestroyWithoutBackup || destroyPending.current) return;
+    destroyPending.current = true;
+    setDestroying(true);
+    setDestroyError(null);
+    try {
+      if (await ask(
+        `${translate("feedback.destroy.title", { instanceId })}\n\n${translateSource("Destroy without backup can interrupt active work. Unsaved files on the cloud PC will be lost.")}`,
+        { title: translateSource("Destroy without backup"), kind: "warning" },
+      )) {
+        await onDestroyWithoutBackup(instanceId);
+      }
+    } catch (error) {
+      setDestroyError(error instanceof Error ? error.message : translate("feedback.destroy.error"));
+    } finally {
+      destroyPending.current = false;
+      setDestroying(false);
+    }
+  }
   const [stageStartedAt, setStageStartedAt] = useState(() => action.startedAt);
   const progress =
     action.mode === "determinate" && typeof action.progress === "number"
@@ -164,6 +195,15 @@ export function BlockingLoaderOverlay({
             </div>
           </div>
 
+          {canDestroy && (
+            <div className="mt-4 space-y-2">
+              <button type="button" className="border border-red-500/60 px-3 py-2 text-sm text-red-200 disabled:opacity-50"
+                disabled={destroying} onClick={() => void confirmDestroy()}>
+                {destroying ? translate("generated.81718696be2eed63") : translateSource("Destroy without backup")}
+              </button>
+              {destroyError && <p role="alert" className="text-red-200">{destroyError}</p>}
+            </div>
+          )}
           {onCancel && action.cancellable && (
             <div className="mt-4">
               <button

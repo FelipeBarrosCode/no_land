@@ -31,12 +31,21 @@ pub struct AppContext {
     pub config: AppConfig,
     pub state_store: Arc<dyn StateStore>,
     pub state: Arc<RwLock<PersistedAppState>>,
+    /// Captured and advanced under `state`'s lock so restored settings cannot
+    /// revive an in-flight catalog read from an earlier account/profile scope.
+    pub(crate) storage_catalog_epoch: Arc<AtomicU64>,
     pub http_client: reqwest::Client,
     pub feedback: Arc<super::feedback::FeedbackProgramService>,
     pub provisioning_logs: Arc<RwLock<Vec<ProvisioningEvent>>>,
     pub offer_cache: Arc<RwLock<Vec<OfferCandidate>>>,
+    pub(super) docker_test_cache:
+        Arc<parking_lot::Mutex<super::docker_test_rental::DockerTestCache>>,
 
     pub orchestration_guard: Arc<Mutex<bool>>,
+    pub quit_rental_cleanup: Arc<AtomicBool>,
+    /// Native target of the current provisioning job; zero until Vast assigns one.
+    /// Target changes are serialized by `orchestration_guard`.
+    pub provisioning_instance_id: Arc<AtomicU64>,
     pub provisioning_epoch: Arc<AtomicU64>,
     pub cancel_requested: Arc<AtomicBool>,
     pub pending_start: Arc<Mutex<Option<OrchestrationStartRequest>>>,
@@ -120,11 +129,15 @@ impl AppContext {
             state_store,
             feedback,
             state: Arc::new(RwLock::new(initial_state)),
+            storage_catalog_epoch: Arc::new(AtomicU64::new(0)),
             http_client: reqwest::Client::new(),
             provisioning_logs: Arc::new(RwLock::new(Vec::new())),
             offer_cache: Arc::new(RwLock::new(Vec::new())),
+            docker_test_cache: Arc::default(),
 
             orchestration_guard: Arc::new(Mutex::new(false)),
+            quit_rental_cleanup: Arc::new(AtomicBool::new(false)),
+            provisioning_instance_id: Arc::new(AtomicU64::new(0)),
             provisioning_epoch: Arc::new(AtomicU64::new(0)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             pending_start: Arc::new(Mutex::new(None)),
@@ -207,6 +220,8 @@ impl AppContext {
         let mut next_state = state.clone();
         update(&mut next_state);
         self.state_store.save_state(&next_state).await?;
+        self.invalidate_docker_test_cache(&state, &next_state);
+        self.invalidate_storage_catalog(&state, &next_state);
         *state = next_state.clone();
         // This observer never changes app state or blocks the rental on feedback errors.
         // Keep state-lock ordering consistent: publish first, release, then checkpoint feedback.
@@ -226,13 +241,34 @@ impl AppContext {
         // with updates so an older snapshot cannot erase a just-saved choice.
         let mut state = self.state.write().await;
         let fresh_state = self.state_store.load_state().await?;
+        self.invalidate_docker_test_cache(&state, &fresh_state);
+        self.invalidate_storage_catalog(&state, &fresh_state);
         *state = fresh_state.clone();
         self.feedback
             .publish_local_permission(&fresh_state.feedback_program);
         Ok(fresh_state)
     }
 
-    pub async fn emit_progress(&self, app: &AppHandle, event: ProvisioningEvent) {
+    // Both callers hold the state write lock and invoke this before publishing.
+    fn invalidate_storage_catalog(&self, current: &PersistedAppState, next: &PersistedAppState) {
+        if super::shared_storage::local_catalog::catalog_state_changed(current, next) {
+            self.storage_catalog_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Invalidate while the state write lock is still held, so a request cannot
+    // publish against the old settings or revive approvals by changing them back.
+    fn invalidate_docker_test_cache(&self, current: &PersistedAppState, next: &PersistedAppState) {
+        if current.server_preferences != next.server_preferences
+            || current.credentials.vast_api_key != next.credentials.vast_api_key
+        {
+            *self.docker_test_cache.lock() = Default::default();
+        }
+    }
+
+    pub async fn emit_progress(&self, app: &AppHandle, mut event: ProvisioningEvent) {
+        let target = self.provisioning_instance_id.load(Ordering::SeqCst);
+        event.instance_id = (target != 0).then_some(target);
         {
             let mut logs = self.provisioning_logs.write().await;
             logs.insert(0, event.clone());

@@ -1,5 +1,6 @@
 //! Application discovery: .desktop, Steam, Proton, Wine, Bottles.
 
+mod container;
 mod desktop;
 mod path_policy;
 mod portable;
@@ -9,6 +10,7 @@ mod runtime_backup;
 mod steam;
 mod wine;
 
+pub use container::discover_container;
 pub use desktop::{discover_desktop_apps, parse_desktop_entry, DesktopEntry};
 pub use path_policy::{classify_observed_path, PathDisposition, PathPolicyDecision};
 pub use portable::{
@@ -36,8 +38,12 @@ pub struct DiscoveryScan {
 }
 
 pub fn discover_all(home: &Path) -> DiscoveryScan {
+    discover_with_desktops(home, discover_desktop_apps(home))
+}
+
+fn discover_with_desktops(home: &Path, desktop_apps: Vec<AppIdentity>) -> DiscoveryScan {
     let mut scan = DiscoveryScan::default();
-    scan.apps.extend(discover_desktop_apps(home));
+    scan.apps.extend(desktop_apps);
     scan.apps
         .extend(portable_apps::discover_portable_apps(home));
     for app in &mut scan.apps {

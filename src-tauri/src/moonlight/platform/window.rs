@@ -79,6 +79,12 @@ pub fn create_or_reuse_stream_window<R: Runtime>(
         app.state::<StreamWindowCloseState>().reset();
         let _ = window.set_fullscreen(false);
         let _ = window.set_title(title);
+        // GTK must map the window before Wayland exposes its native surface.
+        #[cfg(target_os = "linux")]
+        window
+            .show()
+            .map_err(|error| MoonlightError::Native(error.to_string()))?;
+        #[cfg(not(target_os = "linux"))]
         window
             .hide()
             .map_err(|error| MoonlightError::Native(error.to_string()))?;
@@ -91,7 +97,9 @@ pub fn create_or_reuse_stream_window<R: Runtime>(
         .inner_size(width as f64, height as f64)
         .resizable(true)
         .decorations(cfg!(target_os = "macos"))
-        .visible(false);
+        // A hidden GTK window may not have a GdkWindow/wl_surface yet. Input
+        // installation and renderer attachment both need it before stream start.
+        .visible(cfg!(target_os = "linux"));
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::utils::TitleBarStyle::Overlay)
@@ -101,7 +109,188 @@ pub fn create_or_reuse_stream_window<R: Runtime>(
     let window = builder
         .build()
         .map_err(|error| MoonlightError::Native(error.to_string()))?;
+    #[cfg(target_os = "linux")]
+    {
+        track_linux_surface_size(&window);
+        track_linux_surface_visibility(&window);
+    }
     Ok(window)
+}
+
+// Fullscreen is requested after the initial surface attachment. Keep the native
+// render rectangle in sync with GTK's actual allocation, not the stream size.
+#[cfg(target_os = "linux")]
+fn track_linux_surface_size<R: Runtime>(window: &Window<R>) {
+    let (updates, mut pending) = tokio::sync::watch::channel(None);
+    // Bind to this window instance, never a later window with the same label.
+    let event_window = window.clone();
+    let alive = std::sync::Arc::new(AtomicBool::new(true));
+    let event_alive = alive.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            if !event_alive.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(manager) =
+                event_window.try_state::<crate::moonlight::composition::MoonlightManager>()
+            else {
+                return;
+            };
+            // Capture the lease before resolving geometry, not later in the worker.
+            let Some(attachment) = manager.runtime.surface_attachment() else {
+                return;
+            };
+            match stream_window_surface_descriptor(&event_window) {
+                Ok(mut surface) if attachment.matches(&surface) => {
+                    // The event carries the new physical allocation; querying
+                    // inner_size during dispatch may still return the old one.
+                    let size = match event {
+                        tauri::WindowEvent::Resized(size) => size,
+                        tauri::WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
+                            new_inner_size
+                        }
+                        _ => unreachable!(),
+                    };
+                    surface.width = size.width;
+                    surface.height = size.height;
+                    if surface.width == 0 || surface.height == 0 {
+                        return;
+                    }
+                    updates.send_replace(Some((attachment.epoch, surface)));
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("[moonlight-window] resize surface unavailable: {error}"),
+            }
+        }
+        tauri::WindowEvent::Destroyed => {
+            event_alive.store(false, Ordering::SeqCst);
+            updates.send_replace(None);
+        }
+        _ => {}
+    });
+
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        // Coalesce geometry updates; only the actor may validate the attachment
+        // lease and resize. A resize must never establish an attachment.
+        while pending.changed().await.is_ok() {
+            let Some((epoch, surface)) = pending.borrow_and_update().clone() else {
+                break;
+            };
+            let Some(manager) = app.try_state::<crate::moonlight::composition::MoonlightManager>()
+            else {
+                continue;
+            };
+            if let Err(error) = manager
+                .runtime
+                .resize_surface(epoch, surface, alive.clone())
+                .await
+            {
+                eprintln!("[moonlight-window] failed to resize stream surface: {error}");
+            }
+        }
+    });
+}
+
+// GTK mapping and iconification are independent of keyboard focus. Keep all
+// queries on the UI thread and stamp events with the attachment lease there.
+#[cfg(target_os = "linux")]
+fn linux_surface_visible(window: &gtk::ApplicationWindow) -> bool {
+    use gtk::prelude::*;
+    window.is_mapped()
+        && !window
+            .window()
+            .is_some_and(|window| window.state().contains(gtk::gdk::WindowState::ICONIFIED))
+}
+
+#[cfg(target_os = "linux")]
+fn track_linux_surface_visibility<R: Runtime>(window: &Window<R>) {
+    use gtk::prelude::*;
+    let ui_window = window.clone();
+    if let Err(error) = window.run_on_main_thread(move || {
+        let Some(manager) = ui_window.try_state::<crate::moonlight::composition::MoonlightManager>() else {
+            return;
+        };
+        let runtime = manager.runtime.clone();
+        let gtk_window = match ui_window.gtk_window() {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("[moonlight-window] GTK visibility unavailable: {error}");
+                return;
+            }
+        };
+        let identity = match stream_window_surface_descriptor(&ui_window) {
+            Ok(surface) => surface,
+            Err(error) => {
+                eprintln!("[moonlight-window] visibility surface unavailable: {error}");
+                return;
+            }
+        };
+        let alive = std::sync::Arc::new(AtomicBool::new(true));
+        // Do not coalesce hide/show: even a brief hide must invalidate references.
+        let (updates, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let publish = {
+            let runtime = runtime.clone();
+            let identity = identity.clone();
+            let alive = alive.clone();
+            let updates = updates.clone();
+            move |visible| {
+                if !alive.load(Ordering::SeqCst) { return; }
+                if let Some(attachment) = runtime.surface_attachment().filter(|lease| lease.matches(&identity)) {
+                    let _ = updates.send(Some((attachment.epoch, visible)));
+                }
+            }
+        };
+        let mapped = publish.clone();
+        gtk_window.connect_map(move |window| mapped(linux_surface_visible(window)));
+        let unmapped = publish.clone();
+        gtk_window.connect_unmap(move |_| unmapped(false));
+        let state_changed = publish.clone();
+        gtk_window.connect_window_state_event(move |window, event| {
+            state_changed(window.is_mapped()
+                && !event.new_window_state().contains(gtk::gdk::WindowState::ICONIFIED));
+            gtk::glib::Propagation::Proceed
+        });
+        let destroy_alive = alive.clone();
+        let destroy_updates = updates.clone();
+        gtk_window.connect_destroy(move |_| {
+            destroy_alive.store(false, Ordering::SeqCst);
+            let _ = destroy_updates.send(None);
+        });
+        let mut attachments = runtime.subscribe_surface_attachment();
+        publish(linux_surface_visible(&gtk_window));
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    update = pending.recv() => {
+                        let Some(Some((epoch, visible))) = update else { break; };
+                        if let Err(error) = runtime.set_surface_visible(epoch, identity.clone(), visible, alive.clone()).await {
+                            eprintln!("[moonlight-window] failed to update stream visibility: {error}");
+                        }
+                    }
+                    changed = attachments.changed() => {
+                        if changed.is_err() || !alive.load(Ordering::SeqCst) { break; }
+                        let Some(attachment) = attachments.borrow_and_update().clone() else { continue; };
+                        if !attachment.matches(&identity) { continue; }
+                        let snapshot_window = ui_window.clone();
+                        let snapshot_alive = alive.clone();
+                        let snapshot_updates = updates.clone();
+                        // Capture the epoch BEFORE queueing the UI-thread snapshot.
+                        if let Err(error) = ui_window.run_on_main_thread(move || {
+                            if !snapshot_alive.load(Ordering::SeqCst) { return; }
+                            if let Ok(window) = snapshot_window.gtk_window() {
+                                let _ = snapshot_updates.send(Some((attachment.epoch, linux_surface_visible(&window))));
+                            }
+                        }) {
+                            eprintln!("[moonlight-window] visibility snapshot unavailable: {error}");
+                        }
+                    }
+                }
+            }
+        });
+    }) {
+        eprintln!("[moonlight-window] could not install GTK visibility tracking: {error}");
+    }
 }
 
 pub fn close_stream_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), MoonlightError> {
@@ -128,11 +317,15 @@ pub fn stream_window_surface_descriptor<R: Runtime>(
         .map_err(|error| MoonlightError::Native(error.to_string()))? as f32;
     let raw_window = window
         .window_handle()
-        .map_err(|error| MoonlightError::Native(error.to_string()))?
+        .map_err(|error| {
+            MoonlightError::Native(format!("stream window surface unavailable: {error}"))
+        })?
         .as_raw();
     let raw_display = window
         .display_handle()
-        .map_err(|error| MoonlightError::Native(error.to_string()))?
+        .map_err(|error| {
+            MoonlightError::Native(format!("stream display handle unavailable: {error}"))
+        })?
         .as_raw();
 
     surface_descriptor_from_raw_handles(

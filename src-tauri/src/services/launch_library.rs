@@ -1,16 +1,22 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use base64::Engine;
+use futures_util::{stream, StreamExt};
 use tracing::warn;
 
 use crate::{
     errors::{AppError, AppResult},
-    models::launch_library::{LaunchLibraryItem, LaunchLibraryResponse},
+    models::launch_library::{
+        LaunchCloudCatalogState, LaunchLibraryItem, LaunchLibraryResponse, LaunchTargetState,
+    },
     services::{
         app_context::AppContext,
         remote_exec::RemoteExec,
+        runtime_manager,
         shared_storage::{
             agent_handoff::{AgentAppRecord, AgentCatalogAppRecord},
+            docker_upload,
+            local_catalog::CatalogReadRequest,
             shared_storage_manager::SharedStorageManager,
         },
     },
@@ -26,6 +32,21 @@ pub(crate) struct LaunchLibraryEntry {
     pub personal_state_overlay_bundle_id: Option<String>,
 }
 
+impl LaunchLibraryEntry {
+    pub(crate) fn complete_bundle_for_restore(&self) -> Option<&str> {
+        if self.item.target_state != LaunchTargetState::Missing {
+            return None;
+        }
+        self.item.latest_bundle_id.as_deref()
+    }
+
+    fn set_target_state(&mut self, state: LaunchTargetState) {
+        self.item.target_state = state;
+        self.item.restore_required = self.complete_bundle_for_restore().is_some();
+        self.item.launchable = state == LaunchTargetState::Verified || self.item.restore_required;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LaunchPlan {
     Runtime(String),
@@ -34,70 +55,523 @@ enum LaunchPlan {
     Executable(String),
 }
 
+pub(crate) async fn docker_launch_library(
+    context: &AppContext,
+    instance_id: u64,
+    request: &CatalogReadRequest,
+) -> AppResult<LaunchLibraryResponse> {
+    let (catalog, inventory) = tokio::select! {
+        _ = request.cancelled() => return Err(AppError::Cancelled),
+        result = async {
+            let target = DockerLaunchTarget::connect(context, instance_id).await?;
+            Ok::<_, AppError>(tokio::join!(
+                docker_upload::launch_catalog_records(context, &target.remote, instance_id),
+                tokio::time::timeout(Duration::from_secs(30), docker_inventory(context, instance_id, &target)),
+            ))
+        } => result?,
+    };
+    request.check()?;
+    let mut restored_workspaces = Vec::new();
+    let (cloud_catalog_state, catalog_unavailable_reason, items) = match catalog {
+        Ok(None) => (
+            LaunchCloudCatalogState::NotChecked,
+            Some("Select an active Shared Storage profile to see its backups.".into()),
+            Vec::new(),
+        ),
+        Ok(Some(records)) => {
+            let state = if records.is_empty() {
+                LaunchCloudCatalogState::Empty
+            } else {
+                LaunchCloudCatalogState::Available
+            };
+            restored_workspaces.extend(records.iter().filter_map(|record| {
+                let workspace = DockerLegacyWorkspace::from_catalog(record)?;
+                Some((record.app_id.clone(), workspace))
+            }));
+            let items = merge_launch_library(Vec::new(), records)
+                .into_iter()
+                .map(|entry| LaunchLibraryItem {
+                    launch_method: "unavailable".into(),
+                    ..entry.item
+                })
+                .collect();
+            (state, None, items)
+        }
+        Err(error) => {
+            warn!(instance_id, %error, "Docker state-agent cloud catalog is unavailable");
+            (
+                LaunchCloudCatalogState::Failed,
+                Some("Shared Storage could not be read from this rental. Check the connection and try again.".into()),
+                Vec::new(),
+            )
+        }
+    };
+    let mut response = LaunchLibraryResponse {
+        instance_id,
+        launch_pc_available: true,
+        cloud_catalog_state,
+        catalog_read_only: true,
+        catalog_unavailable_reason,
+        inventory_unavailable_reason: None,
+        items,
+    };
+    match inventory
+        .map_err(|_| AppError::Timeout("Docker inventory timed out".into()))
+        .and_then(|result| result)
+    {
+        Ok(mut entries) => {
+            response.catalog_read_only = false;
+            for (app_id, workspace) in restored_workspaces {
+                if entries.iter().any(|entry| {
+                    entry.item.app_id == app_id
+                        && entry.item.target_state == LaunchTargetState::Verified
+                }) {
+                    continue;
+                }
+                if let Some(runtime) = workspace.find_runtime(&entries) {
+                    if runtime.item.target_state == LaunchTargetState::Verified {
+                        let mut item = runtime.clone();
+                        let runtime_id = item.item.app_id.clone();
+                        item.item.app_id = app_id.clone();
+                        entries.retain(|entry| {
+                            entry.item.app_id != app_id && entry.item.app_id != runtime_id
+                        });
+                        entries.push(item);
+                    }
+                }
+            }
+            response.items =
+                merge_catalog_items(entries.into_iter().map(|entry| entry.item), response.items);
+            for item in &mut response.items {
+                item.restore_required = item.in_shared_storage
+                    && item.latest_bundle_id.is_some()
+                    && item.target_state != LaunchTargetState::Verified;
+            }
+        }
+        Err(error) => {
+            warn!(instance_id, %error, "Docker launch inventory is unavailable");
+            response.inventory_unavailable_reason =
+                Some("Software on this Docker rental could not be checked.".into());
+        }
+    }
+    Ok(response)
+}
+
+/// The legacy archive path is derived the same way as Docker's restore root.
+/// The archived registry is only a source of metadata; it is never copied
+/// into the destination runtime registry.
+pub(crate) struct DockerLegacyWorkspace {
+    name: String,
+    archive_id: String,
+    source_executable: String,
+}
+
+impl DockerLegacyWorkspace {
+    pub(crate) fn from_catalog(record: &AgentCatalogAppRecord) -> Option<Self> {
+        Self::from_backup(
+            &record.app_id,
+            &record.display_name,
+            record.canonical_executable.as_deref()?,
+        )
+    }
+
+    pub(crate) fn from_backup(app_id: &str, name: &str, path: &str) -> Option<Self> {
+        let (_, anchor) = path.rsplit_once("/noland-runtime/app-data/")?;
+        let (source_id, tail) = anchor.split_once('/')?;
+        if !path.starts_with('/')
+            || uuid::Uuid::parse_str(source_id).ok()?.to_string() != source_id
+            || noland_runtime_contracts::storage::validate_relative(tail).is_err()
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\\'])
+            || name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self {
+            name: name.into(),
+            archive_id: blake3::hash(app_id.as_bytes()).to_hex().to_string(),
+            source_executable: path.into(),
+        })
+    }
+
+    fn find_runtime<'a>(
+        &self,
+        entries: &'a [LaunchLibraryEntry],
+    ) -> Option<&'a LaunchLibraryEntry> {
+        let parent = Path::new("/opt/noland/runtime/session/Games")
+            .join(&self.name)
+            .join("runtime-import")
+            .join(&self.archive_id)
+            .join("noland-runtime/workspaces");
+        let mut matching = entries.iter().filter(|entry| {
+            if !entry.item.app_id.starts_with("noland:runtime:") {
+                return false;
+            }
+            let Some(relative) = entry
+                .canonical_executable
+                .as_deref()
+                .and_then(|path| Path::new(path).strip_prefix(&parent).ok())
+                .and_then(Path::to_str)
+            else {
+                return false;
+            };
+            let Some((id, relative)) = relative.split_once('/') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && relative.strip_prefix("view/").is_some_and(|entry| {
+                    noland_runtime_contracts::storage::validate_relative(entry).is_ok()
+                })
+        });
+        let entry = matching.next()?;
+        matching.next().is_none().then_some(entry)
+    }
+
+    pub(crate) async fn register(
+        &self,
+        context: &AppContext,
+        remote: &RemoteExec,
+        instance_id: u64,
+    ) -> AppResult<bool> {
+        let pin = runtime_manager::docker_pin(context, instance_id)?;
+        let result = runtime_manager::run_docker(
+            remote,
+            &pin,
+            instance_id,
+            &[
+                "library-import",
+                &self.name,
+                &self.archive_id,
+                &self.source_executable,
+            ],
+        )
+        .await?;
+        result["imported"]
+            .as_bool()
+            .ok_or_else(|| AppError::State("Missing runtime import confirmation".into()))
+    }
+}
+
+pub(crate) fn merge_catalog_items(
+    inventory: impl IntoIterator<Item = LaunchLibraryItem>,
+    catalog: Vec<LaunchLibraryItem>,
+) -> Vec<LaunchLibraryItem> {
+    let mut items: BTreeMap<_, _> = inventory
+        .into_iter()
+        .map(|item| (item.app_id.clone(), item))
+        .collect();
+    for cloud in catalog {
+        if let Some(local) = items.get_mut(&cloud.app_id) {
+            local.in_shared_storage = true;
+            local.latest_bundle_id = cloud.latest_bundle_id;
+            local.source_labels.push("Shared Storage".into());
+            local.aliases = unique_aliases(
+                std::mem::take(&mut local.aliases)
+                    .into_iter()
+                    .chain(cloud.aliases)
+                    .chain([cloud.display_name])
+                    .collect(),
+                &local.display_name,
+            );
+        } else {
+            items.insert(cloud.app_id.clone(), cloud);
+        }
+    }
+    let mut items = items.into_values().collect::<Vec<_>>();
+    items.sort_by_cached_key(|item| item.display_name.to_ascii_lowercase());
+    items
+}
+
+struct DockerLaunchTarget {
+    remote: RemoteExec,
+    pin: std::path::PathBuf,
+}
+
+impl DockerLaunchTarget {
+    async fn connect(context: &AppContext, instance_id: u64) -> AppResult<Self> {
+        Ok(Self {
+            remote: docker_upload::remote(context, instance_id).await?,
+            pin: runtime_manager::docker_pin(context, instance_id)?,
+        })
+    }
+
+    async fn inventory(
+        &self,
+        context: &AppContext,
+        instance_id: u64,
+    ) -> AppResult<Vec<LaunchLibraryEntry>> {
+        let (records, runtime) = tokio::join!(
+            docker_upload::launch_app_records(context, &self.remote, instance_id),
+            runtime_manager::docker_status(&self.remote, &self.pin, instance_id),
+        );
+        let mut records = records?;
+        match runtime.and_then(runtime_manager::RuntimeStatus::registered_apps) {
+            Ok(apps) => records.extend(runtime_app_records(apps, "noland:runtime:")),
+            Err(error) => {
+                warn!(instance_id, %error, "Docker runtime applications could not be listed")
+            }
+        }
+        Ok(merge_launch_library(records, Vec::new()))
+    }
+}
+
+fn docker_launch_route(entry: &LaunchLibraryEntry) -> Option<(&'static str, String)> {
+    if let Some(id) = entry.item.app_id.strip_prefix("noland:runtime:") {
+        return uuid::Uuid::parse_str(id)
+            .ok()
+            .map(|id| ("runtime", id.to_string()));
+    }
+    match launch_plan(entry) {
+        Some(LaunchPlan::Steam(id)) => Some(("steam", id.to_string())),
+        _ => entry
+            .desktop_entry_id
+            .as_ref()
+            .filter(|id| valid_desktop_id(id))
+            .map(|id| ("desktop", id.clone())),
+    }
+}
+
+async fn docker_verified_targets(
+    remote: &RemoteExec,
+    pin: &Path,
+    instance_id: u64,
+    entries: &mut [LaunchLibraryEntry],
+) -> AppResult<()> {
+    for batch in entries.chunks_mut(100) {
+        let mut candidates = batch
+            .iter_mut()
+            .filter_map(|entry| {
+                let route = docker_launch_route(entry)?;
+                Some((entry, route))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            continue;
+        }
+        let routes = serde_json::to_string(
+            &candidates
+                .iter()
+                .map(|(_, route)| route)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| AppError::Serialization(error.to_string()))?;
+        let result =
+            runtime_manager::run_docker(remote, pin, instance_id, &["library-check", &routes])
+                .await?;
+        let states: Vec<LaunchTargetState> = serde_json::from_value(result)
+            .map_err(|error| AppError::Serialization(error.to_string()))?;
+        if states.len() != candidates.len() {
+            return Err(AppError::State(
+                "Incomplete Docker launch verification".into(),
+            ));
+        }
+        for ((entry, (route, _)), state) in candidates.drain(..).zip(states) {
+            entry.set_target_state(state);
+            entry.item.installed = state != LaunchTargetState::Missing;
+            entry.item.launch_method = route.into();
+        }
+    }
+    Ok(())
+}
+
+async fn docker_inventory(
+    context: &AppContext,
+    instance_id: u64,
+    target: &DockerLaunchTarget,
+) -> AppResult<Vec<LaunchLibraryEntry>> {
+    let mut entries = target.inventory(context, instance_id).await?;
+    docker_verified_targets(&target.remote, &target.pin, instance_id, &mut entries).await?;
+    Ok(entries)
+}
+
+pub(crate) struct DockerSoftwareLaunch {
+    target: DockerLaunchTarget,
+    instance_id: u64,
+    route: &'static str,
+    id: String,
+}
+
+impl DockerSoftwareLaunch {
+    pub(crate) async fn recent_operations(
+        &self,
+        context: &AppContext,
+        app_id: &str,
+    ) -> AppResult<serde_json::Value> {
+        docker_upload::launch_app_recent_operations(
+            context,
+            &self.target.remote,
+            self.instance_id,
+            app_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn launch(self) -> AppResult<()> {
+        runtime_manager::run_docker(
+            &self.target.remote,
+            &self.target.pin,
+            self.instance_id,
+            &["library-launch", self.route, &self.id],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn prepare_docker_software_launch(
+    context: &AppContext,
+    instance_id: u64,
+    app_id: &str,
+) -> AppResult<DockerSoftwareLaunch> {
+    let target = DockerLaunchTarget::connect(context, instance_id).await?;
+    let entries = target.inventory(context, instance_id).await?;
+    let mut entry = if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.item.app_id == app_id && docker_launch_route(entry).is_some())
+    {
+        entry.clone()
+    } else {
+        let catalog =
+            docker_upload::launch_catalog_records(context, &target.remote, instance_id).await?;
+        catalog
+            .as_ref()
+            .and_then(|records| records.iter().find(|record| record.app_id == app_id))
+            .and_then(DockerLegacyWorkspace::from_catalog)
+            .and_then(|workspace| workspace.find_runtime(&entries))
+            .cloned()
+            .ok_or_else(|| {
+                AppError::InvalidInput(
+                    "This application is not registered to launch on the Docker rental.".into(),
+                )
+            })?
+    };
+    docker_verified_targets(
+        &target.remote,
+        &target.pin,
+        instance_id,
+        std::slice::from_mut(&mut entry),
+    )
+    .await?;
+    let (route, id) = docker_launch_route(&entry)
+        .filter(|_| entry.item.target_state == LaunchTargetState::Verified)
+        .ok_or_else(|| {
+            AppError::InvalidInput(
+                "This application has no verified launch target on the Docker rental.".into(),
+            )
+        })?;
+    Ok(DockerSoftwareLaunch {
+        target,
+        instance_id,
+        route,
+        id,
+    })
+}
+
 pub(crate) async fn load_launch_library(
     context: &AppContext,
     remote: &RemoteExec,
     target_user: &str,
     instance_id: u64,
     launch_pc_available: bool,
-) -> AppResult<(LaunchLibraryResponse, Vec<LaunchLibraryEntry>)> {
-    let mut local = SharedStorageManager::list_agent_app_records(remote, target_user).await?;
+) -> AppResult<LaunchLibraryResponse> {
+    let (cloud_catalog_state, inventory_available, mut entries) =
+        load_launch_entries(context, remote, target_user, instance_id).await?;
+    stream::iter(&mut entries)
+        .for_each_concurrent(4, |entry| check_launch_target(remote, target_user, entry))
+        .await;
+    Ok(LaunchLibraryResponse {
+        instance_id,
+        launch_pc_available,
+        cloud_catalog_state,
+        catalog_read_only: false,
+        catalog_unavailable_reason: None,
+        inventory_unavailable_reason: (!inventory_available)
+            .then(|| "Software on this KVM rental could not be listed.".into()),
+        items: entries.into_iter().map(|entry| entry.item).collect(),
+    })
+}
+
+pub(crate) async fn load_launch_entries(
+    context: &AppContext,
+    remote: &RemoteExec,
+    target_user: &str,
+    instance_id: u64,
+) -> AppResult<(LaunchCloudCatalogState, bool, Vec<LaunchLibraryEntry>)> {
+    // Keep direct/shared callers (including MCP) outside VM bootstrap unless
+    // this instance has an admitted KVM backend. Catalog reads can install agents.
+    super::runtime_backend::require_streaming_backend(context, instance_id).await?;
+    let (local, runtime, catalog) = tokio::join!(
+        SharedStorageManager::list_agent_app_records(remote, target_user),
+        runtime_manager::apps(remote, target_user),
+        async {
+            if context
+                .state
+                .read()
+                .await
+                .shared_storage_profiles
+                .iter()
+                .filter(|profile| profile.active)
+                .count()
+                == 1
+            {
+                SharedStorageManager::list_agent_catalog_records(context, remote, target_user).await
+            } else {
+                Err(AppError::InvalidInput(
+                    "Select one active Shared Storage profile.".into(),
+                ))
+            }
+        },
+    );
+    let inventory_available = local.is_ok();
+    let mut local = local.unwrap_or_else(|error| {
+        warn!(instance_id, %error, "KVM launch inventory is unavailable");
+        Vec::new()
+    });
     // Optional companion failures must not make the normal library unavailable.
-    match super::runtime_manager::apps(remote, target_user).await {
-        Ok(apps) => local.extend(
-            apps.into_iter()
-                .filter(|a| a.profile == noland_runtime_contracts::PROFILE)
-                .map(|app| AgentAppRecord {
-                    app_id: format!("runtime:{}", app.id),
-                    display_name: app.name,
-                    canonical_executable: Some(app.file),
-                    desktop_entry_id: None,
-                    steam_app_id: None,
-                    launcher: Some("noland-runtime".into()),
-                    aliases: Vec::new(),
-                    icon_path: None,
-                }),
-        ),
+    match runtime {
+        Ok(apps) => local.extend(runtime_app_records(apps, "runtime:")),
         Err(error) => {
             warn!(%error, "Optional runtime library unavailable; keeping native/Steam routes")
         }
     }
-    let catalog = match SharedStorageManager::list_agent_catalog_records(
-        context,
-        remote,
-        target_user,
-    )
-    .await
-    {
-        Ok(catalog) => catalog,
+    let (state, entries) = merge_with_cloud_catalog(instance_id, local, catalog);
+    Ok((state, inventory_available, entries))
+}
+
+fn runtime_app_records(
+    apps: Vec<runtime_manager::RuntimeApp>,
+    prefix: &str,
+) -> impl Iterator<Item = AgentAppRecord> + '_ {
+    apps.into_iter()
+        .filter(|app| app.profile == noland_runtime_contracts::PROFILE)
+        .map(move |app| AgentAppRecord {
+            app_id: format!("{prefix}{}", app.id),
+            display_name: app.name,
+            canonical_executable: Some(app.file),
+            desktop_entry_id: None,
+            steam_app_id: None,
+            launcher: Some("noland-runtime".into()),
+            aliases: Vec::new(),
+            icon_path: None,
+        })
+}
+
+fn merge_with_cloud_catalog(
+    instance_id: u64,
+    local: Vec<AgentAppRecord>,
+    catalog: AppResult<Vec<AgentCatalogAppRecord>>,
+) -> (LaunchCloudCatalogState, Vec<LaunchLibraryEntry>) {
+    let (state, records) = match catalog {
+        Ok(records) if records.is_empty() => (LaunchCloudCatalogState::Empty, records),
+        Ok(records) => (LaunchCloudCatalogState::Available, records),
         Err(error) => {
             warn!(instance_id, %error, "Shared-storage catalog is unavailable; returning installed launch apps only");
-            Vec::new()
+            (LaunchCloudCatalogState::Failed, Vec::new())
         }
     };
-    let mut entries = merge_launch_library(local, catalog);
-    for entry in &mut entries {
-        if entry.item.installed && entry.item.launchable {
-            entry.item.launchable = match verify_entry_launch_target(remote, target_user, entry)
-                .await
-            {
-                Ok(verified) => verified,
-                Err(error) => {
-                    warn!(app_id = %entry.item.app_id, %error, "Could not verify installed launch target");
-                    false
-                }
-            };
-            if !entry.item.launchable {
-                entry.item.launch_method.clear();
-            }
-        }
-    }
-    let response = LaunchLibraryResponse {
-        instance_id,
-        launch_pc_available,
-        items: entries.iter().map(|entry| entry.item.clone()).collect(),
-    };
-    Ok((response, entries))
+    (state, merge_launch_library(local, records))
 }
 
 pub(crate) async fn launch_remote_software(
@@ -213,9 +687,10 @@ fn merge_launch_library(
                 display_name: display_name.clone(),
                 aliases: unique_aliases(app.aliases, &display_name),
                 installed: true,
+                target_state: LaunchTargetState::Unknown,
                 in_shared_storage: false,
                 latest_bundle_id: None,
-                source_labels: vec!["Installed".to_string()],
+                source_labels: vec!["Detected on this PC".to_string()],
                 launchable: false,
                 launch_method: String::new(),
                 restore_required: false,
@@ -227,7 +702,7 @@ fn merge_launch_library(
             launcher: app.launcher,
             personal_state_overlay_bundle_id: None,
         };
-        refresh_launchability(&mut entry);
+        refresh_launch_metadata(&mut entry);
         merged.insert(entry.item.app_id.clone(), entry);
     }
 
@@ -271,12 +746,11 @@ fn merge_launch_library(
             if existing.launcher.is_none() {
                 existing.launcher = app.launcher;
             }
-            refresh_launchability(existing);
+            refresh_launch_metadata(existing);
             continue;
         }
 
         let display_name = non_empty_or(&app.display_name, &app.app_id);
-        let restore_required = app.latest_complete_bundle_id.is_some();
         let personal_state_overlay_bundle_id =
             app.personal_state_overlay_bundle_id().map(str::to_owned);
         let mut entry = LaunchLibraryEntry {
@@ -285,12 +759,13 @@ fn merge_launch_library(
                 display_name: display_name.clone(),
                 aliases: unique_aliases(app.aliases, &display_name),
                 installed: false,
+                target_state: LaunchTargetState::Unknown,
                 in_shared_storage: true,
                 latest_bundle_id: app.latest_complete_bundle_id,
                 source_labels: vec!["Shared storage".to_string()],
                 launchable: false,
                 launch_method: String::new(),
-                restore_required,
+                restore_required: false,
                 artwork_key: display_name.clone(),
             },
             canonical_executable: app.canonical_executable,
@@ -299,8 +774,7 @@ fn merge_launch_library(
             launcher: app.launcher,
             personal_state_overlay_bundle_id,
         };
-        refresh_launchability(&mut entry);
-        entry.item.launchable = restore_required && entry.item.launchable;
+        refresh_launch_metadata(&mut entry);
         merged.insert(entry.item.app_id.clone(), entry);
     }
 
@@ -315,15 +789,9 @@ fn merge_launch_library(
     entries
 }
 
-fn refresh_launchability(entry: &mut LaunchLibraryEntry) {
+fn refresh_launch_metadata(entry: &mut LaunchLibraryEntry) {
     repair_entry_launch_metadata(entry);
-    let method = launch_method_for_entry(entry);
-    entry.item.launchable = if entry.item.installed {
-        method.is_some()
-    } else {
-        entry.item.restore_required && method.is_some()
-    };
-    entry.item.launch_method = method.unwrap_or_default();
+    entry.item.launch_method = launch_method_for_entry(entry).unwrap_or_default();
 }
 
 fn repair_entry_launch_metadata(entry: &mut LaunchLibraryEntry) {
@@ -338,101 +806,53 @@ fn repair_entry_launch_metadata(entry: &mut LaunchLibraryEntry) {
     }
 }
 
-pub(crate) async fn repair_entry_before_launch(entry: &mut LaunchLibraryEntry) -> AppResult<()> {
-    repair_entry_launch_metadata(entry);
-    if entry.item.launchable || !needs_steam_title_lookup(entry) {
-        return Ok(());
-    }
-    if let Some(app_id) = resolve_steam_app_id_by_title(entry).await? {
-        entry.steam_app_id = Some(app_id);
-        if entry.launcher.is_none() {
-            entry.launcher = Some("steam".to_string());
-        }
-        refresh_launchability(entry);
-    }
-    Ok(())
-}
-
-pub(crate) async fn verify_entry_launch_target(
+pub(crate) async fn check_launch_target(
     remote: &RemoteExec,
     target_user: &str,
-    entry: &LaunchLibraryEntry,
-) -> AppResult<bool> {
+    entry: &mut LaunchLibraryEntry,
+) {
+    let state = match verify_entry_launch_target(remote, target_user, entry).await {
+        Ok(state) => state,
+        Err(error) => {
+            warn!(app_id = %entry.item.app_id, %error, "Could not verify launch target");
+            LaunchTargetState::Unknown
+        }
+    };
+    entry.set_target_state(state);
+}
+
+async fn verify_entry_launch_target(
+    remote: &RemoteExec,
+    target_user: &str,
+    entry: &mut LaunchLibraryEntry,
+) -> AppResult<LaunchTargetState> {
+    if launch_plan(entry).is_none() && needs_steam_title_lookup(entry) {
+        entry.steam_app_id = tokio::time::timeout(
+            Duration::from_secs(10),
+            resolve_steam_app_id_by_title(entry),
+        )
+        .await
+        .map_err(|_| AppError::Timeout("Steam title lookup did not finish".into()))??;
+        refresh_launch_metadata(entry);
+    }
     let Some(plan) = launch_plan(entry) else {
-        return Ok(false);
+        return Ok(LaunchTargetState::Unknown);
     };
-    let script = match plan {
-        LaunchPlan::Runtime(id) => format!(
-            "test -x /usr/local/bin/noland-runtime && /usr/local/bin/noland-runtime status --json | python3 -c {}",
-            shell_quote(&format!("import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get('installed') and any(a.get('id') == {id:?} for a in s.get('apps', [])) else 1)"))
-        ),
-        LaunchPlan::Executable(executable) => format!(
-            "path={}\ncase \"$path\" in */*) case \"$path\" in *.[jJ][aA][rR]|*.[eE][xX][eE]) test -f \"$path\" ;; *) test -f \"$path\" -a -x \"$path\" ;; esac ;; *) command -v \"$path\" >/dev/null 2>&1 ;; esac",
-            shell_quote(&executable)
-        ),
-        LaunchPlan::Desktop(desktop_id) => format!(
-            r#"python3 - <<'PY'
-import os
-import pathlib
-import shlex
-import shutil
-
-desktop_id = {desktop_id}
-roots = [
-    pathlib.Path.home() / '.local/share/applications',
-    pathlib.Path('/usr/local/share/applications'),
-    pathlib.Path('/usr/share/applications'),
-]
-for root in roots:
-    desktop = root / f'{{desktop_id}}.desktop'
-    if not desktop.is_file():
-        continue
-    exec_line = next((line.split('=', 1)[1].strip() for line in desktop.read_text(errors='ignore').splitlines() if line.startswith('Exec=')), '')
-    try:
-        args = shlex.split(exec_line)
-    except ValueError:
-        continue
-    while args and ('=' in args[0] and not args[0].startswith('/')):
-        args.pop(0)
-    if args and args[0] == 'env':
-        args.pop(0)
-        while args and ('=' in args[0] and not args[0].startswith('/')):
-            args.pop(0)
-    if not args:
-        continue
-    executable = os.path.expanduser(args[0])
-    if ('/' in executable and os.path.isfile(executable) and os.access(executable, os.X_OK)) or shutil.which(executable):
-        raise SystemExit(0)
-raise SystemExit(1)
-PY"#,
-            desktop_id = shell_quote(&desktop_id)
-        ),
-        LaunchPlan::Steam(app_id) => format!(
-            r#"python3 - <<'PY'
-import pathlib
-import re
-
-app_id = {app_id}
-roots = [
-    pathlib.Path.home() / '.steam/steam/steamapps',
-    pathlib.Path.home() / '.steam/debian-installation/steamapps',
-    pathlib.Path.home() / '.local/share/Steam/steamapps',
-    pathlib.Path.home() / '.var/app/com.valvesoftware.Steam/data/Steam/steamapps',
-]
-for root in roots:
-    manifest = root / f'appmanifest_{{app_id}}.acf'
-    if not manifest.is_file():
-        continue
-    match = re.search(r'"installdir"\s+"([^"]+)"', manifest.read_text(errors='ignore'), re.I)
-    if not match:
-        continue
-    install = root / 'common' / match.group(1)
-    if install.is_dir() and any(path.is_file() for path in install.rglob('*')):
-        raise SystemExit(0)
-raise SystemExit(1)
-PY"#
-        ),
+    let (route, target) = match plan {
+        LaunchPlan::Runtime(id) => ("runtime", id),
+        LaunchPlan::Executable(executable) => ("executable", executable),
+        LaunchPlan::Desktop(desktop_id) => ("desktop", desktop_id),
+        LaunchPlan::Steam(app_id) => ("steam", app_id.to_string()),
     };
+    let script = format!(
+        "python3 - {route} {target} {executable} {steam_dir} <<'PY'\n{LAUNCH_TARGET_PROBE}\nPY",
+        target = shell_quote(&target),
+        executable = shell_quote(entry.canonical_executable.as_deref().unwrap_or_default()),
+        steam_dir = shell_quote(&steam_install_dir_hint(
+            entry,
+            entry.steam_app_id.unwrap_or(0)
+        )),
+    );
     let output = run_remote_user_script(
         remote,
         target_user,
@@ -441,8 +861,150 @@ PY"#
         "launch target verification failed",
     )
     .await?;
-    Ok(output.status_code == 0)
+    interpret_launch_probe(output.status_code, &output.stdout).ok_or_else(|| {
+        AppError::Command(format!(
+            "Unrecognized launch target probe result (exit {}): {}",
+            output.status_code,
+            output.stderr.trim()
+        ))
+    })
 }
+
+fn interpret_launch_probe(status_code: i32, stdout: &str) -> Option<LaunchTargetState> {
+    // Only the probe itself can assert absence. A generic nonzero exit could be
+    // an SSH, sudo, interpreter, parser or filesystem error.
+    match (status_code, stdout.trim()) {
+        (0, "noland-target:verified") => Some(LaunchTargetState::Verified),
+        (0, "noland-target:missing") => Some(LaunchTargetState::Missing),
+        _ => None,
+    }
+}
+
+const LAUNCH_TARGET_PROBE: &str = r#"
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+
+route, target, known_executable, steam_dir = sys.argv[1:]
+
+def path_stat(path):
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
+
+def executable_present(program, portable=False):
+    if not program or program.startswith(('-', '%')):
+        raise ValueError('Unrecognized executable')
+    if '/' in program:
+        candidates = [Path(program).expanduser()]
+    else:
+        candidates = [Path(directory) / program for directory in os.get_exec_path()]
+    unusable = False
+    for path in candidates:
+        info = path_stat(path)
+        if info is not None:
+            if stat.S_ISREG(info.st_mode) and (
+                (portable and path.suffix.lower() in ('.jar', '.exe')) or os.access(path, os.X_OK)
+            ):
+                return True
+            unusable = True
+    if unusable:
+        raise ValueError('Target exists but cannot be executed')
+    return False
+
+def desktop_present(desktop_id):
+    data_home = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+    data_dirs = (os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':')
+    filename = desktop_id if desktop_id.endswith('.desktop') else desktop_id + '.desktop'
+    for root in [data_home, *(Path(path) for path in data_dirs if path)]:
+        desktop = root / 'applications' / filename
+        if path_stat(desktop) is None:
+            continue
+        exec_line = ''
+        in_entry = False
+        for line in desktop.read_text().splitlines():
+            if line.startswith('['):
+                in_entry = line == '[Desktop Entry]'
+            elif in_entry and line.startswith('Exec='):
+                exec_line = line[5:]
+                break
+        args = shlex.split(exec_line)
+        modified_path = False
+        if args and Path(args[0]).name == 'env':
+            args.pop(0)
+        while args and '=' in args[0] and not args[0].startswith('/'):
+            modified_path |= args.pop(0).startswith('PATH=')
+        if not args or (modified_path and not args[0].startswith('/')):
+            raise ValueError('No unambiguous executable in desktop entry')
+        return executable_present(args[0])
+    return False
+
+def raise_walk_error(error):
+    raise error
+
+def steam_present(app_id):
+    home = Path.home()
+    roots = [home / path for path in (
+        '.steam/steam/steamapps', '.steam/debian-installation/steamapps',
+        '.local/share/Steam/steamapps', '.var/app/com.valvesoftware.Steam/data/Steam/steamapps',
+    )] + [Path('/usr/share/steam/steamapps')]
+    known_roots = {root.resolve() for root in roots}
+    uncertain = False
+    for root in roots:
+        # The normal Steam route checks standard libraries. Never infer
+        # absence if the catalogue points outside those libraries.
+        folders = root / 'libraryfolders.vdf'
+        if path_stat(folders) is not None:
+            locations = re.findall(r'^\s*"(?:path|\d+)"\s+"(/[^"\r\n]+)"', folders.read_text(), re.M | re.I)
+            if not locations or any((Path(path) / 'steamapps').resolve() not in known_roots for path in locations):
+                uncertain = True
+        manifest = root / f'appmanifest_{app_id}.acf'
+        if path_stat(manifest) is None:
+            if path_stat(root / 'common' / steam_dir) is not None:
+                uncertain = True
+            continue
+        match = re.search(r'"installdir"\s+"([^"]+)"', manifest.read_text(), re.I)
+        if not match or Path(match[1]).name != match[1] or match[1] in ('.', '..'):
+            raise ValueError('Unrecognized Steam install directory')
+        install = root / 'common' / match[1]
+        info = path_stat(install)
+        if info is not None:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError('Steam installation path is not a directory')
+            for directory, _, files in os.walk(install, onerror=raise_walk_error):
+                for name in files:
+                    info = path_stat(Path(directory) / name)
+                    if info is not None and stat.S_ISREG(info.st_mode):
+                        return True
+    if uncertain:
+        raise ValueError('Steam files may still exist without a verified manifest')
+    return False
+
+def runtime_present(app_id):
+    binary = '/usr/local/bin/noland-runtime'
+    result = subprocess.run([binary, 'status', '--json'], check=True, stdout=subprocess.PIPE)
+    status = json.loads(result.stdout)
+    if status['installed'] is not True or not isinstance(status['apps'], list):
+        raise ValueError('Portable runtime status is unavailable')
+    for app in status['apps']:
+        if app['id'] == app_id:
+            return executable_present(app['file'], portable=True)
+    return False
+
+if route == 'executable':
+    present = executable_present(target, portable=True)
+else:
+    present = {'desktop': desktop_present, 'runtime': runtime_present, 'steam': steam_present}[route](target)
+    if not present and known_executable and executable_present(known_executable, portable=True):
+        raise ValueError('Launcher target was not found but its known executable still exists')
+print('noland-target:verified' if present else 'noland-target:missing')
+"#;
 
 fn launch_plan(entry: &LaunchLibraryEntry) -> Option<LaunchPlan> {
     if entry.launcher.as_deref() == Some("noland-runtime") {
@@ -1119,12 +1681,132 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        executable_search_terms, launch_plan, launch_script, merge_launch_library,
-        repair_entry_launch_metadata, select_steam_app_id, steam_install_dir_hint, AgentAppRecord,
-        AgentCatalogAppRecord, LaunchLibraryEntry, LaunchPlan, SteamStoreSearchItem,
-        SteamStoreSearchResponse,
-    };
+    use super::*;
+
+    #[test]
+    fn restored_workspace_recognizes_only_a_runtime_entry_in_the_apps_archive() {
+        let record: AgentCatalogAppRecord = serde_json::from_value(serde_json::json!({
+            "app_id": "exe:fixture:0-0",
+            "display_name": "Fixture",
+            "canonical_executable": "/home/user/.local/share/noland-runtime/app-data/92a039e1-ec55-4d1d-b214-cc70418b11d5/Games/Fixture/fixture"
+        })).unwrap();
+        let workspace = DockerLegacyWorkspace::from_catalog(&record).unwrap();
+        let file = format!(
+            "/opt/noland/runtime/session/Games/Fixture/runtime-import/{}/noland-runtime/workspaces/3796b5f2-e05f-4509-b12b-3424c4d9c324/view/fixture",
+            workspace.archive_id
+        );
+        let records = runtime_app_records(
+            vec![runtime_manager::RuntimeApp {
+                id: "178c934c-7783-4482-9903-03d3f5ac30e7".into(),
+                name: "Fixture".into(),
+                file,
+                profile: noland_runtime_contracts::PROFILE.into(),
+            }],
+            "noland:runtime:",
+        )
+        .collect();
+        let mut entries = merge_launch_library(records, Vec::new());
+        assert!(workspace.find_runtime(&entries).is_some());
+
+        entries[0].canonical_executable = Some("/tmp/Fixture/fixture".into());
+        assert!(workspace.find_runtime(&entries).is_none());
+    }
+
+    #[test]
+    fn profile_catalog_keeps_cloud_only_apps_without_enabling_docker_restore() {
+        let local = AgentAppRecord {
+            app_id: "steam:480".into(),
+            display_name: "Spacewar".into(),
+            canonical_executable: None,
+            desktop_entry_id: None,
+            steam_app_id: Some(480),
+            launcher: Some("steam".into()),
+            aliases: vec![],
+            icon_path: None,
+        };
+        let mut entries = merge_launch_library(vec![local], vec![]);
+        let mut backup = entries[0].item.clone();
+        backup.installed = false;
+        backup.in_shared_storage = true;
+        backup.latest_bundle_id = Some("complete-bundle".into());
+        backup.display_name = "Spacewar Cloud".into();
+        let settings = LaunchLibraryItem {
+            app_id: "desktop:settings-only".into(),
+            display_name: "Settings Only".into(),
+            latest_bundle_id: None,
+            ..backup.clone()
+        };
+        let cloud_only = LaunchLibraryItem {
+            app_id: "steam:481".into(),
+            display_name: "Other Game".into(),
+            ..backup.clone()
+        };
+        entries[0].set_target_state(LaunchTargetState::Verified);
+
+        let items = merge_catalog_items(
+            entries.into_iter().map(|entry| entry.item),
+            vec![backup, settings, cloud_only],
+        );
+        assert_eq!(items.len(), 3);
+        let installed = items
+            .iter()
+            .find(|item| item.app_id == "steam:480")
+            .unwrap();
+        assert!(installed.installed && installed.launchable && installed.in_shared_storage);
+        assert_eq!(installed.display_name, "Spacewar");
+        assert_eq!(installed.aliases, ["Spacewar Cloud"]);
+        for item in items.iter().filter(|item| item.app_id != "steam:480") {
+            assert!(item.in_shared_storage);
+            assert!(!item.installed && !item.launchable && !item.restore_required);
+        }
+    }
+
+    #[test]
+    fn unavailable_and_empty_catalog_keep_local_entries_but_report_different_states() {
+        let local = vec![AgentAppRecord {
+            app_id: "steam:480".into(),
+            display_name: "Spacewar".into(),
+            canonical_executable: None,
+            desktop_entry_id: None,
+            steam_app_id: Some(480),
+            launcher: Some("steam".into()),
+            aliases: vec![],
+            icon_path: None,
+        }];
+        let (empty, local_only) = merge_with_cloud_catalog(1, local.clone(), Ok(vec![]));
+        let (failed, failed_local) = merge_with_cloud_catalog(
+            1,
+            local,
+            Err(AppError::Timeout("catalogue timed out".into())),
+        );
+        assert_eq!(empty, LaunchCloudCatalogState::Empty);
+        assert_eq!(failed, LaunchCloudCatalogState::Failed);
+        assert_eq!(local_only[0].item, failed_local[0].item);
+        assert!(failed_local[0].item.installed);
+        assert!(!failed_local[0].item.in_shared_storage);
+    }
+
+    #[test]
+    fn only_a_successful_explicit_probe_can_report_absence() {
+        assert_eq!(
+            interpret_launch_probe(0, "noland-target:verified\n"),
+            Some(LaunchTargetState::Verified)
+        );
+        assert_eq!(
+            interpret_launch_probe(0, "noland-target:missing\n"),
+            Some(LaunchTargetState::Missing)
+        );
+        for (code, output) in [
+            (1, ""),   // sudo or script failure
+            (127, ""), // missing interpreter
+            (255, ""), // SSH failure
+            (1, "noland-target:missing"),
+            (0, ""),
+            (0, "noland-target:missing\nnoland-target:verified"),
+        ] {
+            assert_eq!(interpret_launch_probe(code, output), None);
+        }
+    }
 
     #[test]
     fn runtime_route_is_explicit_and_does_not_inherit_parent_environment() {
@@ -1156,7 +1838,8 @@ mod tests {
 
     #[test]
     fn merges_installed_and_cloud_entries_by_app_id() {
-        let entries = merge_launch_library(
+        let (state, mut entries) = merge_with_cloud_catalog(
+            1,
             vec![AgentAppRecord {
                 app_id: "steam:480".to_string(),
                 display_name: "Spacewar".to_string(),
@@ -1167,7 +1850,7 @@ mod tests {
                 aliases: vec!["Space War".to_string()],
                 icon_path: None,
             }],
-            vec![AgentCatalogAppRecord {
+            Ok(vec![AgentCatalogAppRecord {
                 app_id: "steam:480".to_string(),
                 display_name: "Spacewar Cloud".to_string(),
                 aliases: Vec::new(),
@@ -1181,9 +1864,10 @@ mod tests {
                 latest_personal_state_bundle_id: None,
                 latest_complete_captured_at: Some("2026-09-21T00:00:00Z".to_string()),
                 latest_personal_state_captured_at: None,
-            }],
+            }]),
         );
 
+        assert_eq!(state, LaunchCloudCatalogState::Available);
         assert_eq!(entries.len(), 1);
         let item = &entries[0].item;
         assert!(item.installed);
@@ -1192,11 +1876,29 @@ mod tests {
         assert_eq!(item.launch_method, "steam");
         assert_eq!(item.latest_bundle_id.as_deref(), Some("bundle-1"));
         assert!(item.aliases.contains(&"Spacewar Cloud".to_string()));
+
+        let entry = &mut entries[0];
+        assert_eq!(entry.item.target_state, LaunchTargetState::Unknown);
+        assert!(!entry.item.launchable);
+        assert_eq!(entry.complete_bundle_for_restore(), None);
+
+        entry.set_target_state(LaunchTargetState::Verified);
+        assert!(entry.item.launchable);
+        assert_eq!(entry.complete_bundle_for_restore(), None);
+
+        entry.set_target_state(LaunchTargetState::Missing);
+        assert!(entry.item.installed);
+        assert!(entry.item.launchable && entry.item.restore_required);
+        assert_eq!(entry.complete_bundle_for_restore(), Some("bundle-1"));
+
+        entry.set_target_state(LaunchTargetState::Unknown);
+        assert!(!entry.item.launchable && !entry.item.restore_required);
+        assert_eq!(entry.complete_bundle_for_restore(), None);
     }
 
     #[test]
-    fn personal_state_only_cloud_entry_is_not_claimed_as_launchable() {
-        let entries = merge_launch_library(
+    fn personal_state_only_cloud_entry_is_not_claimed_as_restorable() {
+        let mut entries = merge_launch_library(
             vec![],
             vec![AgentCatalogAppRecord {
                 app_id: "desktop:pcsx2".to_string(),
@@ -1216,14 +1918,17 @@ mod tests {
         );
 
         assert_eq!(entries.len(), 1);
-        assert!(!entries[0].item.restore_required);
-        assert!(!entries[0].item.launchable);
-        assert!(entries[0].item.latest_bundle_id.is_none());
+        let entry = &mut entries[0];
+        entry.set_target_state(LaunchTargetState::Missing);
+        assert!(!entry.item.restore_required);
+        assert!(!entry.item.launchable);
+        assert_eq!(entry.complete_bundle_for_restore(), None);
+        assert!(entry.item.latest_bundle_id.is_none());
     }
 
     #[test]
     fn newer_personal_state_is_selected_as_a_post_baseline_overlay() {
-        let entries = merge_launch_library(
+        let mut entries = merge_launch_library(
             vec![],
             vec![AgentCatalogAppRecord {
                 app_id: "desktop:game".to_string(),
@@ -1250,6 +1955,14 @@ mod tests {
             entries[0].personal_state_overlay_bundle_id.as_deref(),
             Some("state")
         );
+        let entry = &mut entries[0];
+        assert!(!entry.item.installed && !entry.item.launchable);
+        entry.set_target_state(LaunchTargetState::Missing);
+        assert_eq!(entry.complete_bundle_for_restore(), Some("baseline"));
+        assert!(entry.item.restore_required);
+        entry.set_target_state(LaunchTargetState::Verified);
+        assert_eq!(entry.complete_bundle_for_restore(), None);
+        assert!(!entry.item.installed && entry.item.launchable);
     }
 
     #[test]
@@ -1293,6 +2006,7 @@ mod tests {
                 display_name: "R.E.P.O.".to_string(),
                 aliases: vec!["REPO".to_string()],
                 installed: true,
+                target_state: LaunchTargetState::Verified,
                 in_shared_storage: false,
                 latest_bundle_id: None,
                 source_labels: vec![],
@@ -1330,6 +2044,7 @@ mod tests {
                 display_name: "Cyberpunk 2077".to_string(),
                 aliases: vec!["Cyberpunk".to_string()],
                 installed: true,
+                target_state: LaunchTargetState::Verified,
                 in_shared_storage: false,
                 latest_bundle_id: None,
                 source_labels: vec![],
@@ -1378,7 +2093,7 @@ mod tests {
 
         let steam = records(Some(" Steam "));
         assert_eq!(launch_plan(&steam[0]), Some(LaunchPlan::Steam(3241660)));
-        assert!(steam[0].item.launchable);
+        assert!(!steam[0].item.launchable);
         assert_eq!(steam[0].item.launch_method, "steam");
 
         let unconfirmed = records(None);
@@ -1408,7 +2123,7 @@ mod tests {
     }
 
     #[test]
-    fn steam_launcher_without_an_id_is_launchable_via_title_lookup() {
+    fn steam_launcher_without_an_id_requires_title_lookup_and_verification() {
         let entries = merge_launch_library(
             vec![AgentAppRecord {
                 app_id: "steam:unknown".to_string(),
@@ -1424,7 +2139,9 @@ mod tests {
         );
 
         assert_eq!(launch_plan(&entries[0]), None);
-        assert!(entries[0].item.launchable);
+        assert!(needs_steam_title_lookup(&entries[0]));
+        assert_eq!(entries[0].item.target_state, LaunchTargetState::Unknown);
+        assert!(!entries[0].item.launchable);
         assert_eq!(entries[0].item.launch_method, "steam_lookup");
     }
 
@@ -1507,6 +2224,7 @@ mod tests {
                 display_name: "R.E.P.O.".to_string(),
                 aliases: vec![],
                 installed: true,
+                target_state: LaunchTargetState::Unknown,
                 in_shared_storage: false,
                 latest_bundle_id: None,
                 source_labels: vec![],
@@ -1538,6 +2256,7 @@ mod tests {
                 display_name: "O'Brien: The / Test".to_string(),
                 aliases: vec![],
                 installed: true,
+                target_state: LaunchTargetState::Verified,
                 in_shared_storage: false,
                 latest_bundle_id: None,
                 source_labels: vec![],
@@ -1564,6 +2283,7 @@ mod tests {
                 display_name: "Cyberpunk 2077".to_string(),
                 aliases: vec!["Cyberpunk".to_string()],
                 installed: true,
+                target_state: LaunchTargetState::Verified,
                 in_shared_storage: false,
                 latest_bundle_id: None,
                 source_labels: vec![],

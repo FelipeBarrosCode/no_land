@@ -39,3 +39,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

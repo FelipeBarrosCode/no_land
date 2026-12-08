@@ -1627,7 +1627,16 @@ fn resolve_destination(roots: &LogicalRootMap, file: &ManifestFile) -> Result<(P
     let root = roots
         .resolve(&logical)
         .ok_or_else(|| StateError::NotFound(format!("logical root {}", file.logical_root)))?;
-    let root = canonicalize_root_if_present(root)?;
+    // Custom roots are exact destination bindings from the agent. They must not
+    // be redirected by a link inserted after the agent's scope preflight.
+    let root = if matches!(logical, LogicalRoot::NolandCustomRoot { .. }) {
+        for ancestor in root.ancestors() {
+            validate_directory_component(ancestor)?;
+        }
+        root
+    } else {
+        canonicalize_root_if_present(root)?
+    };
     let destination = join_validated(&root, &file.relative_path)?;
     Ok((root, destination))
 }

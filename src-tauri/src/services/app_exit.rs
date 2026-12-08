@@ -1,10 +1,16 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+
+use super::{
+    app_context::AppContext, instance_lifecycle::InstanceLifecycleService,
+    provider_creation::ProviderCreationService, vast_api::VastApiClient,
+};
 
 pub const QUIT_REQUESTED_EVENT: &str = "app:quit-requested";
 pub const QUIT_DISMISSED_EVENT: &str = "app:quit-dismissed";
@@ -21,6 +27,7 @@ struct QuitRequest {
     handled: bool,
     presented: bool,
     fallback: bool,
+    cleanup_running: bool,
     generation: u64,
 }
 
@@ -48,26 +55,47 @@ impl AppExitState {
 
     fn take_request(&self) -> bool {
         let mut state = self.request.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.pending || state.fallback || state.handled {
+        if !state.pending || state.fallback || state.handled || state.cleanup_running {
             return false;
         }
         state.handled = true;
         true
     }
 
-    fn cancel(&self) {
+    fn cancel(&self) -> bool {
         let mut state = self.request.lock().unwrap_or_else(|e| e.into_inner());
-        if state.fallback {
-            return;
+        if state.fallback || state.cleanup_running {
+            return false;
         }
         state.pending = false;
         state.handled = false;
         state.presented = false;
+        true
+    }
+
+    fn begin_cleanup(
+        &self,
+        fallback_generation: Option<u64>,
+    ) -> Result<ConfirmedCleanup<'_>, String> {
+        let mut state = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        let confirmed_dialog = match fallback_generation {
+            Some(generation) => state.fallback && state.generation == generation,
+            None => state.presented && !state.fallback,
+        };
+        if !state.pending || !confirmed_dialog || state.cleanup_running {
+            return Err(
+                "There is no available quit confirmation, or rental cleanup is already running."
+                    .into(),
+            );
+        }
+        state.cleanup_running = true;
+        state.fallback = false;
+        Ok(ConfirmedCleanup(self))
     }
 
     fn present(&self) -> bool {
         let mut state = self.request.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.pending || state.fallback {
+        if !state.pending || state.fallback || state.cleanup_running {
             return false;
         }
         state.presented = true;
@@ -76,7 +104,12 @@ impl AppExitState {
 
     fn claim_fallback(&self, generation: u64) -> bool {
         let mut state = self.request.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation != generation || !state.pending || state.presented || state.fallback {
+        if state.generation != generation
+            || !state.pending
+            || state.presented
+            || state.fallback
+            || state.cleanup_running
+        {
             return false;
         }
         state.fallback = true;
@@ -91,6 +124,155 @@ impl AppExitState {
         state.fallback = false;
         true
     }
+}
+
+struct ConfirmedCleanup<'a>(&'a AppExitState);
+impl Drop for ConfirmedCleanup<'_> {
+    fn drop(&mut self) {
+        self.0
+            .request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cleanup_running = false;
+    }
+}
+
+struct RentalCleanupGate(Arc<AtomicBool>);
+impl Drop for RentalCleanupGate {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn remaining_rentals(instances: Vec<crate::models::vast::VastInstance>) -> Vec<u64> {
+    let mut ids = instances
+        .into_iter()
+        .filter(|instance| {
+            !matches!(
+                instance.status.trim().to_ascii_lowercase().as_str(),
+                "destroyed" | "deleted"
+            )
+        })
+        .map(|instance| instance.id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids
+}
+
+async fn list_for_quit(api: &VastApiClient) -> Result<Vec<u64>, String> {
+    tokio::time::timeout(Duration::from_secs(25), api.list_instances()).await
+        .map_err(|_| "Timed out verifying the Vast.ai rental list. No Land is still open.".to_owned())?
+        .map(remaining_rentals)
+        .map_err(|_| "Could not verify the Vast.ai rental list. Check the account and connection; No Land is still open.".into())
+}
+
+async fn destroy_rentals_and_quit(
+    app: &AppHandle,
+    fallback_generation: Option<u64>,
+) -> Result<(), String> {
+    let exit_state = app.state::<AppExitState>();
+    let _confirmation = exit_state.begin_cleanup(fallback_generation)?;
+    let context = app.try_state::<AppContext>().ok_or_else(|| {
+        "No Land is still starting. Wait for it to finish and try quitting again.".to_owned()
+    })?;
+    let _gate = {
+        let provisioning = context.orchestration_guard.lock().await;
+        context.quit_rental_cleanup.store(true, Ordering::SeqCst);
+        let gate = RentalCleanupGate(context.quit_rental_cleanup.clone());
+        if *provisioning {
+            context.cancel_requested.store(true, Ordering::SeqCst);
+        }
+        *context.pending_start.lock().await = None;
+        gate
+    };
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let running = *context.orchestration_guard.lock().await;
+            if !running { break; }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }).await.map_err(|_| "Provisioning has not reached a safe stop. No rentals were destroyed; try again when provisioning stops.".to_owned())?;
+
+    let state = context.load_state().await;
+    let api_key = state.credentials.vast_api_key;
+    if api_key.trim().is_empty() {
+        if state.instance.instance_id.is_some()
+            || !state.provisioned_servers.is_empty()
+            || state.pending_provider_creation.is_some()
+        {
+            return Err("No Land still tracks rentals or a pending request. Reconnect the Vast.ai account before quitting.".into());
+        }
+    } else {
+        let api = VastApiClient::new(
+            context.http_client.clone(),
+            context.config.vast_base_url.clone(),
+            api_key.clone(),
+        );
+        if state.pending_provider_creation.is_some() {
+            tokio::time::timeout(Duration::from_secs(25), ProviderCreationService::recover(context.inner(), &api))
+                .await.map_err(|_| "An earlier rental request is not resolved. No Land is still open.".to_owned())?
+                .map_err(|_| "An earlier rental request may have succeeded. Resolve the pending rental in Vast.ai before quitting.".to_owned())?;
+        }
+        let rentals = list_for_quit(&api).await?;
+        let mut unconfirmed = Vec::new();
+        for id in rentals {
+            if context.load_state().await.credentials.vast_api_key != api_key {
+                return Err(
+                    "The Vast.ai account changed during cleanup. No Land is still open.".into(),
+                );
+            }
+            let result = tokio::time::timeout(Duration::from_secs(65), async {
+                let reservation =
+                    InstanceLifecycleService::reserve_destroy(context.inner(), id).await?;
+                if let Some(moonlight) =
+                    app.try_state::<crate::moonlight::composition::MoonlightManager>()
+                {
+                    // A stale SSH tunnel must not strand a billing rental.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        crate::commands::teardown_local_instance_session(
+                            app,
+                            context.inner(),
+                            moonlight.inner(),
+                            id,
+                        ),
+                    )
+                    .await;
+                }
+                InstanceLifecycleService::destroy_instance(
+                    context.inner(),
+                    reservation,
+                    Some(&api_key),
+                )
+                .await
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                unconfirmed.push(id);
+            }
+        }
+        let remaining = list_for_quit(&api).await?;
+        let latest = context.load_state().await;
+        if latest.credentials.vast_api_key != api_key || latest.pending_provider_creation.is_some()
+        {
+            return Err(
+                "The account or a pending rental changed during cleanup. No Land is still open."
+                    .into(),
+            );
+        }
+        if !remaining.is_empty() {
+            let affected = remaining
+                .iter()
+                .take(8)
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("{} rental(s) remain on Vast.ai ({}). {} destroy request(s) could not be confirmed. No Land is still open; review the rentals or try again.", remaining.len(), affected, unconfirmed.len()));
+        }
+    }
+    exit_state.approve();
+    app.exit(0);
+    Ok(())
 }
 
 /// Called synchronously from BOTH native main-window CloseRequested and Quit.
@@ -121,13 +303,23 @@ pub fn request_app_quit(app: &AppHandle) {
             None => 0,
         };
         let handle = app.clone();
-        app.dialog().message(format!("Quit Noland Connect? Cloud PCs are NOT stopped or deleted and may continue billing. {jobs} local agent jobs are active. Agent connections will disconnect; remote work may continue."))
-            .title("Quit Noland Connect")
-            .buttons(MessageDialogButtons::OkCancelCustom("Quit — leave cloud PCs running".into(), "Keep app open".into()))
+        app.dialog().message(format!("Permanently destroy all rentals on the connected Vast.ai account and quit? This skips backups. Unsaved data will be lost. {jobs} local agent jobs will be interrupted."))
+            .title("Destroy all rentals and quit")
+            .buttons(MessageDialogButtons::OkCancelCustom("Destroy all rentals and quit".into(), "Keep app open".into()))
             .show(move |quit| {
-                let state = handle.state::<AppExitState>();
-                if !state.finish_fallback(generation) {return;}
-                if quit { state.approve(); handle.exit(0); } else { state.cancel(); let _ = handle.emit_to("main", QUIT_DISMISSED_EVENT, ()); }
+                if !quit {
+                    let state = handle.state::<AppExitState>();
+                    if state.finish_fallback(generation) && state.cancel() {
+                        let _ = handle.emit_to("main", QUIT_DISMISSED_EVENT, ());
+                    }
+                    return;
+                }
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = destroy_rentals_and_quit(&handle, Some(generation)).await {
+                        handle.state::<AppExitState>().cancel();
+                        handle.dialog().message(error).title("No Land is still open").show(|_| {});
+                    }
+                });
             });
     });
 }
@@ -137,7 +329,9 @@ pub fn cancel_app_quit(app: AppHandle, window: WebviewWindow) -> Result<(), Stri
     if window.label() != "main" {
         return Err("Only the main window can cancel exit".into());
     }
-    app.state::<AppExitState>().cancel();
+    if !app.state::<AppExitState>().cancel() {
+        return Err("Wait for rental cleanup to finish.".into());
+    }
     let _ = app.emit_to("main", QUIT_DISMISSED_EVENT, ());
     Ok(())
 }
@@ -159,13 +353,11 @@ pub fn take_app_quit_request(app: AppHandle, window: WebviewWindow) -> Result<bo
 }
 
 #[tauri::command]
-pub fn confirm_app_exit(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+pub async fn confirm_app_exit(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
         return Err("Only the main window can confirm application exit".to_string());
     }
-    app.state::<AppExitState>().approve();
-    app.exit(0);
-    Ok(())
+    destroy_rentals_and_quit(&app, None).await
 }
 
 #[cfg(test)]
@@ -185,6 +377,33 @@ mod tests {
         state.approve();
         assert!(!state.needs_confirmation(Some(0)));
         assert!(!state.needs_confirmation(None));
+    }
+
+    #[test]
+    fn only_the_confirmed_dialog_can_start_one_cleanup_and_failures_are_retryable() {
+        let state = AppExitState::default();
+        assert!(state.begin_cleanup(None).is_err());
+        let request = state.request().unwrap();
+        assert!(state.take_request());
+        assert!(state.begin_cleanup(None).is_err());
+        assert!(state.present());
+        assert!(state.begin_cleanup(Some(request)).is_err());
+        let cleanup = state.begin_cleanup(None).unwrap();
+        assert!(!state.cancel());
+        assert!(state.begin_cleanup(None).is_err());
+        assert!(state.needs_confirmation(None));
+        drop(cleanup);
+        assert!(state.begin_cleanup(None).is_ok());
+    }
+
+    #[test]
+    fn only_the_current_native_fallback_confirmation_can_start_cleanup() {
+        let state = AppExitState::default();
+        let request = state.request().unwrap();
+        assert!(state.claim_fallback(request));
+        assert!(state.begin_cleanup(None).is_err());
+        assert!(state.begin_cleanup(Some(request + 1)).is_err());
+        assert!(state.begin_cleanup(Some(request)).is_ok());
     }
 
     #[test]

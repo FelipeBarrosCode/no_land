@@ -22,6 +22,8 @@ pub struct InstanceDisplayStatus {
     pub output_name: Option<String>,
     pub active_mode: Option<DisplayModeSpec>,
     pub selected_mode: Option<DisplayModeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_modes: Option<Vec<DisplayModeSpec>>,
     pub xorg_active: bool,
     pub sunshine_active: bool,
     pub profile_update_required: bool,
@@ -105,6 +107,7 @@ printf "EDID_SHA=%s\nOUTPUT=%s\nACTIVE_RES=%s\nACTIVE_RATE=%s\nSELECTED=%s\nXORG
                 .cloned(),
             active_mode,
             selected_mode,
+            available_modes: None,
             xorg_active: values
                 .get("XORG_ACTIVE")
                 .is_some_and(|value| value == "active"),

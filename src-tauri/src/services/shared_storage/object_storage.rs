@@ -441,6 +441,14 @@ impl StorageProvider {
                         ),
                     },
                     ProviderField {
+                        key: "project_number".to_string(),
+                        label: "Google Cloud project number".to_string(),
+                        field_type: ProviderFieldType::Text,
+                        required: false,
+                        placeholder: None,
+                        help_text: Some("Required to create a new bucket; not needed to verify an existing one.".to_string()),
+                    },
+                    ProviderField {
                         key: "bucket".to_string(),
                         label: "Bucket".to_string(),
                         field_type: ProviderFieldType::Text,

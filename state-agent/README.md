@@ -88,6 +88,39 @@ checks every published file, and prints `RESTORE_PUBLICATION` timings/counters.
 Its data and storage backend are synthetic; use the reported I/O breakdown for a
 later native Shared Storage restore comparison on the cloud PC.
 
+## Managed Dolphin Wii backups (API 23)
+
+The agent lists managed Wii titles even when Dolphin is closed. Each title's
+backup includes its exact Dolphin AppImage. The agent stores identical runner
+payloads in shared packs and preserves those packs while another title uses them.
+The runner is never installed over the system's Dolphin.
+
+Register a title under `$XDG_DATA_HOME/noland-hosted/dolphin` on the remote
+instance (`~/.local/share` is the desktop default). The currently supported
+source layout is:
+
+```
+builds/<lowercase BLAKE3 hash>/Dolphin.AppImage
+titles/<six-character Wii disc ID>/title.json
+titles/<six-character Wii disc ID>/disc.iso
+titles/<six-character Wii disc ID>/user/
+```
+
+In `title.json`, set `name` to the display name and `build` to the AppImage's
+64-character BLAKE3 hash. Use a Linux type-2 AppImage that matches the machine's
+architecture and a Wii ISO whose header matches the directory ID. Run Dolphin
+with `--user <title directory>/user --exec <title directory>/disc.iso` to keep
+the title's state separate. The agent backs up the title's standard Wii save
+directory and its per-title GameSettings INI. Saves-only capture may omit the
+ISO; the backup still includes Dolphin. After restore, `GetAppDetails` can
+return the recovered runner path and per-title arguments.
+
+This layout is opt-in. Other Dolphin library layouts, Flatpak/system packages,
+WiiWare, and shared GameCube memory cards are outside this adapter's scope.
+Hosted restore runs under the desktop account that owns the managed home,
+as in Docker's user-run storage service. A storage service running under a
+different account must use a user-run restore agent for this layout.
+
 ## Capture, transfer, and incremental indexing
 
 New chunks share sealed, lease-owned capture containers (32 MiB maximum)

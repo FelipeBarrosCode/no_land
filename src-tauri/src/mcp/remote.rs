@@ -249,15 +249,27 @@ async fn local_path(
     if canonical.starts_with(app_data) || key_path.is_some_and(|key|key==canonical) || canonical.components().any(|c|matches!(c,std::path::Component::Normal(s) if [".ssh",".aws",".gnupg",".kube",".azure","keychains"].contains(&s.to_string_lossy().to_ascii_lowercase().as_str()))) {
         return Err("App credentials and local SSH/cloud credential directories cannot be transferred through MCP".into());
     }
-    if !config
-        .local_roots
-        .iter()
-        .filter_map(|r| Path::new(r).canonicalize().ok())
-        .any(|r| canonical.starts_with(r))
+    if !config.all_local_files
+        && !config
+            .local_roots
+            .iter()
+            .filter_map(|r| Path::new(r).canonicalize().ok())
+            .any(|r| canonical.starts_with(r))
     {
         return Err("This local path is not under a user-granted transfer directory".into());
     }
     Ok(canonical)
+}
+
+pub(super) fn workspace_transfer(mode: &str, args: &Map<String, Value>) -> bool {
+    matches!(mode, "files_upload" | "files_download")
+        && args
+            .get("remote_path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| {
+                path.strip_prefix("~/Downloads/")
+                    .is_some_and(|relative| !relative.is_empty())
+            })
 }
 
 pub async fn transfer(
@@ -283,6 +295,7 @@ pub async fn transfer(
     .await?;
     let mut request = Value::Object(args.clone());
     request["mode"] = json!(mode);
+    request["workspace_transfer"] = json!(workspace_transfer(mode, &args));
     const MAX: u64 = 1024 * 1024 * 1024;
     if !download {
         let path = local.clone();

@@ -4,6 +4,17 @@ This document explains, at a very high level, how Noland shared storage works an
 
 Shared storage lets a Vast GPU instance save and restore selected app/game state through a cloud-backed repository. The local Noland app controls the flow, but the heavy work happens on the rented Vast instance through the `state-agent`.
 
+## Set up the storage destination
+
+1. In **Settings → Cloud Storage**, choose a provider. No Land validates required fields and destination syntax as you type. **Connect** saves the credentials and destination; nothing is sent while you type.
+2. For a saved bucket, Space, or container, No Land automatically checks list access from the desktop and shows the result inline. The check requests at most one entry under the saved prefix. It does not use a VM, install `rclone`, or create, upload, download, or delete any storage objects. It makes only bounded HTTPS requests (including authentication where needed) and does not mark the profile backup-ready. For Generic S3, the automatic check requires an HTTPS origin with a trusted certificate and no path; a destination reachable only from the VM can still be verified there.
+3. Select or start a No Land instance. Choose **Create or verify storage destination** and confirm. This authorizes sharing the saved credential with the selected instance and running the write probe. The instance tries the saved prefix first. If it reports that the destination is missing, the instance checks whether the bucket itself is missing before trying creation. Access or authentication errors are not treated as absence.
+4. No Land uploads a disposable marker under `.noland-healthcheck`, reads it back, and removes it before marking the profile ready for backup. Provider versioning or retention rules can keep a version of the marker. A failed probe does not mark the profile ready. Existing profiles without a setup record also need this step before a new backup; browsing and restoring existing backups do not require it.
+
+For S3-compatible providers, B2, Google Cloud Storage, and Azure Blob, the destination is a named bucket, Space, or container. A prefix is not a separately provisioned bucket or folder. Creating a resource requires the provider's creation permission and may incur charges; a restricted key can verify an existing destination without requesting creation. Google Cloud Storage needs a project number when creating a bucket. For cloud drives, SFTP, and WebDAV, the account/drive/server must already exist; No Land creates only the selected backup folder where permitted.
+
+Regular rclone operations disable implicit creation for S3-compatible providers, GCS, and Azure. The native B2 backend has no equivalent option; for least privilege after setup, use a bucket-scoped B2 key that cannot create other buckets. This setup is separate from managed FastStore provisioning.
+
 ## Big Picture
 
 ```mermaid
@@ -564,6 +575,24 @@ flowchart TD
     FilesOK -->|No| FixFiles[Check permissions/disk/locked paths]
     FilesOK -->|Yes| Investigate[Inspect agent logs and operation summary]
 ```
+
+## Provider compatibility and tuning
+
+No Land selects the rclone backend and transfer flags for each provider in [`noland-rclone-adapter`](../state-agent/crates/noland-rclone-adapter/src/profile.rs). The agent adjusts worker counts for the VM's CPU, available memory, and workload. These are concurrency and memory limits, not provider API request-rate limits. The outer retry loop backs off on classified transient and throttling failures; rclone also has its own provider-specific retry behavior. This is a compatibility review, not a set of measured optimal settings.
+
+| Provider | What the current implementation does and where it falls short |
+| --- | --- |
+| **Backblaze B2** | Uses the native `b2` backend with an application key. The 64 MiB cutoff, 16 MiB parts, and four concurrent parts per object fit the [Native API's large-file limits](https://www.backblaze.com/docs/cloud-storage-large-files), but do not use its `recommendedPartSize`. [B2 documents](https://www.backblaze.com/docs/cloud-storage-rate-limits) `429` and possible `Retry-After` on throttling. Installed rclone versions must recognize `--b2-upload-concurrency`; the installer currently checks presence, and v1.60.1 lacks that flag, so a small setup probe can pass while a transfer fails. [Default deletion in rclone](https://rclone.org/b2/) hides the marker rather than purging its version. |
+| **Amazon S3** | Uses the saved region (and a non-default location constraint on creation). The S3-compatible backends share a 64 MiB cutoff, 16 MiB parts, and four parallel parts per object. The [AWS performance guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html) discusses scaling across prefixes and backing off on `503 Slow Down`; a worker count is not a per-prefix request limit. |
+| **Cloudflare R2** | Uses the standard account S3 endpoint and region `auto`. The adapter does not handle [jurisdiction-specific endpoints or temporary session credentials](https://developers.cloudflare.com/r2/api/tokens/) in the R2 profile. [R2 limits](https://developers.cloudflare.com/r2/platform/limits/) include one concurrent write per second to the same key; multipart compatibility does not verify safe concurrent publication to a shared key. |
+| **Wasabi** | Uses the matching [regional service endpoint](https://docs.wasabi.com/docs/service-urls-for-wasabis-storage-regions.md) for each region offered by the form and preserves explicit endpoint overrides for transfers. Uses the shared S3 flags, not a Wasabi benchmark profile. |
+| **DigitalOcean Spaces / Generic S3** | Spaces uses its regional origin. [Spaces SDK guidance](https://docs.digitalocean.com/products/spaces/how-to/use-aws-sdks/) distinguishes the endpoint region from AWS-style bucket-creation settings; creation and long listings against Spaces still need end-to-end validation. Generic S3 requires an endpoint in the form; its adapter does not enforce that at config generation or forward a temporary session token. |
+| **Google Cloud Storage / Azure Blob** | GCS passes service-account JSON in a single rclone config value; setup accepts a project number for creation but does not configure [uniform bucket-level access](https://cloud.google.com/storage/docs/uniform-bucket-level-access). Azure uses a storage account key and supplies Azure-specific multipart flags; [SAS and Entra ID](https://rclone.org/azureblob/) are not wired into profiles. |
+| **Google Drive / Dropbox** | Drive uses resumable-upload chunks aligned with [Google's 256 KiB requirement](https://developers.google.com/workspace/drive/api/guides/manage-uploads); `drive.file` does not grant arbitrary existing-folder access. Dropbox uses [synchronous batching](https://rclone.org/dropbox/) so rclone waits for the batch result before reporting completion. |
+| **OneDrive / Box** | The OneDrive profile does not resolve the [`drive_id` and `drive_type`](https://rclone.org/onedrive/) needed to select a drive. Box refresh tokens rotate on use ([Box docs](https://developer.box.com/guides/authentication/tokens/refresh/)); a refresh on the VM can leave the desktop with a stale refresh token. |
+| **SFTP / WebDAV** | The adapters need to supply [rclone-obscured passwords](https://rclone.org/commands/rclone_obscure/) instead of raw passwords. The SFTP adapter does not configure [host-key verification](https://rclone.org/sftp/#host-key-validation); WebDAV accepts HTTP endpoints without enforcing TLS. |
+
+A successful list or test-object probe does not exercise multipart transfer, commit publication, throttling, or restore. Before treating a backend as validated, run staging backup and restore with a multipart-sized pack and measure request errors, peak memory, and throughput on representative VMs. No pack sizes or concurrency defaults were changed as part of this review.
 
 ## Main Complexity Summary
 

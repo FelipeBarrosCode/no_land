@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 #import <CoreVideo/CoreVideo.h>
+#import <AVFoundation/AVVideoPerformanceMetrics.h>
 
 #include "noland_video_renderer.h"
 #include "Limelight.h"
@@ -11,9 +12,53 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 @interface NolandSampleDisplayLayer : AVSampleBufferDisplayLayer
 @end
+
+// Own asynchronous metric callbacks independently of the C renderer lifetime.
+// Layer/session generation checks reject late callbacks after recovery or stop.
+@interface NolandDisplayMetrics : NSObject
+@property BOOL enabled;
+@property uint64_t generation;
+@property BOOL pending;
+@property uint64_t requestedAtUs;
+@property uint64_t sampledAtUs;
+@property BOOL hasBaseline;
+@property int64_t totalFrames;
+@property int64_t droppedFrames;
+@property double accumulatedDelay;
+@property double fps;
+@property double delayMs;
+@end
+@implementation NolandDisplayMetrics
+- (instancetype)init {
+  self = [super init];
+  if (self) { _fps = -1; _delayMs = -1; }
+  return self;
+}
+@end
+
+static id<AVQueuedSampleBufferRendering> nl_macos_sample_queue(AVSampleBufferDisplayLayer* layer) {
+  if (@available(macOS 14.0, *)) {
+    return layer.sampleBufferRenderer;
+  }
+  return layer;
+}
+
+static AVQueuedSampleBufferRenderingStatus nl_macos_sample_status(AVSampleBufferDisplayLayer* layer) {
+  if (@available(macOS 14.0, *)) return layer.sampleBufferRenderer.status;
+  return layer.status;
+}
+
+static void nl_macos_flush_display_layer(AVSampleBufferDisplayLayer* layer) {
+  if (@available(macOS 14.0, *)) {
+    [layer.sampleBufferRenderer flushWithRemovalOfDisplayedImage:YES completionHandler:nil];
+  } else {
+    [layer flushAndRemoveImage];
+  }
+}
 
 @implementation NolandSampleDisplayLayer
 - (void)layoutSublayers {
@@ -39,7 +84,74 @@ typedef struct nl_macos_video_context {
   CVDisplayLinkRef display_link;
   CFTimeInterval layer_not_ready_since;
   uint64_t consecutive_layer_not_ready_frames;
+  __strong NolandDisplayMetrics* display_metrics;
 } nl_macos_video_context_t;
+
+static void nl_macos_reset_display_metrics(nl_macos_video_context_t* context, BOOL enabled) {
+  NolandDisplayMetrics* state = context->display_metrics;
+  @synchronized(state) {
+    state.generation++;
+    state.enabled = enabled;
+    state.pending = NO;
+    state.requestedAtUs = 0;
+    state.sampledAtUs = 0;
+    state.hasBaseline = NO;
+    state.fps = -1;
+    state.delayMs = -1;
+  }
+}
+
+static void nl_macos_sample_display_metrics(nl_macos_video_context_t* context) {
+  if (@available(macOS 14.4, *)) {
+    NolandDisplayMetrics* state = context->display_metrics;
+    AVSampleBufferDisplayLayer* layer = context->layer;
+    if (state == nil || layer == nil) return;
+    uint64_t now = LiGetMicroseconds();
+    uint64_t generation;
+    @synchronized(state) {
+      if (!state.enabled || state.pending || now - state.requestedAtUs < 1000000) return;
+      state.pending = YES;
+      state.requestedAtUs = now;
+      generation = state.generation;
+    }
+    [layer.sampleBufferRenderer loadVideoPerformanceMetricsWithCompletionHandler:^(AVVideoPerformanceMetrics* metrics) {
+      uint64_t sampled = LiGetMicroseconds();
+      @synchronized(state) {
+        if (!state.enabled || state.generation != generation) return;
+        state.pending = NO;
+        if (metrics == nil) {
+          state.hasBaseline = NO;
+          state.fps = -1;
+          state.delayMs = -1;
+          return;
+        }
+        int64_t total = metrics.totalNumberOfFrames;
+        int64_t dropped = metrics.numberOfDroppedFrames;
+        double delay = metrics.totalAccumulatedFrameDelay;
+        state.fps = -1;
+        state.delayMs = -1;
+        if (state.hasBaseline && sampled > state.sampledAtUs &&
+            sampled - state.sampledAtUs <= 3000000 &&
+            total >= state.totalFrames && dropped >= state.droppedFrames &&
+            isfinite(delay) && delay >= state.accumulatedDelay) {
+          int64_t frames = total - state.totalFrames;
+          int64_t drops = dropped - state.droppedFrames;
+          if (drops <= frames) {
+            int64_t displayed = frames - drops;
+            state.fps = displayed * 1000000.0 / (sampled - state.sampledAtUs);
+            if (displayed > 0)
+              state.delayMs = (delay - state.accumulatedDelay) * 1000.0 / displayed;
+          }
+        }
+        state.totalFrames = total;
+        state.droppedFrames = dropped;
+        state.accumulatedDelay = delay;
+        state.sampledAtUs = sampled;
+        state.hasBaseline = total >= 0 && dropped >= 0 && dropped <= total && isfinite(delay) && delay >= 0;
+      }
+    }];
+  }
+}
 
 static void nl_run_on_main_sync(dispatch_block_t block) {
   if ([NSThread isMainThread]) {
@@ -66,6 +178,7 @@ static nl_macos_video_context_t* nl_macos_ensure_context(nl_video_renderer_t* re
     return NULL;
   }
   renderer->platform_context = context;
+  context->display_metrics = [NolandDisplayMetrics new];
   return context;
 }
 
@@ -466,6 +579,7 @@ void nl_video_renderer_platform_attach_surface(nl_video_renderer_t* renderer, co
     }
     if (context->layer == nil) {
       context->layer = [NolandSampleDisplayLayer layer];
+      nl_macos_reset_display_metrics(context, YES);
       // Fill the native fullscreen surface. The requested stream profile already
       // matches the remote EDID, so preserving aspect here only creates avoidable
       // black margins during window/fullscreen transitions.
@@ -536,9 +650,10 @@ void nl_video_renderer_platform_detach_surface(nl_video_renderer_t* renderer) {
       context->resize_observer = nil;
     }
     if (context->layer != nil) {
-      [context->layer flushAndRemoveImage];
+      nl_macos_flush_display_layer(context->layer);
       [context->layer removeFromSuperlayer];
       context->layer = nil;
+      nl_macos_reset_display_metrics(context, NO);
     }
   });
   nl_macos_reset_layer_backpressure(context);
@@ -568,11 +683,12 @@ static void nl_macos_recover_display_layer(nl_macos_video_context_t* context) {
     return;
   }
   if (context->layer != nil) {
-    [context->layer flushAndRemoveImage];
+    nl_macos_flush_display_layer(context->layer);
     [context->layer removeFromSuperlayer];
     context->layer = nil;
   }
   context->layer = [NolandSampleDisplayLayer layer];
+  nl_macos_reset_display_metrics(context, YES);
   context->layer.videoGravity = AVLayerVideoGravityResizeAspect;
   context->layer.backgroundColor = NSColor.blackColor.CGColor;
   context->layer.opaque = YES;
@@ -649,8 +765,9 @@ void nl_video_renderer_platform_start(nl_video_renderer_t* renderer) {
   }
   nl_run_on_main_sync(^{
     if (context->layer != nil) {
-      [context->layer flushAndRemoveImage];
+      nl_macos_flush_display_layer(context->layer);
     }
+    nl_macos_reset_display_metrics(context, YES);
   });
   nl_macos_reset_layer_backpressure(context);
 
@@ -680,8 +797,9 @@ void nl_video_renderer_platform_stop(nl_video_renderer_t* renderer) {
   }
   nl_run_on_main_sync(^{
     if (context->layer != nil) {
-      [context->layer flushAndRemoveImage];
+      nl_macos_flush_display_layer(context->layer);
     }
+    nl_macos_reset_display_metrics(context, NO);
   });
   nl_macos_reset_layer_backpressure(context);
 }
@@ -701,6 +819,7 @@ void nl_video_renderer_platform_cleanup(nl_video_renderer_t* renderer) {
   nl_macos_free_parameter_set(&context->sps, &context->sps_len);
   nl_macos_free_parameter_set(&context->pps, &context->pps_len);
   nl_macos_free_parameter_set(&context->vps, &context->vps_len);
+  context->display_metrics = nil;
   free(context);
   renderer->platform_context = NULL;
 }
@@ -715,7 +834,7 @@ int nl_video_renderer_platform_submit_frame(nl_video_renderer_t* renderer, const
     return DR_OK;
   }
 
-  if (context->layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+  if (nl_macos_sample_status(context->layer) == AVQueuedSampleBufferRenderingStatusFailed) {
     nl_run_on_main_sync(^{
       nl_macos_recover_display_layer(context);
     });
@@ -741,13 +860,13 @@ int nl_video_renderer_platform_submit_frame(nl_video_renderer_t* renderer, const
       CFRelease(sample_buffer);
       return;
     }
-    if (context->layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+    if (nl_macos_sample_status(context->layer) == AVQueuedSampleBufferRenderingStatusFailed) {
       nl_macos_recover_display_layer(context);
       request_idr = true;
       CFRelease(sample_buffer);
       return;
     }
-    if (!context->layer.readyForMoreMediaData) {
+    if (!nl_macos_sample_queue(context->layer).readyForMoreMediaData) {
       nl_latency_telemetry_record_backpressure(&renderer->telemetry, 0U, true);
       if (nl_macos_should_recover_for_backpressure(context)) {
         nl_latency_telemetry_record_backpressure(
@@ -760,12 +879,13 @@ int nl_video_renderer_platform_submit_frame(nl_video_renderer_t* renderer, const
         return;
       }
     }
-    [context->layer enqueueSampleBuffer:sample_buffer];
+    [nl_macos_sample_queue(context->layer) enqueueSampleBuffer:sample_buffer];
+    nl_macos_sample_display_metrics(context);
     nl_latency_telemetry_record_render_submit(
         &renderer->telemetry,
         frame != NULL ? frame->presentation_time_us : 0U,
         LiGetMicroseconds());
-    if (context->layer.readyForMoreMediaData) {
+    if (nl_macos_sample_queue(context->layer).readyForMoreMediaData) {
       nl_latency_telemetry_record_backpressure(
           &renderer->telemetry,
           nl_macos_layer_backpressure_duration_us(context),
@@ -776,4 +896,21 @@ int nl_video_renderer_platform_submit_frame(nl_video_renderer_t* renderer, const
   });
   CFRelease(sample_buffer);
   return request_idr ? DR_NEED_IDR : DR_OK;
+}
+
+void nl_video_renderer_platform_read_display_performance(nl_video_renderer_t* renderer, nl_performance_stats_t* output) {
+  output->displayed_fps = -1;
+  output->display_delay_ms = -1;
+  nl_macos_video_context_t* context = nl_macos_context(renderer);
+  if (context == NULL) return;
+  NolandDisplayMetrics* state = context->display_metrics;
+  if (state == nil) return;
+  @synchronized(state) {
+    uint64_t now = LiGetMicroseconds();
+    if (state.enabled && state.sampledAtUs != 0 && now >= state.sampledAtUs &&
+        now - state.sampledAtUs <= 3000000) {
+      output->displayed_fps = state.fps;
+      output->display_delay_ms = state.delayMs;
+    }
+  }
 }

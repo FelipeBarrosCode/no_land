@@ -1,0 +1,420 @@
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -324,23 +324,35 @@
+     message(STATUS "Tray icon disabled")
+ endif()
+ 
+-# These need to be set before adding the inputtino subdirectory in order for them to be picked up
+-set(LIBEVDEV_CUSTOM_INCLUDE_DIR "${EVDEV_INCLUDE_DIR}")
+-set(LIBEVDEV_CUSTOM_LIBRARY "${EVDEV_LIBRARY}")
+-if(FREEBSD)
+-    set(USE_UHID OFF)
+-endif()
+-
+-add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/inputtino")
+-list(APPEND SUNSHINE_EXTERNAL_LIBRARIES inputtino::libinputtino)
+-file(GLOB_RECURSE INPUTTINO_SOURCES
+-        ${CMAKE_SOURCE_DIR}/src/platform/linux/input/inputtino*.h
+-        ${CMAKE_SOURCE_DIR}/src/platform/linux/input/inputtino*.cpp)
+-list(APPEND PLATFORM_TARGET_FILES ${INPUTTINO_SOURCES})
+-
+-# build libevdev before the libinputtino target
+-if(EXTERNAL_PROJECT_LIBEVDEV_USED)
+-    add_dependencies(libinputtino libevdev)
++if(SUNSHINE_NOLAND_X11_INPUT)
++    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT X11_FOUND OR NOT TARGET X11::Xtst)
++        message(FATAL_ERROR "SUNSHINE_NOLAND_X11_INPUT requires Linux, SUNSHINE_ENABLE_X11 and XTEST development headers")
++    endif()
++    add_compile_definitions(SUNSHINE_NOLAND_X11_INPUT)
++    list(APPEND PLATFORM_LIBRARIES X11::Xtst m)
++    list(APPEND PLATFORM_TARGET_FILES
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/input/x11_input.c"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/input/x11_input.h"
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/input/x11_platform.cpp")
++else()
++    # These need to be set before adding the inputtino subdirectory in order for them to be picked up
++    set(LIBEVDEV_CUSTOM_INCLUDE_DIR "${EVDEV_INCLUDE_DIR}")
++    set(LIBEVDEV_CUSTOM_LIBRARY "${EVDEV_LIBRARY}")
++    if(FREEBSD)
++        set(USE_UHID OFF)
++    endif()
++
++    add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/inputtino")
++    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES inputtino::libinputtino)
++    file(GLOB_RECURSE INPUTTINO_SOURCES
++            ${CMAKE_SOURCE_DIR}/src/platform/linux/input/inputtino*.h
++            ${CMAKE_SOURCE_DIR}/src/platform/linux/input/inputtino*.cpp)
++    list(APPEND PLATFORM_TARGET_FILES ${INPUTTINO_SOURCES})
++
++    # build libevdev before the libinputtino target
++    if(EXTERNAL_PROJECT_LIBEVDEV_USED)
++        add_dependencies(libinputtino libevdev)
++    endif()
+ endif()
+ 
+ # AppImage and Flatpak
+diff --git a/cmake/prep/options.cmake b/cmake/prep/options.cmake
+--- a/cmake/prep/options.cmake
++++ b/cmake/prep/options.cmake
+@@ -52,6 +52,9 @@
+     option(SUNSHINE_CONFIGURE_FLATPAK_MAN
+             "Configure manifest file required for Flatpak build. Recommended to use with SUNSHINE_CONFIGURE_ONLY" OFF)
+ 
++    option(SUNSHINE_NOLAND_X11_INPUT
++            "Replace Linux uinput with restricted, single-session X11/XTEST input" OFF)
++
+     # Linux capture methods
+     option(SUNSHINE_ENABLE_CUDA
+             "Enable cuda specific code." ON)
+diff --git a/src/input.cpp b/src/input.cpp
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -108,9 +108,11 @@
+     return std::clamp(from_netfloat(f), min, max);
+   }
+ 
++#ifndef SUNSHINE_NOLAND_X11_INPUT
+   static task_pool_util::TaskPool::task_id_t key_press_repeat_id {};
++  static std::array<std::uint8_t, 5> mouse_press {};
++#endif
+   static std::unordered_map<key_press_id_t, bool> key_press {};
+-  static std::array<std::uint8_t, 5> mouse_press {};
+ 
+   static platf::input_t platf_input;
+   static std::bitset<platf::MAX_GAMEPADS> gamepadMask {};
+@@ -186,6 +188,9 @@
+ 
+     std::list<std::vector<uint8_t>> input_queue;
+     std::mutex input_queue_lock;
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++    bool input_closed = false;  // Protected by input_queue_lock.
++#endif
+ 
+     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
+ 
+@@ -595,6 +600,10 @@
+ 
+     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
+     auto button = util::endian::big(packet->button);
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++    // The backend owns button state, including side buttons. No delayed up.
++    platf::button_mouse(platf_input, button, release);
++#else
+     if (button > 0 && button < mouse_press.size()) {
+       if (mouse_press[button] != release) {
+         // button state is already what we want
+@@ -647,6 +656,7 @@
+     }
+ 
+     platf::button_mouse(platf_input, button, release);
++#endif
+   }
+ 
+   short map_keycode(short keycode) {
+@@ -740,6 +750,7 @@
+     }
+   }
+ 
++#ifndef SUNSHINE_NOLAND_X11_INPUT
+   void repeat_key(uint16_t key_code, uint8_t flags, uint8_t synthetic_modifiers) {
+     // If key no longer pressed, stop repeating
+     if (!key_press[make_kpid(key_code, flags)]) {
+@@ -751,6 +762,8 @@
+ 
+     key_press_repeat_id = task_pool.pushDelayed(repeat_key, config::input.key_repeat_period, key_code, flags, synthetic_modifiers).task_id;
+   }
++
++#endif
+ 
+   void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet) {
+     if (!config::input.keyboard) {
+@@ -775,7 +788,11 @@
+       }
+     }
+ 
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++    auto &pressed = key_press[make_kpid(keyCode, 0)];
++#else
+     auto &pressed = key_press[make_kpid(keyCode, packet->flags)];
++#endif
+     if (!pressed) {
+       if (!release) {
+         // A new key has been pressed down, we need to check for key combo's
+@@ -784,6 +801,8 @@
+           return;
+         }
+ 
++        // X11 uses the X server's auto-repeat, not queued synthetic downs.
++#ifndef SUNSHINE_NOLAND_X11_INPUT
+         if (key_press_repeat_id) {
+           task_pool.cancel(key_press_repeat_id);
+         }
+@@ -791,6 +810,7 @@
+         if (config::input.key_repeat_delay.count() > 0) {
+           key_press_repeat_id = task_pool.pushDelayed(repeat_key, config::input.key_repeat_delay, keyCode, packet->flags, synthetic_modifiers).task_id;
+         }
++#endif
+       } else {
+         // Already released
+         return;
+@@ -1628,12 +1648,30 @@
+   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data) {
+     {
+       std::lock_guard<std::mutex> lg(input->input_queue_lock);
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++      if (input->input_closed) {
++        return;
++      }
++#endif
+       input->input_queue.push_back(std::move(input_data));
+     }
+     task_pool.push(passthrough_next_message, input);
+   }
+ 
+   void reset(std::shared_ptr<input_t> &input) {
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++    {
++      std::lock_guard<std::mutex> lg(input->input_queue_lock);
++      input->input_closed = true;
++      input->input_queue.clear();
++    }
++    // The single input worker orders this after in-flight input and before
++    // the next session's input. RTSP keeps the old slot until join() returns.
++    task_pool.push([]() {
++      platf::release_x11_input(platf_input);
++      key_press.clear();
++    });
++#else
+     task_pool.cancel(key_press_repeat_id);
+     task_pool.cancel(input->mouse_left_button_timeout);
+ 
+@@ -1655,6 +1693,7 @@
+         key_press[kp.first] = false;
+       }
+     });
++#endif
+   }
+ 
+   class deinit_t: public platf::deinit_t {
+@@ -1666,6 +1705,11 @@
+ 
+   [[nodiscard]] std::unique_ptr<platf::deinit_t> init() {
+     platf_input = platf::input();
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++    if (!platf_input) {
++      return nullptr;
++    }
++#endif
+ 
+     return std::make_unique<deinit_t>();
+   }
+@@ -1687,12 +1731,14 @@
+       mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
+     );
+ 
++#ifndef SUNSHINE_NOLAND_X11_INPUT
+     // Workaround to ensure new frames will be captured when a client connects
+     task_pool.pushDelayed([]() {
+       platf::move_mouse(platf_input, 1, 1);
+       platf::move_mouse(platf_input, -1, -1);
+     },
+                           100ms);
++#endif
+ 
+     return input;
+   }
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -26,6 +26,10 @@
+ #include "system_tray.h"
+ #include "upnp.h"
+ #include "video.h"
++
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++  #include "platform/linux/input/x11_input.h"
++#endif
+ 
+ extern "C" {
+ #include "rswrapper.h"
+@@ -121,6 +125,12 @@
+ }
+ 
+ int main(int argc, char *argv[]) {
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++  if (!x11_input_init_threads()) {
++    std::cerr << "Failed to initialize Xlib threading\n";
++    return 1;
++  }
++#endif
+ #ifdef __APPLE__
+   // Bundle assets are referenced relative to the executable
+   // (e.g. ../Resources/assets), so anchor cwd to Contents/MacOS.
+@@ -360,6 +370,14 @@
+ 
+   reed_solomon_init();
+   auto input_deinit_guard = input::init();
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++  if (!input_deinit_guard) {
++    BOOST_LOG(fatal) << "XTEST input requires a dedicated local single-screen DISPLAY with XAUTHORITY and XTEST 2.2"sv;
++    task_pool.stop();
++    task_pool.join();
++    return 1;
++  }
++#endif
+ 
+   if (input::probe_gamepads()) {
+     BOOST_LOG(warning) << "No gamepad input is available"sv;
+diff --git a/src/platform/common.h b/src/platform/common.h
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -758,6 +758,9 @@
+   bool process_group_running(std::uintptr_t native_handle);
+ 
+   input_t input();
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++  void release_x11_input(input_t &input);
++#endif
+   /**
+    * @brief Get the current mouse position on screen
+    * @param input The input_t instance to use.
+diff --git a/src/platform/linux/input/x11_platform.cpp b/src/platform/linux/input/x11_platform.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/platform/linux/input/x11_platform.cpp
+@@ -0,0 +1,97 @@
++/**
++ * @file src/platform/linux/input/x11_platform.cpp
++ * @brief Restricted No Land X11/XTEST implementation of the Linux input API.
++ */
++#include "src/platform/common.h"
++#include "x11_gamepad_driver.hpp"
++#include "x11_input.h"
++
++namespace platf {
++  struct x11_backend {
++    x11_input *keyboard;
++    noland_gamepads gamepads;
++  };
++
++  static x11_backend *backend(input_t &input) {
++    return static_cast<x11_backend *>(input.get());
++  }
++
++  input_t input() {
++    auto *keyboard = x11_input_open();
++    return input_t {keyboard ? new x11_backend {keyboard, {}} : nullptr};
++  }
++
++  void freeInput(void *input) {
++    if (auto *state = static_cast<x11_backend *>(input)) {
++      x11_input_close(state->keyboard);
++      delete state;
++    }
++  }
++
++  void release_x11_input(input_t &input) {
++    x11_input_release_all(backend(input)->keyboard);
++  }
++
++  std::unique_ptr<client_input_t> allocate_client_input_context(input_t &) {
++    return std::make_unique<client_input_t>();
++  }
++
++  void move_mouse(input_t &input, int dx, int dy) {
++    x11_input_relative(backend(input)->keyboard, dx, dy);
++  }
++
++  void abs_mouse(input_t &input, const touch_port_t &, float x, float y) {
++    // input.cpp has already added the capture output's offset to x/y.
++    x11_input_absolute(backend(input)->keyboard, x, y);
++  }
++
++  void button_mouse(input_t &input, int button, bool release) {
++    x11_input_button(backend(input)->keyboard, button, release);
++  }
++
++  void scroll(input_t &input, int distance) {
++    x11_input_scroll(backend(input)->keyboard, distance, false);
++  }
++
++  void hscroll(input_t &input, int distance) {
++    x11_input_scroll(backend(input)->keyboard, distance, true);
++  }
++
++  void keyboard_update(input_t &input, uint16_t vk, bool release, uint8_t) {
++    x11_input_key(backend(input)->keyboard, vk, release);
++  }
++
++  util::point_t get_mouse_loc(input_t &input) {
++    int x = 0, y = 0;
++    if (!x11_input_location(backend(input)->keyboard, &x, &y)) {
++      return {};
++    }
++    return {static_cast<double>(x), static_cast<double>(y)};
++  }
++
++  void unicode(input_t &, char *, int) {}
++  void touch_update(client_input_t *, const touch_port_t &, const touch_input_t &) {}
++  void pen_update(client_input_t *, const touch_port_t &, const pen_input_t &) {}
++  int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &, feedback_queue_t) {
++    return backend(input)->gamepads.allocate(id.globalIndex);
++  }
++  void free_gamepad(input_t &input, int id) {
++    backend(input)->gamepads.release(id);
++  }
++  void gamepad_update(input_t &input, int id, const gamepad_state_t &state) {
++    backend(input)->gamepads.update(id, state);
++  }
++  void gamepad_touch(input_t &, const gamepad_touch_t &) {}
++  void gamepad_motion(input_t &, const gamepad_motion_t &) {}
++  void gamepad_battery(input_t &, const gamepad_battery_t &) {}
++
++  platform_caps::caps_t get_capabilities() {
++    return 0;
++  }
++
++  std::vector<supported_gamepad_t> &supported_gamepads(input_t *input) {
++    static std::vector<supported_gamepad_t> enabled {{"x360", true, ""}};
++    static std::vector<supported_gamepad_t> none {{"", false, "gamepads.noland_x11_not_implemented"}};
++    return input && input->get() && backend(*input)->gamepads.enabled ? enabled : none;
++  }
++}  // namespace platf
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -581,11 +581,19 @@
+     /**
+      * @brief Inserts the provided session into the set of sessions.
+      * @param session The session to insert.
+-     */
+-    void insert(const std::shared_ptr<stream::session_t> &session) {
++     * @return Whether the session was admitted.
++     */
++    bool insert(const std::shared_ptr<stream::session_t> &session) {
+       auto lg = _session_slots.lock();
++#ifdef SUNSHINE_NOLAND_X11_INPUT
++      // A dedicated X desktop has one process-wide pressed-input state.
++      if (!_session_slots->empty()) {
++        return false;
++      }
++#endif
+       _session_slots->emplace(session);
+       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
++      return true;
+     }
+ 
+     /**
+@@ -1105,7 +1113,10 @@
+     }
+ 
+     auto stream_session = stream::session::alloc(config, session);
+-    server->insert(stream_session);
++    if (!server->insert(stream_session)) {
++      respond(sock, session, &option, 503, "Service Unavailable", req->sequenceNumber, {});
++      return;
++    }
+ 
+     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
+       BOOST_LOG(error) << "Failed to start a streaming session"sv;
