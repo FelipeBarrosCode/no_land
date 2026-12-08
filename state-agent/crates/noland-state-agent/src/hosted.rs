@@ -480,7 +480,7 @@ pub(crate) fn restore_roots(
         }
         if file.logical_root == link.to {
             if relative != RUNNER
-                || file.file_hash != build
+                || file.file_hash.strip_prefix("blake3:") != Some(build)
                 || file.size == 0
                 || file.size > MAX_RUNNER_BYTES
                 || !manifest.is_hosted_parent_file(file)
