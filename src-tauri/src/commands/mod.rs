@@ -23,8 +23,8 @@ pub use self::launch_library::{
 pub use self::shared_storage::{
     begin_oauth_authorization, cancel_oauth_authorization, check_shared_storage_bucket_access,
     complete_oauth_authorization, disconnect_shared_storage_profile, get_shared_storage_profiles,
-    list_storage_providers, save_static_provider_credentials, set_active_shared_storage_profile,
-    quicksave_staging_connect, quicksave_staging_disconnect, quicksave_staging_status,
+    list_storage_providers, quicksave_staging_connect, quicksave_staging_disconnect,
+    quicksave_staging_status, save_static_provider_credentials, set_active_shared_storage_profile,
     test_shared_storage_connection,
 };
 pub use self::spend::{

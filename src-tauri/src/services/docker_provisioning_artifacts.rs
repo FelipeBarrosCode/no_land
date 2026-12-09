@@ -101,9 +101,9 @@ pub(super) fn docker_rental_architecture(report: &str) -> AppResult<RentalArch> 
         ));
     };
     let arch = RentalArch::detect(kernel, userspace)?;
-    let version = libc.split_once('.').and_then(|(major, minor)| {
-        Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
-    });
+    let version = libc
+        .split_once('.')
+        .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)));
     if version.is_none_or(|version| version < (2, 39)) {
         let distro = if distro.len() <= 48
             && distro
