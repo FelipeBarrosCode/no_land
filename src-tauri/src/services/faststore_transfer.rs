@@ -1,4 +1,4 @@
-//! Disposable desktop transfers; independent of Shared Storage profiles and repository keys.
+//! Disposable staging transfers; independent of Shared Storage profiles and repository keys.
 
 use std::{
     io::Read,
@@ -7,16 +7,21 @@ use std::{
 };
 
 use reqwest::{header, Client, Response, StatusCode, Url};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::WebviewWindow;
+use tauri::{State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::{
     io::AsyncWriteExt,
     sync::{oneshot, Mutex},
 };
 
-use super::quicksave_account::{self, TransferTestRequest};
+use super::{
+    app_context::AppContext,
+    quicksave_account::{self, TransferTestRequest},
+};
+
+mod remote;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const BUCKET: &str = "faststore-staging-transfers";
@@ -28,7 +33,7 @@ static TRANSFER: Mutex<()> = Mutex::const_new(());
 
 type Result<T> = std::result::Result<T, TransferError>;
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferError {
     Busy,
@@ -37,12 +42,14 @@ pub enum TransferError {
     NotAllowed,
     RateLimited,
     BadFile,
+    SourceChanged,
     DestinationExists,
     SaveFailed,
     NoFile,
     UploadUnconfirmed,
     DownloadFailed,
     Integrity,
+    RemoteUnavailable,
     Unavailable,
 }
 
@@ -58,16 +65,23 @@ struct SignedTransfer {
     url: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransferStats {
     size_bytes: u64,
     elapsed_ms: u64,
     sha256: String,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTransferDirection {
+    Upload,
+    Download,
+}
+
 fn main_window(window: &WebviewWindow) -> Result<()> {
-    if window.label() != "main" {
+    if !cfg!(debug_assertions) || window.label() != "main" {
         return Err(TransferError::NotAllowed);
     }
     Ok(())
@@ -107,6 +121,29 @@ pub async fn faststore_transfer_test_status(
         return Err(TransferError::Unavailable);
     }
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn faststore_transfer_test_remote(
+    window: WebviewWindow,
+    context: State<'_, AppContext>,
+    instance_id: u64,
+    account_id: String,
+    device_id: String,
+    direction: RemoteTransferDirection,
+    file_name: String,
+) -> Result<TransferStats> {
+    main_window(&window)?;
+    let _transfer = TRANSFER.try_lock().map_err(|_| TransferError::Busy)?;
+    remote::transfer(
+        context.inner(),
+        instance_id,
+        &account_id,
+        &device_id,
+        direction,
+        &file_name,
+    )
+    .await
 }
 
 #[tauri::command]

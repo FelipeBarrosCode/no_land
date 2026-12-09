@@ -3,7 +3,7 @@ import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { translate, translateSource } from "../../lib/i18n";
 import { invokeSafe } from "../../lib/tauri";
-import { FastStoreTransferTest } from "./FastStoreTransferTest";
+import { FastStoreTransferTest, type FastStoreTransferDirection } from "./FastStoreTransferTest";
 
 interface QuickSaveAccount {
   id: string;
@@ -20,17 +20,29 @@ const ERROR_MESSAGES: Record<AccountAction, string> = {
   disconnect: "Could not disconnect the staging account on this device. Try again.",
 };
 
-export function QuickSaveAccountCard() {
-  if (!import.meta.env.DEV) return null;
-  return <StagingAccountCard />;
+interface Props {
+  remoteInstanceId?: number;
+  transferDirection?: FastStoreTransferDirection;
+  onTransferBusyChange?: (busy: boolean) => void;
 }
 
-function StagingAccountCard() {
+export function QuickSaveAccountCard(props: Props) {
+  if (!import.meta.env.DEV) return null;
+  return <StagingAccountCard {...props} />;
+}
+
+function StagingAccountCard({ remoteInstanceId, transferDirection, onTransferBusyChange }: Props) {
   // Undefined means the local status is unknown, not disconnected.
   const [account, setAccount] = useState<QuickSaveAccount | null>();
   const [pending, setPending] = useState<AccountAction | null>("status");
   const [failedAction, setFailedAction] = useState<AccountAction | null>(null);
+  const [transferring, setTransferring] = useState(false);
   const requestRef = useRef<symbol | null>(null);
+
+  const handleTransferBusyChange = useCallback((busy: boolean) => {
+    setTransferring(busy);
+    onTransferBusyChange?.(busy);
+  }, [onTransferBusyChange]);
 
   const run = useCallback(async (action: AccountAction) => {
     if (requestRef.current !== null) return;
@@ -117,7 +129,7 @@ function StagingAccountCard() {
           type="button"
           variant="ghost"
           onClick={() => void run("disconnect")}
-          disabled={pending !== null}
+          disabled={pending !== null || transferring}
           loading={pending === "disconnect"}
           loadingText={translateSource("Disconnecting…")}
         >
@@ -135,7 +147,14 @@ function StagingAccountCard() {
         </Button>
       )}
       {account && (
-        <FastStoreTransferTest key={`${account.id}:${account.deviceId}`} accountId={account.id} deviceId={account.deviceId} />
+        <FastStoreTransferTest
+          key={`${account.id}:${account.deviceId}`}
+          accountId={account.id}
+          deviceId={account.deviceId}
+          remoteInstanceId={remoteInstanceId}
+          direction={transferDirection}
+          onTransferBusyChange={handleTransferBusyChange}
+        />
       )}
     </Card>
   );

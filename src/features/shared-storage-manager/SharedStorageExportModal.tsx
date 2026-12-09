@@ -9,6 +9,7 @@ import type {
 } from "../../lib/types";
 import { StorageBrowseStatus } from "./StorageBrowseStatus";
 import { useStorageBrowse } from "./useStorageBrowse";
+import { FastStoreTransferModal, StorageTransferProviderSelect, type StorageTransferProvider } from "./FastStoreTransferModal";
 
 interface Props {
   open: boolean;
@@ -49,7 +50,8 @@ export function SharedStorageExportModal({
   onRefreshIndexing,
   syncBeforeUpload = false,
 }: Props) {
-  const browse = useStorageBrowse(open, instanceId, "remote_pc");
+  const [provider, setProvider] = useState<StorageTransferProvider>("shared-storage");
+  const browse = useStorageBrowse(open && provider === "shared-storage", instanceId, "remote_pc");
   const entries = browse.entries;
   const [loading, setLoading] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
@@ -58,7 +60,11 @@ export function SharedStorageExportModal({
 
   useEffect(() => {
     setSelectedPaths([]);
-  }, [open, instanceId, browse.snapshot?.scope]);
+  }, [open, instanceId, provider, browse.snapshot?.scope]);
+
+  useEffect(() => {
+    if (!open) setProvider("shared-storage");
+  }, [open]);
 
   useEffect(() => {
     if (browse.snapshot?.freshness === "fresh") {
@@ -69,6 +75,9 @@ export function SharedStorageExportModal({
 
   const childrenMap = useMemo(() => buildChildrenMap(entries), [entries]);
   if (!open) return null;
+  if (provider === "faststore-test" && instanceId !== null) {
+    return <FastStoreTransferModal key={instanceId} instanceId={instanceId} direction="upload" onChangeProvider={setProvider} onClose={onClose} />;
+  }
 
   const toggleSelected = (path: string) => {
     setSelectedPaths((current) =>
@@ -123,6 +132,9 @@ export function SharedStorageExportModal({
           <Button variant="ghost" onClick={onClose} disabled={busy || loading}>{translate("generated.7d9eb7acb13e2462")}</Button>
         </div>
         <ModalBody className="px-5 py-4">
+          <StorageTransferProviderSelect
+            provider={provider} onChange={setProvider} disabled={instanceId === null || busy || loading || browse.preparingHelper}
+          />
           <StorageBrowseStatus {...browse} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
           {loading || (!browse.snapshot && browse.refreshing) ? (
             pendingAction ? <BlockingLoaderOverlay action={pendingAction} inline className="max-w-none p-4" /> : <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.db69feb354d65693")}</p>
