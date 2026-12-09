@@ -158,7 +158,7 @@ function StagingAccountCard() {
               }
             }}
           >
-            {translateSource(repositoryActive ? "Reconnect FastStore repository" : "Use FastStore for game storage")}
+            {repositoryActive ? translateSource("Reconnect FastStore repository") : translateSource("Use FastStore for game storage")}
           </Button>
           {repositoryActive && <p role="status" className="text-sm text-gray-200">
             {translateSource("FastStore is selected. Use Upload Games or Download Games on your rental.")}
