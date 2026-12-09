@@ -266,7 +266,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
         </Card>
       )}
 
-      {profiles.length > 0 && (
+      {profiles.length > 1 && (
         <Card className="p-6">
           <div className="mb-4 flex items-center justify-between gap-3">
             <h3 className="text-lg font-display text-neon-cyan">{translateSource("Connected providers")}</h3>
@@ -287,6 +287,9 @@ All data is encrypted before upload and can only be decrypted with your reposito
                   {profile.destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
                 </p>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Button variant="secondary" onClick={() => handleDestinationAction(profile)} disabled={busy || selectedProvider !== null}>
+                    {profile.destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
+                  </Button>
                   {profile.active ? (
                     <span className="text-xs uppercase tracking-wide text-neon-lime">{translateSource("Default provider")}</span>
                   ) : (
@@ -305,7 +308,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
       )}
 
       {/* Default provider details */}
-      {connectedProfile && !selectedProvider && (
+      {profiles.length === 1 && connectedProfile && !selectedProvider && (
         <Card className="p-6">
           <h3 className="text-lg font-display text-neon-cyan mb-4">
             {translateSource("Default provider details")}
@@ -371,6 +374,12 @@ All data is encrypted before upload and can only be decrypted with your reposito
             {translateSource("Create or verify the destination before starting a backup. Google Drive verification checks the configured folder and repository subfolders directly.")}
           </p>}
           <div className="flex gap-2 flex-wrap">
+            <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy}>
+              {translateSource("Add provider")}
+            </Button>
+            <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(connectedProfile.id)} disabled={busy}>
+              {translate("generated.acfc5be785a9bb3d")}
+            </Button>
             <Button
               variant="secondary"
               onClick={() => handleDestinationAction(connectedProfile)}
