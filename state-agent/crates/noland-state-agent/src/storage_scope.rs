@@ -58,8 +58,18 @@ pub(crate) fn session_identity(session: &EphemeralRcloneSession) -> Option<Provi
             return None;
         }
         let (key, value) = line.split_once('=')?;
-        if fields.insert(key.trim(), value.trim()).is_some() {
-            return None;
+        let key = key.trim();
+        let value = value.trim();
+        if let Some(previous) = fields.insert(key, value) {
+            // Older desktops append this flag even when the R2 adapter already
+            // emitted it. Identical setup-only flags cannot change the namespace.
+            if session.backend_type != "s3"
+                || key != "no_check_bucket"
+                || value != "true"
+                || previous != value
+            {
+                return None;
+            }
         }
     }
     // Aliases, config inheritance and duplicate sections are not guessed.
@@ -242,6 +252,10 @@ mod tests {
         let original = session_from_input(&input, "preview", TokenMode::Operation).unwrap();
         assert!(session_identity(&original).is_some());
         let scope = crate::deletion::binding(&original, &key).unwrap();
+        let mut legacy = original.clone();
+        legacy.config_ini.push_str("no_check_bucket = true\n");
+        assert!(session_identity(&legacy).is_some());
+        assert_eq!(scope, crate::deletion::binding(&legacy, &key).unwrap());
 
         input.credentials = AdapterCredential::S3 {
             access_key_id: "renewed-access".into(),
@@ -250,6 +264,17 @@ mod tests {
         };
         let renewed = session_from_input(&input, "confirmation", TokenMode::Operation).unwrap();
         assert_eq!(scope, crate::deletion::binding(&renewed, &key).unwrap());
+        let mut legacy_renewed = renewed.clone();
+        legacy_renewed
+            .config_ini
+            .push_str("no_check_bucket = true\n");
+        assert_eq!(
+            scope,
+            crate::deletion::binding(&legacy_renewed, &key).unwrap()
+        );
+        let mut conflicting = renewed.clone();
+        conflicting.config_ini.push_str("no_check_bucket = false\n");
+        assert!(session_identity(&conflicting).is_none());
         assert_ne!(
             scope,
             crate::deletion::binding(&renewed, &MasterKey::generate()).unwrap()

@@ -29,7 +29,17 @@ pub fn mint_ephemeral_session(
         _ => None,
     };
     if let Some(no_create) = no_create {
-        session.config_ini.push_str(no_create);
+        let key = no_create
+            .split_once('=')
+            .expect("static config entry")
+            .0
+            .trim();
+        if !session.config_ini.lines().any(|line| {
+            line.split_once('=')
+                .is_some_and(|(name, _)| name.trim() == key)
+        }) {
+            session.config_ini.push_str(no_create);
+        }
     }
     if *provider == StorageProvider::FastStore {
         session.expires_at_unix = fields
@@ -196,7 +206,10 @@ mod tests {
         assert!(session
             .config_ini
             .contains("session_token = temporary-session"));
-        assert!(session.config_ini.contains("no_check_bucket = true"));
+        assert_eq!(
+            session.config_ini.matches("no_check_bucket = true").count(),
+            1
+        );
         let kind = ProviderKind::parse(&session.provider).unwrap();
         let tuning = noland_rclone_adapter::TransferProfile::for_provider(kind, "s3").unwrap();
         assert!(tuning
