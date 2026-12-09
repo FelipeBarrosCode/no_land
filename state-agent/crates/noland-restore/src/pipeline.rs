@@ -119,13 +119,6 @@ pub struct PipelineOptions {
     pub buffered_chunks: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PackInput {
-    Estimate,
-    Stream,
-    Scratch,
-}
-
 impl Default for PipelineOptions {
     fn default() -> Self {
         Self::automatic(TransferWorkload::Throughput)
@@ -168,7 +161,7 @@ impl PipelineOptions {
             overlap_file_syncs: cfg!(target_os = "linux"),
             buffered_chunks: workers,
         };
-        let mut effective = requested.admit(resources, PackInput::Estimate);
+        let mut effective = requested.admit(resources, true);
         effective.max_inflight_pack_bytes =
             PACK_MAX.saturating_mul(effective.max_parallel_packs as u64);
         effective
@@ -203,11 +196,11 @@ impl PipelineOptions {
         }
     }
 
-    fn admit(self, resources: WorkerResources, input: PackInput) -> Self {
-        let pack_weight = if input == PackInput::Scratch {
-            PACK_MAX
-        } else {
+    fn admit(self, resources: WorkerResources, streaming: bool) -> Self {
+        let pack_weight = if streaming {
             DECODER_RECORD_BYTES
+        } else {
+            PACK_MAX
         };
         let packs = self
             .max_parallel_packs
@@ -220,19 +213,7 @@ impl PipelineOptions {
         // on tiny/unknown hosts; their blocking I/O still uses distinct threads.
         let pool_budget = cpu_budget.saturating_sub(1).max(2);
         for width in (2..=pool_budget).rev() {
-            // An ordered streaming decoder reads directly from the provider
-            // pipe and spends much of its time waiting for input. Under disk
-            // pressure, reserve fewer slots for concurrent verification and
-            // fsync so those workers do not crowd out active downloads.
-            let verifier_reserve = if input == PackInput::Stream
-                && resources.io_pressure
-                && self.workload == TransferWorkload::Throughput
-            {
-                width.div_ceil(4)
-            } else {
-                width / 2
-            };
-            let mut decoders = packs.min(width - verifier_reserve);
+            let mut decoders = packs.min(width.div_ceil(2));
             let verifiers = self
                 .reconstruction_workers
                 // Submitted, unpublished verification work has one window's
@@ -289,16 +270,11 @@ impl PipelineOptions {
         // and typed wrappers. This is a raw object/network-slot ceiling, never
         // divided by a copyto process's preferred range-stream width.
         let provider_slots = provider.transfer_tuning().max_parallel_downloads.max(1);
-        let input = if provider.supports_streaming_downloads() {
-            PackInput::Stream
-        } else {
-            PackInput::Scratch
-        };
         let options = Self {
             max_parallel_packs: self.max_parallel_packs.min(provider_slots),
             ..self
         }
-        .admit(resources, input);
+        .admit(resources, provider.supports_streaming_downloads());
         let slots = options.max_parallel_packs + options.reconstruction_workers + 1;
         let io = PipelineIoMetrics {
             workload: format!("{:?}", self.workload),
