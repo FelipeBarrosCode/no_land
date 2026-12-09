@@ -164,6 +164,10 @@ pub(super) fn overlay_retry_secrets(stored: &mut Value, incoming: &Value) -> Res
     // Reject attempts to change selection/identity instead of silently ignoring
     // them. Only fresh credentials may replace the original request's values.
     for (key, value) in incoming {
+        if key == "persist_analytics" && value == &Value::Bool(false) {
+            fields.insert(key.clone(), value.clone());
+            continue;
+        }
         if matches!(key.as_str(), "operation_id" | "session" | "master_key_hex") {
             continue;
         }

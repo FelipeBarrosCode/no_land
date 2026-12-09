@@ -1371,11 +1371,14 @@ impl StateDb {
                    FROM operations ORDER BY updated_at DESC, created_at DESC LIMIT ?1"#,
             )
             .map_err(db_err)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![bounded_limit(limit)], row_to_operation_record)
             .map_err(db_err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
+        for operation in &mut rows {
+            self.restore_telemetry_details(operation);
+        }
         Ok(rows)
     }
 
@@ -1396,7 +1399,7 @@ impl StateDb {
                    ORDER BY updated_at DESC, created_at DESC LIMIT ?2"#,
             )
             .map_err(db_err)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(
                 params![app_id.as_str(), bounded_limit(limit)],
                 row_to_operation_record,
@@ -1404,6 +1407,9 @@ impl StateDb {
             .map_err(db_err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
+        for operation in &mut rows {
+            self.restore_telemetry_details(operation);
+        }
         Ok(rows)
     }
 

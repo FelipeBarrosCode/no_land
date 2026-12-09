@@ -298,12 +298,11 @@ impl AgentRpc {
                 } else {
                     Some(AppId(app_id_raw.into()))
                 };
-                let detail = json!({
+                let mut detail = json!({
                     "app_id": app_id.as_ref().map(|id| id.as_str()).unwrap_or("*"),
                     "mode": mode.as_str(),
                     "performance_mode": performance.as_str(),
                     "regenerable_caches": cache_policy.as_str(),
-                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
                 let (op_id, binding) = match submission::resolve(
                     &agent.db,
@@ -322,6 +321,11 @@ impl AgentRpc {
                         binding,
                     } => (operation_id, binding),
                 };
+                detail["persist_analytics"] = json!(request
+                    .params
+                    .get("persist_analytics")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
                 let reset_journal_entries = upsert_queued_operation(
                     agent,
                     op_id,
@@ -637,7 +641,7 @@ impl AgentRpc {
                 let session = parse_session(&request.params)?;
                 let master = master_from_params(&request.params, agent)?;
                 let retry_operation_id = internal_retry_operation_id(&request.params)?;
-                let detail = json!({
+                let mut detail = json!({
                     "app_id": app_id.0.clone(),
                     "mode": match mode {
                         RestoreMode::CompleteApplication => "complete_application",
@@ -645,7 +649,6 @@ impl AgentRpc {
                         RestoreMode::PersonalState => "personal_state",
                     },
                     "bundle_id": bundle_id,
-                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
                 let (operation_id, binding) = match submission::resolve(
                     &agent.db,
@@ -664,6 +667,11 @@ impl AgentRpc {
                         binding,
                     } => (operation_id, binding),
                 };
+                detail["persist_analytics"] = json!(request
+                    .params
+                    .get("persist_analytics")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
                 let reset_journal_entries = upsert_queued_operation(
                     agent,
                     operation_id,
