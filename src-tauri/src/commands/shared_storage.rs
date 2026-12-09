@@ -341,6 +341,10 @@ fn build_storage_credentials(
     raw_fields: &HashMap<String, String>,
 ) -> Result<StorageCredential, FrontendError> {
     match provider {
+        StorageProvider::FastStore => Err(AppError::InvalidInput(
+            "FastStore must be connected with your FastStore account.".into(),
+        )
+        .into()),
         StorageProvider::BackblazeB2 => Ok(StorageCredential::BackblazeB2 {
             key_id: required_field(raw_fields, "key_id")?.to_string(),
             application_key: required_field(raw_fields, "application_key")?.to_string(),

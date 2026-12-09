@@ -7,7 +7,7 @@ import { StorageDeleteAction } from "./StorageDeleteAction";
 import type { SharedStorageObjectEntry } from "../../lib/types";
 import { StorageBrowseStatus } from "./StorageBrowseStatus";
 import { useStorageBrowse } from "./useStorageBrowse";
-import { FastStoreTransferModal, StorageTransferProviderSelect, type StorageTransferProvider } from "./FastStoreTransferModal";
+import { StorageTransferProviderSelect } from "./StorageTransferProviderSelect";
 
 interface Props {
   open: boolean;
@@ -25,8 +25,7 @@ export function SharedStorageSyncModal({
   onClose,
   onConfirmSync,
 }: Props) {
-  const [provider, setProvider] = useState<StorageTransferProvider>("shared-storage");
-  const browse = useStorageBrowse(open && provider === "shared-storage", instanceId, "cloud");
+  const browse = useStorageBrowse(open, instanceId, "cloud");
   const entries = browse.entries;
   const [loading, setLoading] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
@@ -46,11 +45,7 @@ export function SharedStorageSyncModal({
 
   useEffect(() => {
     setSelectedPaths([]);
-  }, [open, instanceId, provider, browse.snapshot?.scope]);
-
-  useEffect(() => {
-    if (!open) setProvider("shared-storage");
-  }, [open]);
+  }, [open, instanceId, browse.snapshot?.scope]);
 
   useEffect(() => {
     if (browse.snapshot?.freshness === "fresh") {
@@ -61,9 +56,6 @@ export function SharedStorageSyncModal({
 
   if (!open) {
     return null;
-  }
-  if (provider === "faststore-test" && instanceId !== null) {
-    return <FastStoreTransferModal key={instanceId} instanceId={instanceId} direction="download" onChangeProvider={setProvider} onClose={onClose} />;
   }
 
   const toggleSelected = (path: string) => {
@@ -101,7 +93,7 @@ export function SharedStorageSyncModal({
 
         <ModalBody className="px-5 py-4">
           <StorageTransferProviderSelect
-            provider={provider} onChange={setProvider} disabled={instanceId === null || busy || loading || browse.preparingHelper}
+            disabled={instanceId === null || busy || loading || browse.preparingHelper}
           />
           <StorageBrowseStatus {...browse} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
           {loading || (!browse.snapshot && browse.refreshing) ? (

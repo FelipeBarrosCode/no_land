@@ -1352,6 +1352,7 @@ fn infer_provider_from_label(label: &str) -> Option<StorageProvider> {
         "amazon s3" => Some(StorageProvider::AmazonS3),
         "backblaze b2" => Some(StorageProvider::BackblazeB2),
         "cloudflare r2" => Some(StorageProvider::CloudflareR2),
+        "faststore" => Some(StorageProvider::FastStore),
         "wasabi" => Some(StorageProvider::Wasabi),
         "digitalocean spaces" => Some(StorageProvider::DigitalOceanSpaces),
         "generic s3" => Some(StorageProvider::GenericS3),

@@ -483,7 +483,7 @@ test('Docker export shows unmapped apps and submits only available apps through 
       uploadUnavailableReason: 'Installation paths need mapping' },
   ];
   let index = 0;
-  const states = ['shared-storage', false, ['/apps/desktop:game'], {}, null];
+  const states = [false, ['/apps/desktop:game'], {}, null];
   const { SharedStorageExportModal } = compile(read('src/features/shared-storage-manager/SharedStorageExportModal.tsx'), {
     react: {
       useState: () => [states[index++], () => {}],
@@ -496,7 +496,7 @@ test('Docker export shows unmapped apps and submits only available apps through 
     '../../components/ui/BlockingLoaderOverlay': { BlockingLoaderOverlay: 'loader' },
     './StorageDeleteAction': { StorageDeleteAction: 'delete-action' },
     './StorageBrowseStatus': { StorageBrowseStatus: 'browse-status' },
-    './FastStoreTransferModal': { FastStoreTransferModal: 'faststore-modal', StorageTransferProviderSelect: 'provider-select' },
+    './StorageTransferProviderSelect': { StorageTransferProviderSelect: 'provider-select' },
     './useStorageBrowse': { useStorageBrowse: () => ({
       entries, snapshot: { scope: 'docker', freshness: 'fresh' },
       refreshing: false, preparingHelper: false, error: null, reload() {}, prepareHelper() {},
@@ -533,14 +533,11 @@ for (const [component, direction, target] of [
   ['SharedStorageExportModal', 'upload', 'remote_pc'],
   ['SharedStorageSyncModal', 'download', 'cloud'],
 ]) {
-  test(`FastStore selection in game ${direction} targets the selected rental without browsing game backups`, () => {
-    let provider = 'shared-storage';
+  test(`Game ${direction} uses normal repository browsing with the shared provider selector`, () => {
     const browseCalls = [];
     const { [component]: render } = compile(read(`src/features/shared-storage-manager/${component}.tsx`), {
       react: {
-        useState: (initial) => initial === 'shared-storage'
-          ? [provider, (next) => { provider = next; }]
-          : [initial, () => {}],
+        useState: (initial) => [initial, () => {}],
         useEffect() {},
         useMemo: (fn) => fn(),
       },
@@ -550,7 +547,7 @@ for (const [component, direction, target] of [
       '../../components/ui/BlockingLoaderOverlay': { BlockingLoaderOverlay: 'loader' },
       './StorageDeleteAction': { StorageDeleteAction: 'delete-action' },
       './StorageBrowseStatus': { StorageBrowseStatus: 'browse-status' },
-      './FastStoreTransferModal': { FastStoreTransferModal: 'faststore-modal', StorageTransferProviderSelect: 'provider-select' },
+      './StorageTransferProviderSelect': { StorageTransferProviderSelect: 'provider-select' },
       './useStorageBrowse': { useStorageBrowse: (...args) => {
         browseCalls.push(args);
         return { entries: [] };
@@ -560,16 +557,33 @@ for (const [component, direction, target] of [
     const gameModal = render(props);
     const body = gameModal.props.children.find((node) => node.type === 'body');
     const picker = body.props.children.find((node) => node.type === 'provider-select');
-    assert.equal(picker.props.provider, 'shared-storage');
-    picker.props.onChange('faststore-test');
-
-    const fastStoreModal = render(props);
-    assert.equal(fastStoreModal.type, 'faststore-modal');
-    assert.equal(fastStoreModal.props.direction, direction);
-    assert.equal(fastStoreModal.props.instanceId, 42);
-    assert.deepEqual(browseCalls, [[true, 42, target], [false, 42, target]]);
+    assert.equal(picker.props.disabled, undefined);
+    assert.equal(gameModal.type, 'modal');
+    assert.deepEqual(browseCalls, [[true, 42, target]]);
   });
 }
+
+test('Transfer provider selection activates the actual FastStore repository profile', async () => {
+  const profiles = [
+    { id: 'drive', displayName: 'Drive', providerLabel: 'Google Drive', active: true },
+    { id: 'managed', displayName: 'Games', providerLabel: 'FastStore', active: false },
+  ];
+  const activated = [];
+  const { StorageTransferProviderSelect } = compile(
+    read('src/features/shared-storage-manager/StorageTransferProviderSelect.tsx'), {
+      '../../lib/i18n': { translateSource: text => text },
+      '../../store/appStore': { useAppStore: select => select({
+        sharedStorageProfiles: profiles,
+        setActiveStorageProfile: async id => activated.push(id),
+      }) },
+    },
+  );
+  const tree = StorageTransferProviderSelect({ disabled: false });
+  const select = tree.props.children.find(node => node?.type === 'select');
+  assert.equal(select.props.value, 'drive');
+  select.props.onChange({ target: { value: 'managed' } });
+  assert.deepEqual(activated, ['managed']);
+});
 
 test('Docker provisioning shows allocation and job progress in a dismissible spinner modal', () => {
   const source = read('src/features/provisioning/DockerProvisioningStatus.tsx');

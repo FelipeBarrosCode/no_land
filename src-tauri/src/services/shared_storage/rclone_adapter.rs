@@ -90,6 +90,9 @@ pub(super) fn to_input(
 
 pub(super) fn map_provider(provider: &StorageProvider) -> AppResult<ProviderKind> {
     Ok(match provider {
+        // FastStore owns authentication and repository provisioning. Its data
+        // plane is R2, including the existing multipart and transfer budgets.
+        StorageProvider::FastStore => ProviderKind::CloudflareR2,
         StorageProvider::AmazonS3 => ProviderKind::AmazonS3,
         StorageProvider::BackblazeB2 => ProviderKind::BackblazeB2,
         StorageProvider::CloudflareR2 => ProviderKind::CloudflareR2,
@@ -158,6 +161,40 @@ fn map_credential(credential: &StorageCredential) -> AppResult<AdapterCredential
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faststore_preserves_r2_transfer_profile_and_repository_layout() {
+        let credentials = StorageCredential::S3 {
+            access_key_id: "temporary-access".into(),
+            secret_access_key: "temporary-secret".into(),
+            session_token: Some("temporary-session".into()),
+        };
+        let fields = HashMap::from([("account_id".into(), "a".repeat(32))]);
+        let session = mint_ephemeral_session(
+            &StorageProvider::FastStore,
+            &credentials,
+            &fields,
+            Some("managed-games"),
+            Some("repository"),
+            "faststore",
+            "operation",
+        )
+        .unwrap();
+        assert_eq!(session.provider, "cloudflare_r2");
+        assert_eq!(session.root, "managed-games/repository");
+        assert!(session.config_ini.contains("session_token = temporary-session"));
+        assert!(session.config_ini.contains("no_check_bucket = true"));
+        let kind = ProviderKind::parse(&session.provider).unwrap();
+        let tuning = noland_rclone_adapter::TransferProfile::for_provider(kind, "s3").unwrap();
+        assert!(tuning
+            .rclone_backend_args
+            .windows(2)
+            .any(|args| args == ["--s3-chunk-size", "32M"]));
+        assert!(tuning
+            .rclone_backend_args
+            .windows(2)
+            .any(|args| args == ["--s3-upload-concurrency", "2"]));
+    }
 
     #[test]
     fn ssh_key_profiles_mint_sessions_and_configs() {
