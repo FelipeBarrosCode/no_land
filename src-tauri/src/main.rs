@@ -657,6 +657,7 @@ fn main() {
             test_shared_storage_config,
             quicksave_staging_connect,
             quicksave_staging_status,
+            connect_faststore_repository,
             quicksave_staging_disconnect,
             services::faststore_transfer::faststore_transfer_test_status,
             services::faststore_transfer::faststore_transfer_test_upload,

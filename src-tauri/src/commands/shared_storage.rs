@@ -43,6 +43,13 @@ pub async fn quicksave_staging_disconnect() -> Result<(), FrontendError> {
 }
 
 #[tauri::command]
+pub async fn connect_faststore_repository(
+    context: State<'_, AppContext>,
+) -> Result<ProfileReference, FrontendError> {
+    Ok(crate::services::shared_storage::faststore::connect(context.inner()).await?)
+}
+
+#[tauri::command]
 pub async fn list_storage_providers() -> Result<Vec<ProviderDefinition>, FrontendError> {
     let manager = get_profile_manager();
     Ok(manager.list_providers())

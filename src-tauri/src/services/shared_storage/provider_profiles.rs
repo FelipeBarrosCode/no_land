@@ -257,7 +257,7 @@ fn generate_repository_key() -> [u8; 32] {
 /// For state files created before the shared slot existed, the first
 /// per-profile key is adopted as the shared key so existing data stays
 /// decryptable.
-async fn ensure_repository_key(context: &AppContext) -> AppResult<String> {
+pub(crate) async fn ensure_repository_key(context: &AppContext) -> AppResult<String> {
     let existing_key = {
         let state = context.load_state().await;
         if !state

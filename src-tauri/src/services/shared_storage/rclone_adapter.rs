@@ -31,6 +31,14 @@ pub fn mint_ephemeral_session(
     if let Some(no_create) = no_create {
         session.config_ini.push_str(no_create);
     }
+    if *provider == StorageProvider::FastStore {
+        session.expires_at_unix = fields
+            .get("faststore_expires_at")
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| {
+                AppError::State("FastStore requires fresh repository authorization.".into())
+            })?;
+    }
     Ok(session)
 }
 
@@ -169,7 +177,10 @@ mod tests {
             secret_access_key: "temporary-secret".into(),
             session_token: Some("temporary-session".into()),
         };
-        let fields = HashMap::from([("account_id".into(), "a".repeat(32))]);
+        let fields = HashMap::from([
+            ("account_id".into(), "a".repeat(32)),
+            ("faststore_expires_at".into(), "1800000000".into()),
+        ]);
         let session = mint_ephemeral_session(
             &StorageProvider::FastStore,
             &credentials,
@@ -182,7 +193,9 @@ mod tests {
         .unwrap();
         assert_eq!(session.provider, "cloudflare_r2");
         assert_eq!(session.root, "managed-games/repository");
-        assert!(session.config_ini.contains("session_token = temporary-session"));
+        assert!(session
+            .config_ini
+            .contains("session_token = temporary-session"));
         assert!(session.config_ini.contains("no_check_bucket = true"));
         let kind = ProviderKind::parse(&session.provider).unwrap();
         let tuning = noland_rclone_adapter::TransferProfile::for_provider(kind, "s3").unwrap();

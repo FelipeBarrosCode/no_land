@@ -282,6 +282,55 @@ pub(super) enum TransferTestRequest {
     Download,
 }
 
+pub(crate) enum RepositoryRequest {
+    Configuration,
+    Credentials { read_only: bool },
+}
+
+/// Native account authorization is never included in the rental's rclone session.
+pub(crate) async fn repository_request(
+    account_id: &str,
+    device_id: &str,
+    request: RepositoryRequest,
+) -> AppResult<Response> {
+    for restore in [true, false] {
+        let state = SESSION.lock().await;
+        match &*state {
+            SessionState::Disconnected => return Err(reconnect_error()),
+            SessionState::Connected(session) => {
+                if session.user_id != account_id || session.device_id != device_id {
+                    return Err(binding_error());
+                }
+                if Instant::now() < session.usable_until {
+                    let client = native_client()?;
+                    let base = format!("{RESOURCE}/staging/repository");
+                    let builder = match request {
+                        RepositoryRequest::Configuration => client.get(base),
+                        RepositoryRequest::Credentials { read_only } => client
+                            .post(format!("{base}/credentials"))
+                            .json(&serde_json::json!({
+                                "intent": if read_only { "read" } else { "transfer" }
+                            })),
+                    };
+                    let response = send(
+                        builder.bearer_auth(&session.access_token),
+                        "repository authorization",
+                    )
+                    .await?;
+                    require_status(&response, &[StatusCode::OK], "repository authorization")?;
+                    return Ok(response);
+                }
+            }
+            SessionState::RestoreFromVault => {}
+        }
+        drop(state);
+        if restore && status().await?.is_none() {
+            return Err(reconnect_error());
+        }
+    }
+    Err(reconnect_error())
+}
+
 /// Keep the native bearer on the FastStore control plane and bind the request to
 /// the account that opened the file picker, even if sign-in changed meanwhile.
 pub(super) async fn transfer_test_request(

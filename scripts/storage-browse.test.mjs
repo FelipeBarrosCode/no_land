@@ -137,7 +137,7 @@ for (const beforeFresh of [true, false]) {
 test('selectors retain cached trees, allow closing during refresh and gate mutations on fresh results', () => {
   for (const name of ['SharedStorageSyncModal', 'SharedStorageExportModal']) {
     const source = read(`src/features/shared-storage-manager/${name}.tsx`);
-    assert.match(source, /useStorageBrowse\(open && provider === "shared-storage", instanceId/);
+    assert.match(source, /useStorageBrowse\(open, instanceId/);
     assert.match(source, /<StorageBrowseStatus/);
     assert.match(source, /!browse\.snapshot && browse\.refreshing/);
     assert.match(source, /browse\.snapshot\?\.freshness !== "fresh"/);

@@ -55,6 +55,15 @@ impl AgentRpc {
     async fn dispatch(&self, request: &RpcRequest) -> Result<serde_json::Value> {
         let agent = &self.0;
         match request.method.as_str() {
+            "RenewStorageSession" => {
+                let session: EphemeralRcloneSession =
+                    serde_json::from_value(request.params["session"].clone())?;
+                let renewed = noland_storage::renew_ephemeral_session(
+                    &agent.config.paths.run_root,
+                    &session,
+                )?;
+                Ok(json!({ "renewed": renewed }))
+            }
             "PrepareDeletion" => deletion::prepare(agent, &request.params).await,
             "StartDeletion" => deletion::start(agent, &request.params).await,
             "GetHealth" => {
@@ -80,6 +89,7 @@ impl AgentRpc {
                     .as_object_mut()
                     .expect("HealthStatus serializes as an object");
                 fields.insert("agent_api_version".into(), AGENT_API_VERSION.into());
+                fields.insert("storage_session_renewal_supported".into(), true.into());
                 fields.insert(
                     "database_contention".into(),
                     serde_json::to_value(agent.db.contention_snapshot())?,

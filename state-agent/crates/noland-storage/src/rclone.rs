@@ -21,7 +21,10 @@ use tokio::sync::OnceCell;
 #[cfg(target_os = "linux")]
 mod drive_pack_reader;
 mod fetch;
+mod session_renewal;
 pub(crate) mod upload;
+
+pub use session_renewal::renew_ephemeral_session;
 
 use crate::{
     forbid_rclone_sync, transfer::validate_remote_key, AdaptiveConcurrency, DownloadObserver,
@@ -1886,6 +1889,9 @@ pub struct EphemeralSessionGuard {
 
 impl Drop for EphemeralSessionGuard {
     fn drop(&mut self) {
+        let _lock = session_renewal::SESSION_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _ = shred_owned_session_dir(&self.directory);
     }
 }

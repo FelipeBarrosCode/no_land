@@ -612,6 +612,7 @@ impl SharedStorageManager {
             let state = context.state.read().await;
             Self::profile_from_state(&state, profile_id)?
         };
+        super::faststore::authorize(&mut active, false).await?;
         active.credentials = Self::refresh_oauth_if_needed(
             context,
             &active.profile,
