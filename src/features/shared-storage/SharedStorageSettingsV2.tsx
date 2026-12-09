@@ -266,11 +266,49 @@ All data is encrypted before upload and can only be decrypted with your reposito
         </Card>
       )}
 
-      {/* Connected state */}
+      {profiles.length > 0 && (
+        <Card className="p-6">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <h3 className="text-lg font-display text-neon-cyan">{translateSource("Connected providers")}</h3>
+            <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy || selectedProvider !== null}>
+              {translateSource("Add provider")}
+            </Button>
+          </div>
+          <p className="mb-4 text-sm text-gray-400">
+            {translateSource("Choose an upload destination or download source for each transfer. Adding a provider keeps your existing connections.")}
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {profiles.map(profile => (
+              <div key={profile.id} className="rounded border border-[#3f476c] bg-[#0b0f23]/60 p-4">
+                <p className="text-sm font-medium text-gray-100">{profile.displayName}</p>
+                <p className="text-xs text-gray-400">{profile.providerLabel}</p>
+                <p className="mt-2 break-all text-xs text-gray-400">{[profile.bucket, profile.prefix].filter(Boolean).join("/")}</p>
+                <p className={profile.destinationReady ? "mt-2 text-xs text-green-400" : "mt-2 text-xs text-amber-300"}>
+                  {profile.destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {profile.active ? (
+                    <span className="text-xs uppercase tracking-wide text-neon-lime">{translateSource("Default provider")}</span>
+                  ) : (
+                    <Button variant="secondary" onClick={() => onSetActiveProfile(profile.id)} disabled={busy || selectedProvider !== null}>
+                      {translateSource("Set as default")}
+                    </Button>
+                  )}
+                  <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(profile.id)} disabled={busy || selectedProvider !== null}>
+                    {translate("generated.acfc5be785a9bb3d")}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* Default provider details */}
       {connectedProfile && !selectedProvider && (
         <Card className="p-6">
           <h3 className="text-lg font-display text-neon-cyan mb-4">
-            {translate("generated.2ec3eb563477a32a")}
+            {translateSource("Default provider details")}
           </h3>
           <div className="space-y-3 mb-6">
             <div className="flex items-center justify-between">
@@ -296,47 +334,6 @@ All data is encrypted before upload and can only be decrypted with your reposito
               <span className="text-sm text-gray-200">{connectedProfile.active ? translate("generated.85a39ab345d672ff") : translate("generated.1ea442a134b2a184")}</span>
             </div>
           </div>
-
-          {profiles.length > 0 && (
-            <div className="mb-6 rounded border border-[#3f476c] bg-[#0b0f23]/60 p-3">
-              <p className="text-sm text-gray-200">{translateSource("Connected providers")}</p>
-              <p className="mt-1 text-xs text-gray-500">{translateSource("Choose an upload destination or download source for each transfer. Adding a provider keeps your existing connections.")}</p>
-              <div className="mt-3 space-y-2">
-                {profiles.map((profile) => (
-                  <div
-                    key={profile.id}
-                    className="flex items-center justify-between gap-3 rounded border border-[#3f476c] px-3 py-2"
-                  >
-                    <div>
-                      <p className="text-sm text-gray-100">{profile.displayName}</p>
-                      <p className="text-xs text-gray-500">{profile.providerLabel}</p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {profile.active ? (
-                        <span className="text-xs uppercase tracking-wide text-neon-lime">{translate("generated.92340695899bd2d8")}</span>
-                      ) : (
-                        <Button
-                          variant="secondary"
-                          onClick={() => onSetActiveProfile(profile.id)}
-                          disabled={busy}
-                        >
-                          {translate("generated.edec3be72b3ed02b")}
-                        </Button>
-                      )}
-                      <Button
-                        variant="ghost"
-                        className="text-red-400"
-                        onClick={() => onDisconnect(profile.id)}
-                        disabled={busy}
-                      >
-                        {translate("generated.acfc5be785a9bb3d")}
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
 
           {bucketProfileId && (
             <p role="status" className="mb-4 rounded border border-[#3f476c] bg-[#0b0f23]/60 p-3 text-sm text-gray-200">
@@ -382,21 +379,6 @@ All data is encrypted before upload and can only be decrypted with your reposito
               loadingText={translate("generated.6c02a28421f8ad91")}
             >
               {destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
-            </Button>
-            <Button
-              variant="ghost"
-              onClick={() => setShowProviderPicker(true)}
-              disabled={busy}
-            >
-              {translateSource("Add provider")}
-            </Button>
-            <Button
-              variant="ghost"
-              className="text-red-400"
-              onClick={() => onDisconnect(connectedProfile.id)}
-              disabled={busy}
-            >
-              {translate("generated.acfc5be785a9bb3d")}
             </Button>
           </div>
         </Card>
