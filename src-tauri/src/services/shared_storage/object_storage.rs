@@ -663,6 +663,7 @@ impl StorageProvider {
 
 pub fn list_all_providers() -> Vec<ProviderDefinition> {
     vec![
+        StorageProvider::FastStore.definition(),
         StorageProvider::BackblazeB2.definition(),
         StorageProvider::AmazonS3.definition(),
         StorageProvider::CloudflareR2.definition(),

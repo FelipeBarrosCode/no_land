@@ -99,7 +99,7 @@ pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
         "faststore-{}",
         hex::encode(Sha256::digest(account.id.as_bytes()))
     );
-    let profile = ProfileReference {
+    let mut profile = ProfileReference {
         id: id.clone(),
         display_name: "FastStore".into(),
         provider_label: "FastStore".into(),
@@ -127,9 +127,17 @@ pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
     };
     context
         .update_state(|state| {
-            for existing in &mut state.shared_storage_profiles {
-                existing.active = false;
-            }
+            profile.active = state
+                .shared_storage_profiles
+                .iter()
+                .find(|existing| existing.id == id)
+                .map(|existing| existing.active)
+                .unwrap_or_else(|| {
+                    !state
+                        .shared_storage_profiles
+                        .iter()
+                        .any(|existing| existing.active)
+                });
             state
                 .shared_storage_profiles
                 .retain(|existing| existing.id != id);

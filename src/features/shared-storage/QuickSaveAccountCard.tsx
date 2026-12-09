@@ -20,22 +20,34 @@ const ERROR_MESSAGES: Record<AccountAction, string> = {
   disconnect: "Could not disconnect the staging account on this device. Try again.",
 };
 
-export function QuickSaveAccountCard() {
-  if (!import.meta.env.DEV) return null;
-  return <StagingAccountCard />;
+interface Props {
+  onConnected: () => void;
+  onCancel: () => void;
 }
 
-function StagingAccountCard() {
+export function QuickSaveAccountCard({ onConnected, onCancel }: Props) {
   // Undefined means the local status is unknown, not disconnected.
   const [account, setAccount] = useState<QuickSaveAccount | null>();
   const [pending, setPending] = useState<AccountAction | null>("status");
   const [failedAction, setFailedAction] = useState<AccountAction | null>(null);
   const [transferring, setTransferring] = useState(false);
   const [repositoryError, setRepositoryError] = useState(false);
-  const profiles = useAppStore(state => state.sharedStorageProfiles);
   const loadProfiles = useAppStore(state => state.loadSharedStorageProfiles);
-  const repositoryActive = profiles.some(profile => profile.provider === "fast_store" && profile.active);
   const requestRef = useRef<symbol | null>(null);
+
+  const connectRepository = async () => {
+    setTransferring(true);
+    setRepositoryError(false);
+    try {
+      await invokeSafe("connect_faststore_repository");
+      await loadProfiles();
+      onConnected();
+    } catch {
+      setRepositoryError(true);
+    } finally {
+      setTransferring(false);
+    }
+  };
 
   const run = useCallback(async (action: AccountAction) => {
     if (requestRef.current !== null) return;
@@ -58,6 +70,7 @@ function StagingAccountCard() {
           break;
       }
       if (requestRef.current === request) setAccount(nextAccount);
+      return nextAccount;
     } catch {
       // Keep browser sign-in error details out of the UI and global diagnostics.
       if (requestRef.current === request) setFailedAction(action);
@@ -86,11 +99,14 @@ function StagingAccountCard() {
     <Card className="space-y-4 p-6">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="text-lg font-display text-neon-cyan">
-          {translateSource("FastStore account")}
+          {translateSource("Add FastStore")}
         </h3>
         <span className="text-xs uppercase tracking-wide text-amber-300">
           {translateSource("Staging only")}
         </span>
+        <Button variant="ghost" onClick={onCancel} disabled={pending !== null || transferring}>
+          {translate("common.cancel")}
+        </Button>
       </div>
       <p className="text-sm text-gray-400">
         {translateSource("Connect FastStore as a Shared Storage provider for encrypted game uploads, cloud catalogs, and restores directly on your rental.")}
@@ -131,9 +147,11 @@ function StagingAccountCard() {
       ) : (
         <Button
           type="button"
-          onClick={() => void run("connect")}
-          disabled={pending !== null || account === undefined}
-          loading={pending === "connect"}
+          onClick={async () => {
+            if (await run("connect")) await connectRepository();
+          }}
+          disabled={pending !== null || account === undefined || transferring}
+          loading={pending === "connect" || transferring}
           loadingText={translateSource("Signing in…")}
         >
           {translateSource("Sign in with FastStore")}
@@ -145,24 +163,10 @@ function StagingAccountCard() {
             disabled={pending !== null || transferring}
             loading={transferring}
             loadingText={translateSource("Connecting repository…")}
-            onClick={async () => {
-              setTransferring(true);
-              setRepositoryError(false);
-              try {
-                await invokeSafe("connect_faststore_repository");
-                await loadProfiles();
-              } catch {
-                setRepositoryError(true);
-              } finally {
-                setTransferring(false);
-              }
-            }}
+            onClick={() => void connectRepository()}
           >
-            {repositoryActive ? translateSource("Reconnect FastStore repository") : translateSource("Use FastStore for game storage")}
+            {translateSource("Add provider")}
           </Button>
-          {repositoryActive && <p role="status" className="text-sm text-gray-200">
-            {translateSource("FastStore is selected. Use Upload Games or Download Games on your rental.")}
-          </p>}
           {repositoryError && <p role="alert" className="text-sm text-red-300">
             {translateSource("Could not connect the FastStore repository. Check that staging bundle storage is enabled for this account, then retry.")}
           </p>}

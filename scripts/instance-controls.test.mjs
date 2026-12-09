@@ -571,6 +571,7 @@ test('Transfer provider selection activates the actual FastStore repository prof
   const activated = [];
   const { StorageTransferProviderSelect } = compile(
     read('src/features/shared-storage-manager/StorageTransferProviderSelect.tsx'), {
+      '../../components/ui/Dropdown': { Dropdown: 'Dropdown', DropdownOption: 'DropdownOption' },
       '../../lib/i18n': { translateSource: text => text },
       '../../store/appStore': { useAppStore: select => select({
         sharedStorageProfiles: profiles,
@@ -579,9 +580,9 @@ test('Transfer provider selection activates the actual FastStore repository prof
     },
   );
   const tree = StorageTransferProviderSelect({ disabled: false });
-  const select = tree.props.children.find(node => node?.type === 'select');
+  const select = tree.props.children.find(node => node?.type === 'Dropdown');
   assert.equal(select.props.value, 'drive');
-  select.props.onChange({ target: { value: 'managed' } });
+  select.props.onValueChange('managed');
   assert.deepEqual(activated, ['managed']);
 });
 
