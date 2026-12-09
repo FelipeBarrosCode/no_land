@@ -23,6 +23,21 @@ test('confirmed destruction calls the provider without starting a backup or seal
   assert.match(destroy, /remove_local_wireguard_config/);
 });
 
+test('provider confirmation precedes session cleanup for manual destroy and quit', () => {
+  const request = destroy.indexOf('vast.destroy_instance(instance_id).await?');
+  const teardown = destroy.indexOf('teardown_after_confirmation.await');
+  assert.ok(request >= 0 && teardown > request);
+  assert.doesNotMatch(destroy.slice(0, request), /feedback\.checkpoint|teardown_destroyed_instance_session/);
+
+  const commands = read('src-tauri/src/commands/mod.rs');
+  const manual = commands.slice(commands.indexOf('pub async fn destroy_instance('), commands.indexOf('fn desired_display_profile('));
+  assert.match(manual, /InstanceLifecycleService::destroy_instance\([\s\S]*?teardown_destroyed_instance_session\(/);
+  const quit = read('src-tauri/src/services/app_exit.rs');
+  assert.match(quit, /InstanceLifecycleService::destroy_instance\([\s\S]*?teardown_destroyed_instance_session\(/);
+  const mic = read('src-tauri/src/services/mic_passthrough.rs');
+  assert.match(mic, /fn stop_for_destroyed_instance\(instance_id: u64\) \{\s*drop\(Self::take_local_session\(instance_id\)\.await\);\s*\}/);
+});
+
 test('pause and automatic stop routes still wait for a successful seal before the provider pause', () => {
   const backup = pause.indexOf('Self::maybe_run_backup_first(context, instance_id).await?');
   const provider = pause.indexOf('vast.pause_instance(instance_id).await?');

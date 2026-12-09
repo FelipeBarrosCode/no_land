@@ -425,20 +425,27 @@ impl MicPassthroughService {
         Self::stop_runtime_session(context, instance_id, false).await
     }
 
+    async fn take_local_session(instance_id: u64) -> Option<MicSession> {
+        let session = get_mic_sessions().write().await.remove(&instance_id);
+        let mut handles = get_mic_handles().lock();
+        if let Some(mut handle) = handles.remove(&instance_id) {
+            handle.stop();
+            info!(instance_id, "Mic audio pipeline stopped");
+        }
+        session
+    }
+
+    /// After provider-confirmed destruction there is no receiver to stop over SSH.
+    pub(crate) async fn stop_for_destroyed_instance(instance_id: u64) {
+        drop(Self::take_local_session(instance_id).await);
+    }
+
     async fn stop_runtime_session(
         context: &AppContext,
         instance_id: u64,
         disable_preference: bool,
     ) -> AppResult<()> {
-        let session = get_mic_sessions().write().await.remove(&instance_id);
-
-        {
-            let mut handles = get_mic_handles().lock();
-            if let Some(mut handle) = handles.remove(&instance_id) {
-                handle.stop();
-                info!(instance_id, "Mic audio pipeline stopped");
-            }
-        }
+        let session = Self::take_local_session(instance_id).await;
 
         if disable_preference {
             context

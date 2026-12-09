@@ -224,25 +224,11 @@ async fn destroy_rentals_and_quit(
             let result = tokio::time::timeout(Duration::from_secs(65), async {
                 let reservation =
                     InstanceLifecycleService::reserve_destroy(context.inner(), id).await?;
-                if let Some(moonlight) =
-                    app.try_state::<crate::moonlight::composition::MoonlightManager>()
-                {
-                    // A stale SSH tunnel must not strand a billing rental.
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(8),
-                        crate::commands::teardown_local_instance_session(
-                            app,
-                            context.inner(),
-                            moonlight.inner(),
-                            id,
-                        ),
-                    )
-                    .await;
-                }
                 InstanceLifecycleService::destroy_instance(
                     context.inner(),
                     reservation,
-                    Some(&api_key),
+                    &api_key,
+                    crate::commands::teardown_destroyed_instance_session(app, context.inner(), id),
                 )
                 .await
             })

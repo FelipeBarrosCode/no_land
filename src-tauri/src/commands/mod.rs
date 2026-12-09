@@ -5657,11 +5657,12 @@ pub async fn reconnect_instance_wireguard(
     .map_err(Into::into)
 }
 
-pub(crate) async fn teardown_local_instance_session(
+async fn teardown_local_instance_session(
     app: &AppHandle,
     context: &AppContext,
     moonlight: &MoonlightManager,
     instance_id: u64,
+    destroyed: bool,
 ) {
     cancel_docker_play(Some(instance_id));
     let _serial = DOCKER_PLAY_LOCK.lock().await;
@@ -5677,19 +5678,21 @@ pub(crate) async fn teardown_local_instance_session(
     let active_instance_id = context.load_state().await.instance.instance_id;
     if active_instance_id == Some(instance_id) {
         crate::services::feedback::before_teardown(app, context).await;
-    } else {
+    } else if !destroyed {
         let feedback_context = context.clone();
         let _ = crate::services::feedback::native_task(async move {
             feedback_context.feedback.checkpoint(false).await;
         })
         .await;
     }
-    if let Err(error) = MicPassthroughService::disable(context, instance_id).await {
-        if !matches!(error, AppError::InvalidInput(_)) {
-            warn!(
-                instance_id = instance_id,
-                "Failed to disable mic passthrough during teardown: {}", error
-            );
+    if !destroyed {
+        if let Err(error) = MicPassthroughService::disable(context, instance_id).await {
+            if !matches!(error, AppError::InvalidInput(_)) {
+                warn!(
+                    instance_id = instance_id,
+                    "Failed to disable mic passthrough during teardown: {}", error
+                );
+            }
         }
     }
 
@@ -5721,6 +5724,28 @@ pub(crate) async fn teardown_local_instance_session(
     }
 }
 
+pub(crate) async fn teardown_destroyed_instance_session(
+    app: &AppHandle,
+    context: &AppContext,
+    instance_id: u64,
+) {
+    MicPassthroughService::stop_for_destroyed_instance(instance_id).await;
+    if let Some(moonlight) = app.try_state::<MoonlightManager>() {
+        if tokio::time::timeout(
+            Duration::from_secs(8),
+            teardown_local_instance_session(app, context, moonlight.inner(), instance_id, true),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                instance_id,
+                "Local stream teardown timed out after destruction"
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn pause_instance(
     app: AppHandle,
@@ -5728,7 +5753,8 @@ pub async fn pause_instance(
     moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
 ) -> Result<(), FrontendError> {
-    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
+    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id, false)
+        .await;
 
     InstanceLifecycleService::pause_instance(context.inner(), instance_id)
         .await
@@ -5739,16 +5765,20 @@ pub async fn pause_instance(
 pub async fn destroy_instance(
     app: AppHandle,
     context: State<'_, AppContext>,
-    moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
 ) -> Result<(), FrontendError> {
+    let api_key = context.state.read().await.credentials.vast_api_key.clone();
     let reservation =
         InstanceLifecycleService::reserve_destroy(context.inner(), instance_id).await?;
-    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
 
-    InstanceLifecycleService::destroy_instance(context.inner(), reservation, None)
-        .await
-        .map_err(Into::into)
+    InstanceLifecycleService::destroy_instance(
+        context.inner(),
+        reservation,
+        &api_key,
+        teardown_destroyed_instance_session(&app, context.inner(), instance_id),
+    )
+    .await
+    .map_err(Into::into)
 }
 
 fn desired_display_profile(
