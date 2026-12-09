@@ -2,6 +2,11 @@ name: Restore engine regression tests
 
 on:
   workflow_dispatch:
+    inputs:
+      build-agent:
+        description: Build deployable state-agent binaries on the Ubuntu 22.04 baseline
+        type: boolean
+        default: false
   push:
     branches: [fix/bounded-restore-pipeline, perf/shared-storage-dev]
     paths: ["state-agent/**", ".github/workflows/restore-engine-ci.yml", "scripts/ci/restore-pipeline.test.mjs"]
@@ -16,6 +21,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  agent-binaries:
+    if: github.event_name == 'workflow_dispatch' && inputs.build-agent
+    needs: [restore-engine, agent-contract]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86_64
+          - os: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: 1.94.1
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm libelf-dev pkg-config zlib1g-dev
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
+        with:
+          workspaces: state-agent
+      - name: Build and verify deployable agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
+          cargo build --locked --release --manifest-path state-agent/Cargo.toml -p noland-state-agent
+          mkdir -p agent-artifact
+          cp state-agent/target/release/noland-state-agent agent-artifact/
+          readelf -h agent-artifact/noland-state-agent
+          ldd agent-artifact/noland-state-agent | tee agent-artifact/dependencies.txt
+          ! grep -q 'not found' agent-artifact/dependencies.txt
+          git rev-parse HEAD > agent-artifact/REVISION
+          cd agent-artifact
+          sha256sum noland-state-agent > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: state-agent-${{ matrix.arch }}-${{ github.sha }}
+          path: agent-artifact/
+          if-no-files-found: error
+          retention-days: 2
   restore-engine:
     name: Restore engine libraries (no app builds)
     runs-on: ubuntu-24.04
