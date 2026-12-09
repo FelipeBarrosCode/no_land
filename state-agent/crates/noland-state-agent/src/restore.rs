@@ -131,7 +131,9 @@ pub(crate) async fn run_restore_with_provider<P: SharedStorageProvider>(
     provider: &dyn SharedStorageProvider,
     create_storage: impl FnOnce(TransferTuning) -> Result<P>,
 ) -> Result<()> {
+    let admission_started = Instant::now();
     let guard = crate::repository::acquire_restore(agent, provider, master, operation_id).await?;
+    let repository_admission_ms = elapsed_ms(admission_started);
     let result = run_restore_inner(
         agent,
         app_id,
@@ -140,6 +142,7 @@ pub(crate) async fn run_restore_with_provider<P: SharedStorageProvider>(
         session,
         master,
         operation_id,
+        repository_admission_ms,
         create_storage,
     )
     .await;
@@ -155,6 +158,7 @@ pub(crate) async fn run_restore_with_provider<P: SharedStorageProvider>(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_restore_inner<P: SharedStorageProvider>(
     agent: &StateAgent,
     app_id: &AppId,
@@ -163,6 +167,7 @@ async fn run_restore_inner<P: SharedStorageProvider>(
     session: &EphemeralRcloneSession,
     master: &MasterKey,
     operation_id: uuid::Uuid,
+    repository_admission_ms: u64,
     create_storage: impl FnOnce(TransferTuning) -> Result<P>,
 ) -> Result<()> {
     let total_started = Instant::now();
@@ -286,6 +291,11 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                 "target": "READY_TO_LAUNCH",
                 "transfer_plan": transfer_plan,
                 "remote_metadata": metadata_diagnostics,
+                "restore_startup": {
+                    "repository_admission_ms": repository_admission_ms,
+                    "discovery_ms": metrics.discovery_duration_ms,
+                    "prepare_metadata_ms": metrics.manifest_duration_ms,
+                },
             });
             persist_restore_operation(
                 agent,

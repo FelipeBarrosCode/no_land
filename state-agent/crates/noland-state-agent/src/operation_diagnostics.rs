@@ -11,6 +11,7 @@ const DETAIL_KEYS: &[&str] = &[
     "transfer_plan",
     "catalog",
     "remote_metadata",
+    "restore_startup",
     "remote_index_cache_us",
     "post_commit_cache_us",
     "complete_published_files",

@@ -17,7 +17,8 @@ use crate::services::{
     remote_exec::RemoteExec,
 };
 
-use super::agent_handoff::AgentCatalogAppRecord;
+use super::agent_handoff::AgentAppRecord;
+use super::agent_runtime::call_agent_raw;
 
 use super::object_storage::StorageCredential;
 
@@ -109,12 +110,6 @@ impl SharedStorageManager {
             .iter()
             .map(|path| parse_catalog_selection(path))
             .collect::<AppResult<Vec<_>>>()?;
-        let catalog = Self::list_agent_catalog_records(context, remote, target_user).await?;
-        let catalog_by_app_id = catalog
-            .into_iter()
-            .map(|app| (app.app_id.clone(), app))
-            .collect::<HashMap<_, _>>();
-
         let mut last = String::new();
         for (app_id, bundle_id) in selections {
             let result = Self::start_agent_restore(
@@ -128,9 +123,17 @@ impl SharedStorageManager {
                 None,
             )
             .await?;
-            if let Some(app) = catalog_by_app_id.get(&app_id) {
-                ensure_restored_steam_manifest(remote, target_user, app).await?;
-            }
+            // The agent registers the app identity from the authenticated
+            // bundle. Steam repair only needs that record, after restore.
+            let app: AgentAppRecord = serde_json::from_value(
+                call_agent_raw(
+                    remote,
+                    "GetAppDetails",
+                    serde_json::json!({"app_id": app_id}),
+                )
+                .await?,
+            )?;
+            ensure_restored_steam_manifest(remote, target_user, &app).await?;
             last = result.to_string();
         }
         Ok(format!("Application-state restore completed: {last}"))
@@ -1122,9 +1125,9 @@ pub(crate) fn parse_catalog_selection(path: &str) -> crate::errors::AppResult<(S
 async fn ensure_restored_steam_manifest(
     remote: &RemoteExec,
     target_user: &str,
-    app: &AgentCatalogAppRecord,
+    app: &AgentAppRecord,
 ) -> AppResult<()> {
-    let Some(steam_app_id) = infer_steam_app_id_from_catalog(app) else {
+    let Some(steam_app_id) = restored_steam_app_id(app) else {
         return Ok(());
     };
     let payload = serde_json::json!({
@@ -1165,7 +1168,7 @@ async fn ensure_restored_steam_manifest(
     )))
 }
 
-fn infer_steam_app_id_from_catalog(app: &AgentCatalogAppRecord) -> Option<u32> {
+fn restored_steam_app_id(app: &AgentAppRecord) -> Option<u32> {
     app.steam_app_id.or_else(|| {
         app.app_id
             .trim()
@@ -1389,9 +1392,9 @@ fn extract_actionable_rclone_error(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_error_report, backup_mode_for_selection, infer_steam_app_id_from_catalog,
-        parse_catalog_selection, restore_mode_for_catalog_selection, ActiveAgentOperation,
-        AgentCatalogAppRecord,
+        backup_error_report, backup_mode_for_selection, parse_catalog_selection,
+        restore_mode_for_catalog_selection, restored_steam_app_id, ActiveAgentOperation,
+        AgentAppRecord,
     };
 
     #[test]
@@ -1478,8 +1481,8 @@ mod tests {
     }
 
     #[test]
-    fn infers_steam_app_id_from_catalog_metadata_or_app_id() {
-        let explicit = AgentCatalogAppRecord {
+    fn infers_steam_app_id_from_restored_metadata_or_app_id() {
+        let explicit = AgentAppRecord {
             app_id: "desktop:repo".to_string(),
             display_name: "R.E.P.O.".to_string(),
             aliases: vec![],
@@ -1488,15 +1491,10 @@ mod tests {
             steam_app_id: Some(3_241_660),
             launcher: None,
             icon_path: None,
-            latest_bundle_id: None,
-            latest_complete_bundle_id: None,
-            latest_personal_state_bundle_id: None,
-            latest_complete_captured_at: None,
-            latest_personal_state_captured_at: None,
         };
-        assert_eq!(infer_steam_app_id_from_catalog(&explicit), Some(3_241_660));
+        assert_eq!(restored_steam_app_id(&explicit), Some(3_241_660));
 
-        let prefixed = AgentCatalogAppRecord {
+        let prefixed = AgentAppRecord {
             app_id: "steam:3241660".to_string(),
             display_name: "R.E.P.O.".to_string(),
             aliases: vec![],
@@ -1505,15 +1503,10 @@ mod tests {
             steam_app_id: None,
             launcher: None,
             icon_path: None,
-            latest_bundle_id: None,
-            latest_complete_bundle_id: None,
-            latest_personal_state_bundle_id: None,
-            latest_complete_captured_at: None,
-            latest_personal_state_captured_at: None,
         };
-        assert_eq!(infer_steam_app_id_from_catalog(&prefixed), Some(3_241_660));
+        assert_eq!(restored_steam_app_id(&prefixed), Some(3_241_660));
 
-        let numeric = AgentCatalogAppRecord {
+        let numeric = AgentAppRecord {
             app_id: "3241660".to_string(),
             display_name: "R.E.P.O.".to_string(),
             aliases: vec![],
@@ -1522,12 +1515,7 @@ mod tests {
             steam_app_id: None,
             launcher: Some("steam".to_string()),
             icon_path: None,
-            latest_bundle_id: None,
-            latest_complete_bundle_id: None,
-            latest_personal_state_bundle_id: None,
-            latest_complete_captured_at: None,
-            latest_personal_state_captured_at: None,
         };
-        assert_eq!(infer_steam_app_id_from_catalog(&numeric), Some(3_241_660));
+        assert_eq!(restored_steam_app_id(&numeric), Some(3_241_660));
     }
 }

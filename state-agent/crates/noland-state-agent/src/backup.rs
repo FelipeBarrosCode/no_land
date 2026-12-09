@@ -2548,7 +2548,7 @@ pub(crate) async fn read_restore_metadata(
             }),
         ));
     }
-    let manifest = read_committed_manifest(provider, master, app_id, bundle_id).await?;
+    let manifest = read_committed_manifest(provider, master, app_id, bundle_id);
     let index = noland_storage::read_pack_index_for_operation(
         provider,
         master,
@@ -2556,8 +2556,17 @@ pub(crate) async fn read_restore_metadata(
         bundle_id,
         Some(&agent.db),
         Some(operation_id),
-    )
-    .await?;
+    );
+    // The restore holds repository admission. These reads are independent,
+    // but the manifest's authentication and visibility checks must succeed
+    // before using or caching the index. Finish both futures so a manifest
+    // error cannot leave an active index journal entry behind.
+    let (manifest, index) = if provider.transfer_tuning().max_parallel_downloads > 1 {
+        let (manifest, index) = tokio::join!(manifest, index);
+        (manifest?, index?)
+    } else {
+        (manifest.await?, index.await?)
+    };
     let fetch_ms = elapsed_ms(remote_started);
     let cache_started = Instant::now();
     if let Err(error) = cache_parent(agent, &manifest, &index, binding.as_deref(), master) {
