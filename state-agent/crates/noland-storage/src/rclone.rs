@@ -14,8 +14,8 @@ use noland_rclone_adapter::{
     ProviderRootIdentity, RcloneRoot, RemoteErrorClass, TransferProfile, TransferTuning,
 };
 use noland_state_core::{Result, StateError};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::OnceCell;
 
 mod fetch;
@@ -122,6 +122,13 @@ impl Drop for ReapedChild {
             }
         }
     }
+}
+
+async fn send_exact_read_key(mut stdin: ChildStdin, key: &RemoteKey) -> std::io::Result<()> {
+    stdin.write_all(key.as_str().as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    // Dropping stdin sends EOF so rclone can open the requested object.
+    stdin.shutdown().await
 }
 
 async fn read_error_tail(
@@ -256,20 +263,37 @@ impl RcloneCommandBuilder {
         args
     }
 
-    pub fn download_stream_args(&self, source: String) -> Vec<String> {
+    pub fn download_stream_args(&self, source_root: String) -> Vec<String> {
         // cat produces an ordered stream; copyto's multistream output may have holes.
         // Parallelism is across packs, with OS pipe backpressure instead of disk copies.
-        let mut args = vec!["cat".into()];
+        let mut args = Self::exact_read_args();
         self.push_backend_options(&mut args);
-        args.push(source);
+        args.push(source_root);
         args
     }
 
     pub fn read_small_args(&self, source_root: String) -> Vec<String> {
-        // Supply exactly one literal key via stdin. Unlike `cat remote:key`,
-        // files-from cannot turn a directory into concatenated descendants, and
-        // directly opens the requested object rather than traversing history.
-        let mut args = vec![
+        let mut args = Self::exact_read_args();
+        args.extend(
+            [
+                "--buffer-size",
+                "0",
+                "--retries",
+                "1",
+                "--low-level-retries",
+                "1",
+            ]
+            .map(str::to_owned),
+        );
+        self.push_backend_options(&mut args);
+        args.push(source_root);
+        args
+    }
+
+    fn exact_read_args() -> Vec<String> {
+        // An explicit literal key with --no-traverse opens one object. Plain
+        // `cat remote:path/to/file` can list its siblings before opening it.
+        vec![
             "cat".into(),
             "--files-from-raw".into(),
             "-".into(),
@@ -279,16 +303,7 @@ impl RcloneCommandBuilder {
             "1".into(),
             "--transfers".into(),
             "1".into(),
-            "--buffer-size".into(),
-            "0".into(),
-            "--retries".into(),
-            "1".into(),
-            "--low-level-retries".into(),
-            "1".into(),
-        ];
-        self.push_backend_options(&mut args);
-        args.push(source_root);
-        args
+        ]
     }
 
     pub fn upload_copy_args(
@@ -1391,7 +1406,7 @@ impl SharedStorageProvider for RcloneStorage {
         consumer: &dyn DownloadStreamConsumer,
         observer: Option<&(dyn DownloadObserver + '_)>,
     ) -> Result<()> {
-        validate_remote_key(key)?;
+        crate::fetch::validate_exact_read_key(key)?;
         let waiting = std::time::Instant::now();
         self.download_limiter
             .observe_local_pressure((self.stream_policy.io_pressure)());
@@ -1407,7 +1422,7 @@ impl SharedStorageProvider for RcloneStorage {
         };
         let args = self
             .command_builder
-            .download_stream_args(self.remote_path(key));
+            .download_stream_args(self.root_remote());
         forbid_rclone_sync(&args)?;
         if let Some(arg) =
             self.extra_args.iter().chain(args.iter()).find(|arg| {
@@ -1460,10 +1475,15 @@ impl SharedStorageProvider for RcloneStorage {
             };
             cmd.args(&self.extra_args)
                 .args(&args)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             let mut child = ReapedChild(cmd.spawn()?);
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| StateError::Storage("rclone stdin missing".into()))?;
             let mut stdout = child
                 .stdout
                 .take()
@@ -1531,9 +1551,13 @@ impl SharedStorageProvider for RcloneStorage {
                 let _ = done.send(std::time::Instant::now());
                 result
             };
-            let (read, (tail, exit_wait)) = tokio::join!(
+            let (read, (tail, exit_wait), input) = tokio::join!(
                 stream,
-                drain_stream_errors(stderr, ended, self.stream_policy.exit_timeout)
+                drain_stream_errors(stderr, ended, self.stream_policy.exit_timeout),
+                tokio::time::timeout(
+                    self.stream_policy.idle_timeout,
+                    send_exact_read_key(stdin, key)
+                ),
             );
             diagnostics.process_exit_wait_us =
                 diagnostics.process_exit_wait_us.saturating_add(exit_wait);
@@ -1580,6 +1604,11 @@ impl SharedStorageProvider for RcloneStorage {
                     Ok(status) => {
                         let status = status?;
                         if status.success() {
+                            if !matches!(input, Ok(Ok(()))) {
+                                return Err(StateError::Storage(
+                                    "rclone did not accept the pack lookup key".into(),
+                                ));
+                            }
                             let receive = std::time::Duration::from_micros(
                                 diagnostics.network_wait_us.saturating_sub(before_network),
                             );
@@ -2137,8 +2166,28 @@ mod tests {
                 .join(format!("noland-stream-process-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let script = root.join("rclone-fixture");
-            let source = format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" >> {pids:?}\nif [ ! -f {once:?} ]; then\n  printf '%s' \"$$\" > {first:?}\n  : > {once:?}\n  {first_attempt}\nfi\nif kill -0 \"$(cat {first:?})\" 2>/dev/null; then exit 9; fi\nprintf abcdef\n",
-                pids=root.join("pids"), once=root.join("once"), first=root.join("first-pid"));
+            let source = format!(
+                "#!/bin/sh
+set -eu
+printf '%s\\n' \"$$\" >> {pids:?}
+if [ \"$1\" = cat ]; then
+  printf '%s\\n' \"$@\" > {args:?}
+  cat > {key:?}
+fi
+if [ ! -f {once:?} ]; then
+  printf '%s' \"$$\" > {first:?}
+  : > {once:?}
+  {first_attempt}
+fi
+if kill -0 \"$(cat {first:?})\" 2>/dev/null; then exit 9; fi
+printf abcdef
+",
+                pids = root.join("pids"),
+                args = root.join("args"),
+                key = root.join("key"),
+                once = root.join("once"),
+                first = root.join("first-pid"),
+            );
             std::fs::write(&script, source).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let tuning = TransferTuning {
@@ -2409,6 +2458,34 @@ mod tests {
                 capabilities.max_download_concurrency
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pack_stream_opens_one_literal_key_without_listing_its_directory() {
+        let fixture = StreamFixture::new("printf abcdef; exit 0");
+        let target = StreamBuffer::default();
+        let key = RemoteKey::new("packs/ab/literal[?].pack");
+        fixture
+            .storage
+            .download_stream_observed(&key, &fixture.root.join("unused"), &target, None)
+            .await
+            .unwrap();
+
+        assert_eq!(&*target.bytes.lock().unwrap(), b"abcdef");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("key")).unwrap(),
+            format!("{}\n", key.as_str())
+        );
+        let args = std::fs::read_to_string(fixture.root.join("args")).unwrap();
+        assert!(
+            args.starts_with("cat\n--files-from-raw\n-\n--no-traverse\n--error-on-no-transfer\n")
+        );
+        assert!(args.ends_with("fixture:\n"));
+        assert!(
+            !args.contains("--buffer-size"),
+            "keep pack read-ahead enabled"
+        );
     }
 
     #[cfg(unix)]

@@ -55,7 +55,7 @@ fn automatic_restore_reserves_durability_capacity_without_exceeding_shared_limit
     );
     assert_shared_admission(options, host, TransferWorkload::Throughput);
     // The final resource/provider probe must preserve the chosen allocation.
-    let readmitted = options.admit(host, true);
+    let readmitted = options.admit(host, PackInput::Stream);
     assert_eq!(
         (
             readmitted.max_parallel_packs,
@@ -166,7 +166,7 @@ fn explicit_restore_options_are_upper_bounds_and_outlandish_counts_are_clamped()
         max_inflight_pack_bytes: PACK_MAX,
         overlap_file_syncs: false,
     };
-    let resolved = explicit.admit(host, true);
+    let resolved = explicit.admit(host, PackInput::Stream);
     assert_eq!(resolved.max_parallel_packs, 3);
     assert_eq!(resolved.reconstruction_workers, 2);
     assert_eq!(resolved.buffered_chunks, 1);
@@ -181,7 +181,7 @@ fn explicit_restore_options_are_upper_bounds_and_outlandish_counts_are_clamped()
         max_inflight_pack_bytes: u64::MAX,
         overlap_file_syncs: true,
     };
-    let clamped = outrageous.admit(host, true);
+    let clamped = outrageous.admit(host, PackInput::Stream);
     assert!(clamped.max_parallel_packs < usize::MAX);
     assert!(clamped.reconstruction_workers <= PUBLICATION_BATCH);
     assert!(clamped.buffered_chunks <= clamped.max_parallel_packs);
@@ -203,8 +203,8 @@ fn nonstreaming_scratch_and_streaming_records_have_independent_weights() {
         max_inflight_pack_bytes: 2 * PACK_MAX,
         overlap_file_syncs: true,
     };
-    let scratch = explicit.admit(host, false);
-    let streamed = explicit.admit(host, true);
+    let scratch = explicit.admit(host, PackInput::Scratch);
+    let streamed = explicit.admit(host, PackInput::Stream);
     assert_eq!(scratch.max_parallel_packs, 2);
     assert!(streamed.max_parallel_packs > scratch.max_parallel_packs);
     assert!(scratch.max_parallel_packs as u64 * PACK_MAX <= scratch.max_inflight_pack_bytes);
@@ -423,6 +423,36 @@ fn final_admission_retains_workload_when_io_pressure_arrives_after_planning() {
         assert!(!io.minimum_worker_floor);
         assert_shared_admission(effective, pressured, active_workload);
     }
+}
+
+#[test]
+fn pressured_streaming_restore_keeps_more_downloads_active_in_the_shared_budget() {
+    let host = resources(23, Some(24 * 1024 * 1024 * 1024), false);
+    let pressured = WorkerResources {
+        io_pressure: true,
+        ..host
+    };
+    let tuning = TransferTuning {
+        max_parallel_downloads: 16,
+        ..TransferTuning::default()
+    };
+    let requested =
+        PipelineOptions::for_transfer_tuning(host, TransferWorkload::Throughput, &tuning);
+    let provider =
+        CeilingProvider::new(LocalStorage::new("unused-pressured-restore"), Some(tuning));
+
+    let (streaming, io) = requested
+        .resolve(pressured, &StreamingCeiling(&provider))
+        .unwrap();
+    assert_eq!(io.cpu_worker_budget, 12);
+    assert_eq!(streaming.max_parallel_packs, 8);
+    assert_eq!(streaming.reconstruction_workers, 3);
+    assert_shared_admission(streaming, pressured, TransferWorkload::Throughput);
+
+    let (staged, _) = requested.resolve(pressured, &provider).unwrap();
+    assert_eq!(staged.max_parallel_packs, 6);
+    assert_eq!(staged.reconstruction_workers, 5);
+    assert_shared_admission(staged, pressured, TransferWorkload::Throughput);
 }
 
 #[test]
