@@ -1197,6 +1197,7 @@ fn serialize_operation_progress(
     pack_transfer: SyncJournalSummary,
 ) -> Result<serde_json::Value> {
     let operation_id = operation.operation_id;
+    let progress = local_deletion_progress(agent, operation_id).or(progress);
     Ok(json!({
         "operation_id": operation_id,
         "kind": operation.kind,
@@ -1210,6 +1211,15 @@ fn serialize_operation_progress(
         "progress": progress,
         "pack_transfer": pack_transfer,
     }))
+}
+
+fn local_deletion_progress(agent: &StateAgent, id: uuid::Uuid) -> Option<OperationProgress> {
+    agent
+        .local_deletion_progress
+        .lock()
+        .as_ref()
+        .filter(|(operation_id, _)| *operation_id == id)
+        .map(|(_, progress)| progress.clone())
 }
 
 fn serialize_operation(
@@ -1227,7 +1237,8 @@ fn serialize_operation(
         .db
         .get_operation_metrics(operation_id)?
         .or(detail_metrics);
-    let progress = agent.db.get_operation_progress(operation_id)?;
+    let progress = local_deletion_progress(agent, operation_id)
+        .or(agent.db.get_operation_progress(operation_id)?);
     let journal_summary = agent.db.sync_journal_summary(operation_id)?;
     let pack_transfer = agent
         .db

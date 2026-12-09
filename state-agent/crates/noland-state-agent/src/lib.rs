@@ -119,6 +119,8 @@ pub struct StateAgent {
     pub steam: Mutex<Option<SteamDiscovery>>,
     pub master_key: Mutex<Option<noland_crypto::MasterKey>>,
     pub(crate) deletion_plan: Mutex<Option<deletion::DeletionPlan>>,
+    // Local deletion counters are UI telemetry, not a durable deletion journal.
+    pub(crate) local_deletion_progress: Mutex<Option<(uuid::Uuid, OperationProgress)>>,
     pub(crate) catalog: cloud_catalog::CatalogRefreshes,
     /// Serializes every collector, including synchronous capture/RefreshIndex
     /// flushes, and retains only proof-bearing pending attribution facts.
@@ -154,6 +156,7 @@ impl StateAgent {
             steam: Mutex::new(None),
             master_key: Mutex::new(None),
             deletion_plan: Mutex::new(None),
+            local_deletion_progress: Mutex::new(None),
             catalog: cloud_catalog::CatalogRefreshes::default(),
             collector: Mutex::new(collector::CollectorState::default()),
             collector_started: std::sync::atomic::AtomicBool::new(false),
