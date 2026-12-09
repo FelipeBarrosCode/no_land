@@ -1416,6 +1416,9 @@ impl StateDb {
         {
             let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = telemetry.get_mut(&operation_id) {
+                if let Some(progress) = progress {
+                    entry.log_progress(operation_id, progress);
+                }
                 entry.progress = progress.cloned();
                 return Ok(());
             }

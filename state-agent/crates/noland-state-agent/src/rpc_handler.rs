@@ -303,7 +303,7 @@ impl AgentRpc {
                     "mode": mode.as_str(),
                     "performance_mode": performance.as_str(),
                     "regenerable_caches": cache_policy.as_str(),
-                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
                 let (op_id, binding) = match submission::resolve(
                     &agent.db,
@@ -451,6 +451,7 @@ impl AgentRpc {
                 };
                 let mut detail = submission::bind_details(selection, operation_id, binding);
                 detail["session_operation"] = json!(session.operation_id);
+                detail["persist_analytics"] = json!(false);
                 let reset_journal_entries = upsert_queued_operation(
                     agent,
                     operation_id,
@@ -543,6 +544,7 @@ impl AgentRpc {
                     json!({
                         "session_operation": session.as_ref().map(|value| value.operation_id.as_str()),
                         "remote_commit_requested": session.is_some(),
+                        "persist_analytics": false,
                     }),
                     retry_operation_id.is_some(),
                 )?;
@@ -643,7 +645,7 @@ impl AgentRpc {
                         RestoreMode::PersonalState => "personal_state",
                     },
                     "bundle_id": bundle_id,
-                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
                 let (operation_id, binding) = match submission::resolve(
                     &agent.db,
@@ -807,6 +809,9 @@ impl AgentRpc {
                 }
                 let descriptor = retry_descriptor_for(&operation)?;
                 let mut params = descriptor.params;
+                if request.params.get("persist_analytics") == Some(&json!(false)) {
+                    params["persist_analytics"] = json!(false);
+                }
                 overlay_retry_secrets(&mut params, &request.params)?;
                 let object = params.as_object_mut().ok_or_else(|| {
                     StateError::Invalid("stored retry parameters are not an object".into())

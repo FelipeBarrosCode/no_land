@@ -53,7 +53,9 @@ jobs:
           cp state-agent/target/release/noland-state-agent agent-artifact/
           readelf -h agent-artifact/noland-state-agent
           ldd agent-artifact/noland-state-agent | tee agent-artifact/dependencies.txt
-          ! grep -q 'not found' agent-artifact/dependencies.txt
+          if grep -q 'not found' agent-artifact/dependencies.txt; then
+            exit 1
+          fi
           git rev-parse HEAD > agent-artifact/REVISION
           cd agent-artifact
           sha256sum noland-state-agent > SHA256SUMS

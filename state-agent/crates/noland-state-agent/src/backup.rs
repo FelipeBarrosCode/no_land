@@ -938,7 +938,7 @@ async fn run_backup_inner(
             created_at: Utc::now(),
             updated_at: Utc::now(),
             last_error: None,
-            detail_json: serde_json::json!({}),
+            detail_json: serde_json::json!({"persist_analytics": false}),
         });
     if !op.detail_json.is_object() {
         op.detail_json = serde_json::json!({});
@@ -3251,6 +3251,8 @@ async fn run_backup_all(
                     last_error: None,
                     detail_json: serde_json::json!({
                         "parent_operation_id": parent_id,
+                        "persist_analytics": agent.db.get_operation(parent_id)?
+                            .is_some_and(|parent| parent.detail_json["persist_analytics"] == true),
                         "regenerable_caches": cache_policy.as_str(),
                     }),
                 })?;

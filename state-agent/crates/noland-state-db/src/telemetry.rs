@@ -7,9 +7,28 @@ use crate::StateDb;
 
 #[derive(Default)]
 pub(crate) struct Telemetry {
+    last_log: Option<std::time::Instant>,
     pub progress: Option<OperationProgress>,
     pub metrics: Option<OperationMetrics>,
     pub details: Map<String, Value>,
+}
+
+impl Telemetry {
+    pub(crate) fn log_progress(&mut self, id: Uuid, progress: &OperationProgress) {
+        let phase_changed = self.progress.as_ref().map(|old| &old.phase) != Some(&progress.phase);
+        if phase_changed || self.last_log.is_none_or(|at| at.elapsed().as_secs() >= 5) {
+            tracing::info!(
+                operation_id = %id,
+                phase = %progress.phase,
+                completed_units = progress.completed_units,
+                total_units = ?progress.total_units,
+                bytes_uploaded = self.metrics.as_ref().map_or(0, |metrics| metrics.bytes_uploaded),
+                bytes_downloaded = self.metrics.as_ref().map_or(0, |metrics| metrics.bytes_downloaded),
+                "storage operation progress"
+            );
+            self.last_log = Some(std::time::Instant::now());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +172,7 @@ impl StateDb {
                     "remote_index_cache_us",
                     "post_commit_cache_us",
                     "previous_attempt_diagnostics",
+                    "deletion",
                 ] {
                     if let Some(value) = fields.remove(key) {
                         entry.details.insert(key.into(), value);
