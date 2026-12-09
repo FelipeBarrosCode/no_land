@@ -377,6 +377,11 @@ All data is encrypted before upload and can only be decrypted with your reposito
             <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy}>
               {translateSource("Add provider")}
             </Button>
+            {!connectedProfile.active && (
+              <Button variant="secondary" onClick={() => onSetActiveProfile(connectedProfile.id)} disabled={busy}>
+                {translateSource("Set as default")}
+              </Button>
+            )}
             <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(connectedProfile.id)} disabled={busy}>
               {translate("generated.acfc5be785a9bb3d")}
             </Button>
@@ -422,7 +427,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
       )}
 
       {/* Provider form - static credentials */}
-      {selectedProvider?.provider === "fast_store" && (
+      {import.meta.env.DEV && selectedProvider?.provider === "fast_store" && (
         <QuickSaveAccountCard
           onConnected={() => setSelectedProvider(null)}
           onCancel={() => setSelectedProvider(null)}

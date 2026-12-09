@@ -424,9 +424,8 @@ impl StateDb {
         self.reconcile_file_states(states, false)
     }
 
-    /// Retain verified identity only when observation is continuous. Read/merge/write
-    /// share one transaction so a concurrently dirtied index cannot be overwritten
-    /// using an earlier snapshot of its trust state.
+    /// Retain verified identity only when observation is continuous. Merge in
+    /// the upsert so reconciliation doesn't need a separate lookup per file.
     pub fn reconcile_file_states(
         &self,
         states: &[FileStateRecord],
@@ -453,54 +452,28 @@ impl StateDb {
                            inode=excluded.inode,
                            mount_id=excluded.mount_id,
                            mode=excluded.mode,
-                           content_hash=excluded.content_hash,
-                           trust_state=excluded.trust_state,
-                           last_seen_at_ms=excluded.last_seen_at_ms,
-                           last_hashed_at_ms=excluded.last_hashed_at_ms"#,
-                )
-                .map_err(db_err)?;
-            let mut previous = tx
-                .prepare(
-                    "SELECT content_hash, last_hashed_at_ms FROM file_state_index
-                 WHERE app_id=?1 AND logical_root=?2 AND relative_path=?3
-                   AND trust_state='TRUSTED' AND content_hash IS NOT NULL
-                   AND size=?4 AND mtime_ns=?5 AND inode IS ?6 AND mount_id IS ?7
-                   AND file_type=?8 AND mode IS ?9",
+                            last_seen_at_ms=excluded.last_seen_at_ms,
+                            (content_hash, trust_state, last_hashed_at_ms) = (
+                                SELECT
+                                    CASE WHEN retain THEN file_state_index.content_hash ELSE excluded.content_hash END,
+                                    CASE WHEN retain THEN file_state_index.trust_state ELSE excluded.trust_state END,
+                                    CASE WHEN retain THEN file_state_index.last_hashed_at_ms ELSE excluded.last_hashed_at_ms END
+                                FROM (SELECT ?15
+                                    AND file_state_index.trust_state='TRUSTED'
+                                    AND file_state_index.content_hash IS NOT NULL
+                                    AND file_state_index.size=excluded.size
+                                    AND file_state_index.mtime_ns=excluded.mtime_ns
+                                    AND file_state_index.inode IS excluded.inode
+                                    AND file_state_index.mount_id IS excluded.mount_id
+                                    AND file_state_index.file_type=excluded.file_type
+                                    AND file_state_index.mode IS excluded.mode AS retain)
+                            )"#,
                 )
                 .map_err(db_err)?;
             for state in states {
                 let size = to_i64(state.size, "file size")?;
                 let inode = opt_u64_to_i64(state.inode, "inode")?;
                 let mount_id = opt_u64_to_i64(state.mount_id, "mount id")?;
-                let retained: Option<(String, Option<i64>)> = if preserve_trusted {
-                    previous
-                        .query_row(
-                            params![
-                                state.app_id.as_str(),
-                                state.logical_root,
-                                state.relative_path,
-                                size,
-                                state.mtime_ns,
-                                inode,
-                                mount_id,
-                                state.file_type.as_str(),
-                                state.mode.map(i64::from),
-                            ],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .optional()
-                        .map_err(db_err)?
-                } else {
-                    None
-                };
-                let (hash, trust, hashed_at) = match &retained {
-                    Some((hash, at)) => (Some(hash.as_str()), FileStateTrust::Trusted, *at),
-                    None => (
-                        state.content_hash.as_deref(),
-                        state.trust,
-                        state.last_hashed_at.map(|at| at.timestamp_millis()),
-                    ),
-                };
                 stmt.execute(params![
                     state.app_id.as_str(),
                     state.logical_root,
@@ -512,10 +485,11 @@ impl StateDb {
                     inode,
                     mount_id,
                     state.mode.map(i64::from),
-                    hash,
-                    trust.as_str(),
+                    state.content_hash.as_deref(),
+                    state.trust.as_str(),
                     state.last_seen_at.timestamp_millis(),
-                    hashed_at,
+                    state.last_hashed_at.map(|at| at.timestamp_millis()),
+                    preserve_trusted,
                 ])
                 .map_err(db_err)?;
             }

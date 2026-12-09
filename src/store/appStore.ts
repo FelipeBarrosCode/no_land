@@ -439,6 +439,10 @@ async function enrichRentedInstancesWithEmbeddedStatus(
   );
 }
 
+function visibleStorageProviders<T extends { provider?: string | null }>(entries: T[]): T[] {
+  return import.meta.env.DEV ? entries : entries.filter(entry => entry.provider !== "fast_store");
+}
+
 function mapError(error: unknown): string {
   if (typeof error === "string") {
     return error;
@@ -1279,7 +1283,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           logs,
           rentedInstances,
           instancesStatus,
-          sharedStorageProfiles: appState.sharedStorageProfiles ?? [],
+          sharedStorageProfiles: visibleStorageProviders(appState.sharedStorageProfiles ?? []),
           vastWalletSummary,
           systemHealth,
           cloudflareTurnSettings,
@@ -2188,7 +2192,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     loadStorageProviders: async () => {
       try {
         const providers = await listStorageProviders();
-        set({ storageProviders: providers });
+        set({ storageProviders: visibleStorageProviders(providers) });
       } catch (error) {
         set({ error: mapError(error) });
       }
@@ -2244,7 +2248,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     loadSharedStorageProfiles: async () => {
       try {
         const profiles = await getSharedStorageProfiles();
-        set({ sharedStorageProfiles: profiles });
+        set({ sharedStorageProfiles: visibleStorageProviders(profiles) });
       } catch (error) {
         set({ error: mapError(error) });
       }

@@ -6,7 +6,7 @@ import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 export function StorageTransferProviderSelect({ disabled }: { disabled: boolean }) {
   const profiles = useAppStore(state => state.sharedStorageProfiles);
   const activate = useAppStore(state => state.setActiveStorageProfile);
-  const active = profiles.find(profile => profile.active) ?? profiles[0];
+  const active = profiles.find(profile => profile.active);
 
   return (
     <div className="mb-4 grid gap-1 text-sm text-[#b4c8de]">
@@ -18,7 +18,9 @@ export function StorageTransferProviderSelect({ disabled }: { disabled: boolean 
         disabled={disabled || profiles.length === 0}
         onValueChange={value => void activate(value)}
       >
-        {profiles.length === 0 && <DropdownOption value="">{translateSource("Connect a storage provider in Settings")}</DropdownOption>}
+        {!active && <DropdownOption value="" disabled>{profiles.length === 0
+          ? translateSource("Connect a storage provider in Settings")
+          : translateSource("Select a storage provider")}</DropdownOption>}
         {profiles.map(profile => (
           <DropdownOption key={profile.id} value={profile.id}>
             {profile.displayName} — {profile.providerLabel}

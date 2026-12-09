@@ -19,7 +19,12 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::OnceCell;
 
 #[cfg(target_os = "linux")]
-mod drive_pack_reader;
+mod pack_reader;
+
+#[cfg(target_os = "linux")]
+type PackReadLease = Arc<pack_reader::PackServer>;
+#[cfg(not(target_os = "linux"))]
+type PackReadLease = ();
 mod fetch;
 mod session_renewal;
 pub(crate) mod upload;
@@ -380,7 +385,7 @@ pub struct RcloneStorage {
     download_limiter: Arc<AdaptiveConcurrency>,
     stream_peers: PeerRates,
     #[cfg(target_os = "linux")]
-    drive_pack_reader: Option<drive_pack_reader::DrivePackReader>,
+    pack_reader: Option<pack_reader::PackReader>,
     stream_policy: StreamPolicy,
     control_timeout: std::time::Duration,
     deletion_control: bool,
@@ -421,7 +426,7 @@ impl RcloneStorage {
             download_limiter: AdaptiveConcurrency::for_downloads(&tuning),
             stream_peers: PeerRates::default(),
             #[cfg(target_os = "linux")]
-            drive_pack_reader: None,
+            pack_reader: None,
             stream_policy: StreamPolicy::default(),
             control_timeout: std::time::Duration::from_secs(120),
             deletion_control: false,
@@ -482,7 +487,7 @@ impl RcloneStorage {
             download_limiter: AdaptiveConcurrency::for_downloads(&tuning),
             stream_peers: PeerRates::default(),
             #[cfg(target_os = "linux")]
-            drive_pack_reader: None,
+            pack_reader: None,
             stream_policy: StreamPolicy::default(),
             control_timeout: std::time::Duration::from_secs(120),
             deletion_control: false,
@@ -525,15 +530,17 @@ impl RcloneStorage {
         &self.tuning
     }
 
-    /// Share a read-only Drive connection pool for one restore. The caller
+    /// Share a read-only provider connection pool for one restore. The caller
     /// must keep the private credential guard alive until this storage drops.
     pub fn with_reused_pack_reads(self, config: &Path) -> Self {
         #[cfg(target_os = "linux")]
         {
             let mut storage = self;
-            if storage.provider_kind == ProviderKind::GoogleDrive {
-                storage.drive_pack_reader =
-                    drive_pack_reader::DrivePackReader::in_private_session(config);
+            if matches!(
+                storage.provider_kind,
+                ProviderKind::GoogleDrive | ProviderKind::CloudflareR2
+            ) {
+                storage.pack_reader = pack_reader::PackReader::in_private_session(config);
             }
             storage
         }
@@ -549,11 +556,11 @@ impl RcloneStorage {
         key: &RemoteKey,
         args: &[String],
         reuse: bool,
-    ) -> Result<(ReapedChild, bool)> {
+    ) -> Result<(ReapedChild, Option<PackReadLease>)> {
         #[cfg(target_os = "linux")]
-        if let Some(reader) = self.drive_pack_reader.as_ref().filter(|_| reuse) {
+        if let Some(reader) = self.pack_reader.as_ref().filter(|_| reuse) {
             let packs = self.remote_path(&RemoteKey::new("packs"));
-            if let Some(mut command) = reader
+            if let Some((mut command, lease)) = reader
                 .stream_command(
                     &self.extra_args,
                     &packs,
@@ -563,7 +570,7 @@ impl RcloneStorage {
                 .await
             {
                 if let Ok(child) = command.spawn() {
-                    return Ok((ReapedChild(child), true));
+                    return Ok((ReapedChild(child), Some(lease)));
                 }
             }
         }
@@ -591,7 +598,7 @@ impl RcloneStorage {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        Ok((ReapedChild(command.spawn()?), false))
+        Ok((ReapedChild(command.spawn()?), None))
     }
 
     /// Scope finite command deadlines to manual maintenance, never to long pack
@@ -1540,9 +1547,10 @@ impl SharedStorageProvider for RcloneStorage {
             }
             // Keep a direct rclone attempt available after an HTTP stream
             // failure, so the next attempt can see the actual provider error.
-            let (mut child, reused_client) = self
+            let (mut child, pack_read_lease) = self
                 .spawn_pack_reader(key, &args, attempt == 1 && self.tuning.max_attempts > 1)
                 .await?;
+            let reused_client = pack_read_lease.is_some();
             diagnostics.reused_client = reused_client;
             stream::observe(observer, &diagnostics)?;
             let stdin = child.stdin.take();
@@ -2569,8 +2577,7 @@ printf abcdef
         let mut fixture = StreamFixture::new("printf direct; exit 0");
         let socket = fixture.root.join("packs.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        fixture.storage.drive_pack_reader =
-            Some(drive_pack_reader::DrivePackReader::running_fixture(socket));
+        fixture.storage.pack_reader = Some(pack_reader::PackReader::running_fixture(socket));
         let server = tokio::spawn(async move {
             for (key, reply) in [
                 ("a1.pack", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none"),

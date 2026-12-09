@@ -1072,10 +1072,10 @@ async fn run_backup_inner(
         None
     };
     let install_roots = if mode == BackupMode::CompleteApplication {
-        strict_steam_scope
-            .as_ref()
-            .map(|scope| scope.install_roots().to_vec())
-            .unwrap_or(known_install_roots(agent, app_id)?)
+        match strict_steam_scope.as_ref() {
+            Some(scope) => scope.install_roots().to_vec(),
+            None => known_install_roots(agent, app_id)?,
+        }
     } else {
         Vec::new()
     };
@@ -1271,17 +1271,26 @@ async fn run_backup_inner(
         }
     }
 
-    let mut indexed_states = agent
-        .db
-        .list_file_states(app_id, None)?
-        .into_iter()
-        .map(|state| {
-            (
-                (state.logical_root.clone(), state.relative_path.clone()),
-                state,
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    // A cold backup, forced capture, or discontinuous observation cannot reuse
+    // local identities. Avoid reading and materializing the whole file index.
+    let can_reuse_identity = performance != BackupPerformanceMode::Full
+        && !requires_reconciliation
+        && !inherited_files.is_empty();
+    let mut indexed_states = if can_reuse_identity {
+        agent
+            .db
+            .list_file_states(app_id, None)?
+            .into_iter()
+            .map(|state| {
+                (
+                    (state.logical_root.clone(), state.relative_path.clone()),
+                    state,
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    } else {
+        HashMap::new()
+    };
     let mut include_paths = Vec::new();
     let mut captured_links = Vec::new();
     let mut excluded_host_device_links = 0u64;
@@ -1449,8 +1458,7 @@ async fn run_backup_inner(
             logical.logical_root.as_token(),
             logical.relative_path.clone(),
         ));
-        if performance != BackupPerformanceMode::Full
-            && !requires_reconciliation
+        if can_reuse_identity
             && !dirty_path_ids.contains(&record.path_id)
             && !mutated_paths.contains(canonical.as_str())
             && indexed.as_ref().is_some_and(|state| {
