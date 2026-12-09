@@ -7,7 +7,7 @@ import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
 const source = readFileSync(new URL('../../src/features/shared-storage/SharedStorageSettingsV2.tsx', import.meta.url), 'utf8');
-const code = ts.transpileModule(source, { compilerOptions: {
+const code = ts.transpileModule(source.replaceAll('import.meta.env.DEV', 'true'), { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
 } }).outputText;
 

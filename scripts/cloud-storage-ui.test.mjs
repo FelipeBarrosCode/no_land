@@ -35,7 +35,7 @@ function fixture() {
   }
   const evaluate = path => {
     const module = { exports: {} };
-    const code = ts.transpileModule(read(path), { compilerOptions: {
+    const code = ts.transpileModule(read(path).replaceAll('import.meta.env.DEV', 'false'), { compilerOptions: {
       module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
     } }).outputText;
     runInNewContext(code, {
