@@ -152,6 +152,7 @@ impl Agent {
     }
 
     pub(super) async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
+        let params = super::analytics::bind(method, params);
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
         let script = include_str!("../../../../scripts/runtime/call-container-storage.py");
         let line = format!(

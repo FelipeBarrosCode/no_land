@@ -25,6 +25,7 @@ const RUNTIME_BINDING_REQUIRED: &str = "runtime-binding-required";
 
 #[derive(Clone)]
 pub struct StateDb {
+    pub(crate) telemetry: Arc<Mutex<HashMap<Uuid, crate::telemetry::Telemetry>>>,
     conn: Arc<Mutex<Connection>>,
     // Only small display/health SELECTs use this WAL reader. Admission, capture,
     // checkpointing and every mutation retain the original serialized writer.
@@ -52,11 +53,13 @@ impl StateDb {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(db_err)?;
         let mut db = Self {
+            telemetry: Arc::default(),
             conn: Arc::new(Mutex::new(conn)),
             browse_reader: None,
             lock_timings: Arc::default(),
         };
         db.migrate()?;
+        db.load_telemetry_preferences()?;
         let reader_path = db
             .lock()?
             .path()
@@ -83,6 +86,7 @@ impl StateDb {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(db_err)?;
         let db = Self {
+            telemetry: Arc::default(),
             conn: Arc::new(Mutex::new(conn)),
             browse_reader: None,
             lock_timings: Arc::default(),
@@ -1224,7 +1228,7 @@ impl StateDb {
     pub fn upsert_operation(&self, op: &OperationRecord) -> Result<()> {
         // Serialize outside the connection lock; large terminal results never
         // need to be parsed or copied by progress/reattachment readers.
-        let detail = op.detail_json.to_string();
+        let detail = self.telemetry_details(op).to_string();
         let projection = crate::projections::matching_details(&op.detail_json).to_string();
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(db_err)?;
@@ -1263,7 +1267,7 @@ impl StateDb {
     }
 
     pub fn get_operation(&self, id: Uuid) -> Result<Option<OperationRecord>> {
-        self.lock()?
+        let mut operation = self.lock()?
             .query_row(
                 r#"SELECT operation_id, kind, app_id, state, created_at, updated_at, last_error, detail_json
                    FROM operations WHERE operation_id=?1"#,
@@ -1271,7 +1275,11 @@ impl StateDb {
                 row_to_operation,
             )
             .optional()
-            .map_err(db_err)
+            .map_err(db_err)?;
+        if let Some(op) = operation.as_mut() {
+            self.restore_telemetry_details(op);
+        }
+        Ok(operation)
     }
 
     pub fn unfinished_operation_count(&self) -> Result<usize> {

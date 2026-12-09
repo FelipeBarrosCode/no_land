@@ -44,6 +44,9 @@ pub(super) fn validate_client_storage_identity(
 
 pub(super) fn sanitize_retry_params(params: &Value) -> Value {
     let mut sanitized = serde_json::Map::new();
+    if let Some(enabled) = params.get("persist_analytics").and_then(Value::as_bool) {
+        sanitized.insert("persist_analytics".into(), json!(enabled));
+    }
     for &key in MATCHING_FIELDS {
         if let Some(value) = params.get(key).and_then(Value::as_str) {
             sanitized.insert(key.into(), json!(value));

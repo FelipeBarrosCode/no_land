@@ -24,6 +24,21 @@ const DETAIL_KEYS: &[&str] = &[
 ];
 
 pub(crate) fn retain(agent: &StateAgent, operation: &mut OperationRecord) -> Result<()> {
+    if matches!(
+        operation.state.as_str(),
+        "COMPLETED" | "FAILED" | "CANCELLED" | "SEALED"
+    ) {
+        if let Some(metrics) = agent.db.get_operation_metrics(operation.operation_id)? {
+            tracing::info!(
+                operation_id = %operation.operation_id,
+                state = %operation.state,
+                total_duration_ms = metrics.total_duration_ms,
+                bytes_uploaded = metrics.bytes_uploaded,
+                bytes_downloaded = metrics.bytes_downloaded,
+                "storage operation analytics"
+            );
+        }
+    }
     let Some(progress) = agent.db.get_operation_progress(operation.operation_id)? else {
         return Ok(());
     };
@@ -187,8 +202,8 @@ pub(crate) fn complete_after_repository_release(agent: &StateAgent, id: uuid::Uu
     }
     agent.db.set_operation_progress(id, Some(&progress))?;
     // Archive the final report without copying an older completion marker back.
-    retain(agent, &mut operation)?;
     operation.state = terminal.into();
+    retain(agent, &mut operation)?;
     operation.last_error = None;
     operation.updated_at = chrono::Utc::now();
     if operation.kind != "restore" {

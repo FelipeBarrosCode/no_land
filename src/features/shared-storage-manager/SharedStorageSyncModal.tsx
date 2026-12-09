@@ -8,6 +8,7 @@ import type { SharedStorageObjectEntry } from "../../lib/types";
 import { StorageBrowseStatus } from "./StorageBrowseStatus";
 import { useStorageBrowse } from "./useStorageBrowse";
 import { StorageTransferProviderSelect } from "./StorageTransferProviderSelect";
+import { StorageAnalyticsOption } from "./StorageAnalyticsOption";
 
 interface Props {
   open: boolean;
@@ -15,7 +16,7 @@ interface Props {
   instanceId: number | null;
   onClose: () => void;
   onLoadObjects: (instanceId: number) => Promise<SharedStorageObjectEntry[] | null>;
-  onConfirmSync: (selectedPaths: string[]) => Promise<void>;
+  onConfirmSync: (selectedPaths: string[], persistAnalytics?: boolean) => Promise<void>;
 }
 
 export function SharedStorageSyncModal({
@@ -29,6 +30,7 @@ export function SharedStorageSyncModal({
   const entries = browse.entries;
   const [loading, setLoading] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [persistAnalytics, setPersistAnalytics] = useState(false);
   const [pendingAction, setPendingAction] = useState<BlockingActionState | null>(null);
   const { games, pending, currentByGame } = useMemo(() => {
     const games = entries.filter(entry => entry.isDir && entry.parentPath === "/catalog")
@@ -45,6 +47,7 @@ export function SharedStorageSyncModal({
 
   useEffect(() => {
     setSelectedPaths([]);
+    setPersistAnalytics(false);
   }, [open, instanceId, browse.snapshot?.scope]);
 
   useEffect(() => {
@@ -96,6 +99,7 @@ export function SharedStorageSyncModal({
             disabled={instanceId === null || busy || loading || browse.preparingHelper}
           />
           <StorageBrowseStatus {...browse} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
+          <StorageAnalyticsOption checked={persistAnalytics} disabled={busy || loading} onChange={setPersistAnalytics} />
           {loading || (!browse.snapshot && browse.refreshing) ? (
             pendingAction ? <BlockingLoaderOverlay action={pendingAction} inline className="max-w-none p-4" /> : <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.e27db4f54bd77cb7")}</p>
           ) : games.length === 0 && pending.length === 0 && browse.snapshot ? (
@@ -132,7 +136,7 @@ export function SharedStorageSyncModal({
                   progress: null,
                   startedAt: Date.now()
                 });
-                await onConfirmSync(downloadPaths);
+                await onConfirmSync(downloadPaths, import.meta.env.DEV && persistAnalytics);
                 setPendingAction(null);
               }}
             >

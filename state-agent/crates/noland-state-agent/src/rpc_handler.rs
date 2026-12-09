@@ -303,6 +303,7 @@ impl AgentRpc {
                     "mode": mode.as_str(),
                     "performance_mode": performance.as_str(),
                     "regenerable_caches": cache_policy.as_str(),
+                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(true),
                 });
                 let (op_id, binding) = match submission::resolve(
                     &agent.db,
@@ -642,6 +643,7 @@ impl AgentRpc {
                         RestoreMode::PersonalState => "personal_state",
                     },
                     "bundle_id": bundle_id,
+                    "persist_analytics": request.params.get("persist_analytics").and_then(|v| v.as_bool()).unwrap_or(true),
                 });
                 let (operation_id, binding) = match submission::resolve(
                     &agent.db,

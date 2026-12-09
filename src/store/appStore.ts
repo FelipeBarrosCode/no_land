@@ -295,6 +295,7 @@ interface AppStore {
   syncInstanceStorage: (
     instanceId: number,
     selectedPaths: string[],
+    persistAnalytics?: boolean,
   ) => Promise<string | null>;
   listSyncableStorageObjects: (
     instanceId: number,
@@ -302,6 +303,7 @@ interface AppStore {
   saveInstanceStorageSelected: (
     instanceId: number,
     selectedPaths: string[],
+    persistAnalytics?: boolean,
   ) => Promise<string | null>;
   cancelSharedStorageOperation: (instanceId: number) => Promise<void>;
   clearBackgroundStorageAction: (operationId: string) => void;
@@ -2394,7 +2396,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
     },
 
-    syncInstanceStorage: async (instanceId, selectedPaths) => {
+    syncInstanceStorage: async (instanceId, selectedPaths, persistAnalytics = false) => {
       return await runInstanceTask(
         {
           key: "instance.storage.sync",
@@ -2416,6 +2418,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           const message = await syncInstanceFromSharedStorageSelected(
             instanceId,
             selectedPaths,
+            persistAnalytics,
           );
           console.info("[shared-storage] sync complete", {
             instanceId,
@@ -2452,6 +2455,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     saveInstanceStorageSelected: async (
       instanceId,
       selectedPaths,
+      persistAnalytics = false,
     ) => {
       return await runInstanceTask(
         {
@@ -2466,6 +2470,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           const result = await saveInstanceToSharedStorageSelected(
             instanceId,
             selectedPaths,
+            persistAnalytics,
           );
           if (get().backgroundStorageAction?.stage !== "MONITORING_PAUSED") {
             await notifyStorageCompletion(translate("generated.57893731ab390a3d"));

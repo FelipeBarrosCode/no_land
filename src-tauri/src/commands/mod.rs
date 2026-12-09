@@ -5399,13 +5399,17 @@ pub async fn sync_instance_from_shared_storage_selected(
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageSyncSelectionRequest,
 ) -> Result<String, FrontendError> {
-    InstanceLifecycleService::sync_instance_from_shared_storage_selected(
-        context.inner(),
-        instance_id,
-        payload.selected_paths,
-    )
-    .await
-    .map_err(Into::into)
+    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+        .scope(
+            cfg!(debug_assertions) && payload.persist_analytics,
+            InstanceLifecycleService::sync_instance_from_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            ),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -5424,13 +5428,17 @@ pub async fn save_instance_to_shared_storage_selected(
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageBackupSelectionRequest,
 ) -> Result<String, FrontendError> {
-    InstanceLifecycleService::save_instance_to_shared_storage_selected(
-        context.inner(),
-        instance_id,
-        payload.selected_paths,
-    )
-    .await
-    .map_err(Into::into)
+    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+        .scope(
+            cfg!(debug_assertions) && payload.persist_analytics,
+            InstanceLifecycleService::save_instance_to_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            ),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]

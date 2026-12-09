@@ -1413,6 +1413,13 @@ impl StateDb {
         operation_id: Uuid,
         progress: Option<&OperationProgress>,
     ) -> Result<()> {
+        {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = telemetry.get_mut(&operation_id) {
+                entry.progress = progress.cloned();
+                return Ok(());
+            }
+        }
         let progress_json = progress.map(serde_json::to_string).transpose()?;
         self.lock()?
             .execute(
@@ -1432,6 +1439,9 @@ impl StateDb {
     }
 
     pub fn get_operation_progress(&self, operation_id: Uuid) -> Result<Option<OperationProgress>> {
+        if let Some(progress) = self.memory_progress(operation_id) {
+            return Ok(progress);
+        }
         let json: Option<String> = self
             .lock()?
             .query_row(
@@ -1453,6 +1463,13 @@ impl StateDb {
         operation_id: Uuid,
         metrics: &OperationMetrics,
     ) -> Result<()> {
+        {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = telemetry.get_mut(&operation_id) {
+                entry.metrics = Some(metrics.clone());
+                return Ok(());
+            }
+        }
         self.lock()?
             .execute(
                 r#"INSERT INTO operation_runtime (operation_id, progress_json, metrics_json, updated_at_ms)
@@ -1471,6 +1488,12 @@ impl StateDb {
     }
 
     pub fn get_operation_metrics(&self, operation_id: Uuid) -> Result<Option<OperationMetrics>> {
+        {
+            let telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = telemetry.get(&operation_id) {
+                return Ok(entry.metrics.clone());
+            }
+        }
         let json: Option<String> = self
             .lock()?
             .query_row(

@@ -1,5 +1,6 @@
 pub mod agent_handoff;
 pub mod agent_runtime;
+pub(crate) mod analytics;
 pub mod browse;
 mod browse_cache;
 pub(crate) mod bucket_access;

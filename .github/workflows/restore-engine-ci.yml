@@ -107,6 +107,7 @@ jobs:
       - name: Test deletion safety and in-memory progress
         run: |
           cargo test --locked --manifest-path state-agent/Cargo.toml -p noland-state-agent --lib deletion::tests::
+          cargo test --locked --manifest-path state-agent/Cargo.toml -p noland-state-db --lib
       - name: Test incremental and retryable backups
         run: |
           cargo test --locked --manifest-path state-agent/Cargo.toml -p noland-state-agent --lib backup::
