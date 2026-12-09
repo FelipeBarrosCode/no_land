@@ -103,9 +103,21 @@ pub async fn run_restore_with_session(
         write_guarded_ephemeral_session(&agent.config.paths.run_root, session)?;
     let provider = RcloneStorage::try_from_session(session, &config)?;
     run_restore_with_provider(
-        agent, app_id, bundle_id, mode, session, master, operation_id, &provider,
-        |tuning| Ok(RcloneStorage::try_from_session(session, &config)?.with_transfer_tuning(tuning)),
-    ).await
+        agent,
+        app_id,
+        bundle_id,
+        mode,
+        session,
+        master,
+        operation_id,
+        &provider,
+        |tuning| {
+            Ok(RcloneStorage::try_from_session(session, &config)?
+                .with_transfer_tuning(tuning)
+                .with_reused_pack_reads(&config))
+        },
+    )
+    .await
 }
 
 pub(crate) async fn run_restore_with_provider<P: SharedStorageProvider>(
@@ -306,14 +318,8 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                     icon_path: manifest_app.icon_path.clone(),
                 })?;
 
-                let index_cache_started = Instant::now();
-                crate::backup::remember_remote_pack_index(
-                    agent,
-                    storage.storage_identity(),
-                    master,
-                    &index,
-                )?;
-                progress.detail_json["remote_index_cache_us"] = serde_json::json!(index_cache_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+                // The pipeline uses the authenticated index directly. A future
+                // backup can seed its repository-wide chunk cache in load_parent.
                 // Restore retries reuse verified local pack/chunk caches directly. Their old
                 // journal rows are not needed for resume and would pollute this attempt's totals.
                 agent.db.delete_sync_journal_entries_for_kind_direction(
@@ -412,13 +418,7 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                         == plan.manifest.files.len();
                 let cache_started = Instant::now();
                 let cache_result = if restored_all_files {
-                    crate::backup::remember_restored_parent(
-                        agent,
-                        storage.storage_identity(),
-                        master,
-                        &plan.manifest,
-                        &index,
-                    )
+                    crate::backup::remember_restored_parent(agent, &plan.manifest)
                 } else {
                     Ok(())
                 };
@@ -1014,21 +1014,7 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::backup::remember_remote_pack_index(
-            &agent,
-            storage.storage_identity(),
-            &master,
-            &index,
-        )
-        .unwrap();
-        crate::backup::remember_restored_parent(
-            &agent,
-            storage.storage_identity(),
-            &master,
-            &source,
-            &index,
-        )
-        .unwrap();
+        crate::backup::remember_restored_parent(&agent, &source).unwrap();
         let associations = agent.db.associations_for_app(&app).unwrap();
         let evidence = &associations
             .iter()

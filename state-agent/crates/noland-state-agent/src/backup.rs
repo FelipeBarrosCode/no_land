@@ -2575,19 +2575,13 @@ pub(crate) async fn read_restore_metadata(
     ))
 }
 
-/// Seed a completely restored revision only after its filesystem commit. The
-/// restore caller owns selection completeness and restored file-state trust.
-/// The sole caller also ingests the authenticated pack index before restoring
-/// (including partial restores); recording a parent must not ingest it again.
+/// Record a completely restored revision only after its filesystem commit.
+/// Metadata fetching already caches the authenticated manifest and index;
+/// the next backup seeds its own chunk cache when it loads this parent.
 pub(crate) fn remember_restored_parent(
     agent: &StateAgent,
-    identity: Option<ProviderRootIdentity>,
-    master: &MasterKey,
     manifest: &BundleManifest,
-    index: &[PackIndexEntry],
 ) -> Result<()> {
-    let binding = repository_cache_binding(identity, master);
-    cache_parent(agent, manifest, index, binding.as_deref(), master)?;
     let hash = noland_storage::compact_json_hash(manifest)?;
     agent.db.record_commit(
         manifest.commit_id,
@@ -3910,14 +3904,14 @@ mod tests {
                 |_| true,
             )
             .unwrap();
-        remember_restored_parent(
-            &destination,
-            storage.storage_identity(),
-            &master,
-            &manifest,
-            &index,
-        )
-        .unwrap();
+        let binding = repository_cache_binding(storage.storage_identity(), &master).unwrap();
+        cache_parent(&destination, &manifest, &index, Some(&binding), &master).unwrap();
+        remember_restored_parent(&destination, &manifest).unwrap();
+        assert!(destination
+            .db
+            .list_remote_content_entries(&binding, ContentObjectKind::Chunk)
+            .unwrap()
+            .is_empty());
         assert_eq!(
             destination.db.latest_commit(&app).unwrap().unwrap().1,
             manifest.bundle_id
