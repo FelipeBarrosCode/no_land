@@ -14,12 +14,22 @@ use noland_rclone_adapter::{
     ProviderRootIdentity, RcloneRoot, RemoteErrorClass, TransferProfile, TransferTuning,
 };
 use noland_state_core::{Result, StateError};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::OnceCell;
 
+#[cfg(target_os = "linux")]
+mod pack_reader;
+
+#[cfg(target_os = "linux")]
+type PackReadLease = Arc<pack_reader::PackServer>;
+#[cfg(not(target_os = "linux"))]
+type PackReadLease = ();
 mod fetch;
+mod session_renewal;
 pub(crate) mod upload;
+
+pub use session_renewal::renew_ephemeral_session;
 
 use crate::{
     forbid_rclone_sync, transfer::validate_remote_key, AdaptiveConcurrency, DownloadObserver,
@@ -122,6 +132,13 @@ impl Drop for ReapedChild {
             }
         }
     }
+}
+
+async fn send_exact_read_key(mut stdin: ChildStdin, key: &RemoteKey) -> std::io::Result<()> {
+    stdin.write_all(key.as_str().as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    // Dropping stdin sends EOF so rclone can open the requested object.
+    stdin.shutdown().await
 }
 
 async fn read_error_tail(
@@ -256,20 +273,37 @@ impl RcloneCommandBuilder {
         args
     }
 
-    pub fn download_stream_args(&self, source: String) -> Vec<String> {
+    pub fn download_stream_args(&self, source_root: String) -> Vec<String> {
         // cat produces an ordered stream; copyto's multistream output may have holes.
         // Parallelism is across packs, with OS pipe backpressure instead of disk copies.
-        let mut args = vec!["cat".into()];
+        let mut args = Self::exact_read_args();
         self.push_backend_options(&mut args);
-        args.push(source);
+        args.push(source_root);
         args
     }
 
     pub fn read_small_args(&self, source_root: String) -> Vec<String> {
-        // Supply exactly one literal key via stdin. Unlike `cat remote:key`,
-        // files-from cannot turn a directory into concatenated descendants, and
-        // directly opens the requested object rather than traversing history.
-        let mut args = vec![
+        let mut args = Self::exact_read_args();
+        args.extend(
+            [
+                "--buffer-size",
+                "0",
+                "--retries",
+                "1",
+                "--low-level-retries",
+                "1",
+            ]
+            .map(str::to_owned),
+        );
+        self.push_backend_options(&mut args);
+        args.push(source_root);
+        args
+    }
+
+    fn exact_read_args() -> Vec<String> {
+        // An explicit literal key with --no-traverse opens one object. Plain
+        // `cat remote:path/to/file` can list its siblings before opening it.
+        vec![
             "cat".into(),
             "--files-from-raw".into(),
             "-".into(),
@@ -279,16 +313,7 @@ impl RcloneCommandBuilder {
             "1".into(),
             "--transfers".into(),
             "1".into(),
-            "--buffer-size".into(),
-            "0".into(),
-            "--retries".into(),
-            "1".into(),
-            "--low-level-retries".into(),
-            "1".into(),
-        ];
-        self.push_backend_options(&mut args);
-        args.push(source_root);
-        args
+        ]
     }
 
     pub fn upload_copy_args(
@@ -359,6 +384,8 @@ pub struct RcloneStorage {
     upload_executable: Option<PathBuf>,
     download_limiter: Arc<AdaptiveConcurrency>,
     stream_peers: PeerRates,
+    #[cfg(target_os = "linux")]
+    pack_reader: Option<pack_reader::PackReader>,
     stream_policy: StreamPolicy,
     control_timeout: std::time::Duration,
     deletion_control: bool,
@@ -398,6 +425,8 @@ impl RcloneStorage {
             upload_executable: None,
             download_limiter: AdaptiveConcurrency::for_downloads(&tuning),
             stream_peers: PeerRates::default(),
+            #[cfg(target_os = "linux")]
+            pack_reader: None,
             stream_policy: StreamPolicy::default(),
             control_timeout: std::time::Duration::from_secs(120),
             deletion_control: false,
@@ -457,6 +486,8 @@ impl RcloneStorage {
             upload_executable: None,
             download_limiter: AdaptiveConcurrency::for_downloads(&tuning),
             stream_peers: PeerRates::default(),
+            #[cfg(target_os = "linux")]
+            pack_reader: None,
             stream_policy: StreamPolicy::default(),
             control_timeout: std::time::Duration::from_secs(120),
             deletion_control: false,
@@ -497,6 +528,77 @@ impl RcloneStorage {
 
     pub fn transfer_tuning(&self) -> &TransferTuning {
         &self.tuning
+    }
+
+    /// Share a read-only provider connection pool for one restore. The caller
+    /// must keep the private credential guard alive until this storage drops.
+    pub fn with_reused_pack_reads(self, config: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let mut storage = self;
+            if matches!(
+                storage.provider_kind,
+                ProviderKind::GoogleDrive | ProviderKind::CloudflareR2
+            ) {
+                storage.pack_reader = pack_reader::PackReader::in_private_session(config);
+            }
+            storage
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+            self
+        }
+    }
+
+    async fn spawn_pack_reader(
+        &self,
+        key: &RemoteKey,
+        args: &[String],
+        reuse: bool,
+    ) -> Result<(ReapedChild, Option<PackReadLease>)> {
+        #[cfg(target_os = "linux")]
+        if let Some(reader) = self.pack_reader.as_ref().filter(|_| reuse) {
+            let packs = self.remote_path(&RemoteKey::new("packs"));
+            if let Some((mut command, lease)) = reader
+                .stream_command(
+                    &self.extra_args,
+                    &packs,
+                    key,
+                    &self.metrics.rclone_invocations,
+                )
+                .await
+            {
+                if let Ok(child) = command.spawn() {
+                    return Ok((ReapedChild(child), Some(lease)));
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (key, reuse);
+
+        self.metrics
+            .rclone_invocations
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(test))]
+        let mut command = Command::new("rclone");
+        #[cfg(test)]
+        let mut command = if let Some(script) = self.stream_executable.as_deref() {
+            // Avoid macOS's executable validation delays for generated fixtures.
+            let mut command = Command::new("/bin/sh");
+            command.arg(script);
+            command
+        } else {
+            Command::new("rclone")
+        };
+        command
+            .args(&self.extra_args)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        Ok((ReapedChild(command.spawn()?), None))
     }
 
     /// Scope finite command deadlines to manual maintenance, never to long pack
@@ -1391,7 +1493,7 @@ impl SharedStorageProvider for RcloneStorage {
         consumer: &dyn DownloadStreamConsumer,
         observer: Option<&(dyn DownloadObserver + '_)>,
     ) -> Result<()> {
-        validate_remote_key(key)?;
+        crate::fetch::validate_exact_read_key(key)?;
         let waiting = std::time::Instant::now();
         self.download_limiter
             .observe_local_pressure((self.stream_policy.io_pressure)());
@@ -1407,7 +1509,7 @@ impl SharedStorageProvider for RcloneStorage {
         };
         let args = self
             .command_builder
-            .download_stream_args(self.remote_path(key));
+            .download_stream_args(self.root_remote());
         forbid_rclone_sync(&args)?;
         if let Some(arg) =
             self.extra_args.iter().chain(args.iter()).find(|arg| {
@@ -1429,6 +1531,7 @@ impl SharedStorageProvider for RcloneStorage {
                 .saturating_add(stream::micros(waiting.elapsed()));
             diagnostics.attempt = attempt;
             diagnostics.attempt_bytes = 0;
+            diagnostics.first_payload_wait_us = None;
             diagnostics.phase = "receiving".into();
             diagnostics.effective_worker_limit = self.download_limiter.current();
             diagnostics.reserved_transfer_slots = self.download_limiter.active();
@@ -1442,28 +1545,22 @@ impl SharedStorageProvider for RcloneStorage {
             if let Some(observer) = observer {
                 observer.transfer_started()?;
             }
+            // Keep a direct rclone attempt available after an HTTP stream
+            // failure, so the next attempt can see the actual provider error.
+            let (mut child, pack_read_lease) = self
+                .spawn_pack_reader(key, &args, attempt == 1 && self.tuning.max_attempts > 1)
+                .await?;
+            let reused_client = pack_read_lease.is_some();
+            diagnostics.reused_client = reused_client;
             stream::observe(observer, &diagnostics)?;
-            self.metrics
-                .rclone_invocations
-                .fetch_add(1, Ordering::Relaxed);
-            #[cfg(not(test))]
-            let mut cmd = Command::new("rclone");
-            #[cfg(test)]
-            let mut cmd = if let Some(script) = self.stream_executable.as_deref() {
-                // Invoke the system shell directly. Executing a freshly written
-                // script can trigger macOS validation delays unrelated to I/O.
-                let mut command = Command::new("/bin/sh");
-                command.arg(script);
-                command
-            } else {
-                Command::new("rclone")
+            let stdin = child.stdin.take();
+            let input = async move {
+                match stdin {
+                    Some(stdin) => send_exact_read_key(stdin, key).await,
+                    None if reused_client => Ok(()),
+                    None => Err(std::io::Error::other("rclone stdin missing")),
+                }
             };
-            cmd.args(&self.extra_args)
-                .args(&args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let mut child = ReapedChild(cmd.spawn()?);
             let mut stdout = child
                 .stdout
                 .take()
@@ -1531,9 +1628,10 @@ impl SharedStorageProvider for RcloneStorage {
                 let _ = done.send(std::time::Instant::now());
                 result
             };
-            let (read, (tail, exit_wait)) = tokio::join!(
+            let (read, (tail, exit_wait), input) = tokio::join!(
                 stream,
-                drain_stream_errors(stderr, ended, self.stream_policy.exit_timeout)
+                drain_stream_errors(stderr, ended, self.stream_policy.exit_timeout),
+                tokio::time::timeout(self.stream_policy.idle_timeout, input),
             );
             diagnostics.process_exit_wait_us =
                 diagnostics.process_exit_wait_us.saturating_add(exit_wait);
@@ -1580,6 +1678,11 @@ impl SharedStorageProvider for RcloneStorage {
                     Ok(status) => {
                         let status = status?;
                         if status.success() {
+                            if !matches!(input, Ok(Ok(()))) {
+                                return Err(StateError::Storage(
+                                    "rclone did not accept the pack lookup key".into(),
+                                ));
+                            }
                             let receive = std::time::Duration::from_micros(
                                 diagnostics.network_wait_us.saturating_sub(before_network),
                             );
@@ -1624,23 +1727,29 @@ impl SharedStorageProvider for RcloneStorage {
                             stream::observe(observer, &diagnostics)?;
                             return Ok(());
                         }
-                        let failure = RcloneFailure {
-                            class: classify_remote_error(
-                                status.code(),
-                                &String::from_utf8_lossy(&tail),
-                            ),
-                            message: String::from_utf8_lossy(&tail).trim().to_string(),
-                        };
-                        self.record_remote_error(failure.class);
-                        if !failure.class.is_retryable()
-                            || attempt == self.tuning.max_attempts.max(1)
-                        {
-                            diagnostics.phase = "failed".into();
-                            let _ = stream::observe(observer, &diagnostics);
-                            return Err(failure.into_state_error());
+                        if reused_client {
+                            // The HTTP bridge may mask Drive's error or rate
+                            // limit status. Classify a direct retry instead.
+                            reason = Some("reused Drive stream failed");
+                        } else {
+                            let failure = RcloneFailure {
+                                class: classify_remote_error(
+                                    status.code(),
+                                    &String::from_utf8_lossy(&tail),
+                                ),
+                                message: String::from_utf8_lossy(&tail).trim().to_string(),
+                            };
+                            self.record_remote_error(failure.class);
+                            if !failure.class.is_retryable()
+                                || attempt == self.tuning.max_attempts.max(1)
+                            {
+                                diagnostics.phase = "failed".into();
+                                let _ = stream::observe(observer, &diagnostics);
+                                return Err(failure.into_state_error());
+                            }
+                            retry_class = failure.class;
+                            reason = Some("retryable provider failure");
                         }
-                        retry_class = failure.class;
-                        reason = Some("retryable provider failure");
                     }
                     Err(_) => {
                         diagnostics.exit_restarts +=
@@ -1788,6 +1897,9 @@ pub struct EphemeralSessionGuard {
 
 impl Drop for EphemeralSessionGuard {
     fn drop(&mut self) {
+        let _lock = session_renewal::SESSION_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _ = shred_owned_session_dir(&self.directory);
     }
 }
@@ -2137,8 +2249,28 @@ mod tests {
                 .join(format!("noland-stream-process-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let script = root.join("rclone-fixture");
-            let source = format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" >> {pids:?}\nif [ ! -f {once:?} ]; then\n  printf '%s' \"$$\" > {first:?}\n  : > {once:?}\n  {first_attempt}\nfi\nif kill -0 \"$(cat {first:?})\" 2>/dev/null; then exit 9; fi\nprintf abcdef\n",
-                pids=root.join("pids"), once=root.join("once"), first=root.join("first-pid"));
+            let source = format!(
+                "#!/bin/sh
+set -eu
+printf '%s\\n' \"$$\" >> {pids:?}
+if [ \"$1\" = cat ]; then
+  printf '%s\\n' \"$@\" > {args:?}
+  cat > {key:?}
+fi
+if [ ! -f {once:?} ]; then
+  printf '%s' \"$$\" > {first:?}
+  : > {once:?}
+  {first_attempt}
+fi
+if kill -0 \"$(cat {first:?})\" 2>/dev/null; then exit 9; fi
+printf abcdef
+",
+                pids = root.join("pids"),
+                args = root.join("args"),
+                key = root.join("key"),
+                once = root.join("once"),
+                first = root.join("first-pid"),
+            );
             std::fs::write(&script, source).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let tuning = TransferTuning {
@@ -2409,6 +2541,95 @@ mod tests {
                 capabilities.max_download_concurrency
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pack_stream_opens_one_literal_key_without_listing_its_directory() {
+        let fixture = StreamFixture::new("printf abcdef; exit 0");
+        let target = StreamBuffer::default();
+        let key = RemoteKey::new("packs/ab/literal[?].pack");
+        fixture
+            .storage
+            .download_stream_observed(&key, &fixture.root.join("unused"), &target, None)
+            .await
+            .unwrap();
+
+        assert_eq!(&*target.bytes.lock().unwrap(), b"abcdef");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("key")).unwrap(),
+            format!("{}\n", key.as_str())
+        );
+        let args = std::fs::read_to_string(fixture.root.join("args")).unwrap();
+        assert!(
+            args.starts_with("cat\n--files-from-raw\n-\n--no-traverse\n--error-on-no-transfer\n")
+        );
+        assert!(args.ends_with("fixture:\n"));
+        assert!(
+            !args.contains("--buffer-size"),
+            "keep pack read-ahead enabled"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restore_pack_workers_share_one_socket_and_retry_http_failures_directly() {
+        let mut fixture = StreamFixture::new("printf direct; exit 0");
+        let socket = fixture.root.join("packs.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        fixture.storage.pack_reader = Some(pack_reader::PackReader::running_fixture(socket));
+        let server = tokio::spawn(async move {
+            for (key, reply) in [
+                ("a1.pack", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none"),
+                ("a2.pack", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo"),
+                (
+                    "a3.pack",
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut request = BufReader::new(socket);
+                let mut line = String::new();
+                request.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("GET /ab/{key} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                request.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        for (key, expected, reused) in [
+            ("packs/ab/a1.pack", b"one".as_slice(), true),
+            ("packs/ab/a2.pack", b"two".as_slice(), true),
+            ("packs/ab/a3.pack", b"direct".as_slice(), false),
+        ] {
+            let consumer = StreamBuffer::default();
+            let observer = StreamObserver::default();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                fixture.storage.download_stream_observed(
+                    &RemoteKey::new(key),
+                    &fixture.root.join("unused"),
+                    &consumer,
+                    Some(&observer),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&*consumer.bytes.lock().unwrap(), expected);
+            let stats = observer.0.lock().unwrap();
+            let last = stats.last().unwrap();
+            assert_eq!(last.reused_client, reused);
+            assert!(last.first_payload_wait_us.is_some());
+            assert_eq!(last.attempt, if reused { 1 } else { 2 });
+        }
+        server.await.unwrap();
+        assert_eq!(fixture.storage.operation_metrics().rclone_invocations, 1);
+        assert_eq!(fixture.storage.download_limiter.active(), 0);
     }
 
     #[cfg(unix)]

@@ -40,8 +40,9 @@ pub use noland_rclone_adapter::{
 };
 pub use rclone::upload::UploadTransferDiagnostics;
 pub use rclone::{
-    shred_all_ephemeral_sessions, shred_ephemeral_session, write_ephemeral_session,
-    write_guarded_ephemeral_session, EphemeralSessionGuard, RcloneCommandBuilder, RcloneStorage,
+    renew_ephemeral_session, shred_all_ephemeral_sessions, shred_ephemeral_session,
+    write_ephemeral_session, write_guarded_ephemeral_session, EphemeralSessionGuard,
+    RcloneCommandBuilder, RcloneStorage,
 };
 pub use reclamation::{
     converge_application, execute_full_deletion, execute_full_deletion_observed,

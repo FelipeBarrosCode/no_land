@@ -47,8 +47,11 @@ impl StateDb {
     ) -> Result<Option<OperationMonitoringSnapshot>> {
         let mut conn = self.browse_lock()?;
         let tx = conn.transaction().map_err(db_err)?;
-        let snapshot = read_snapshot(&tx, id, || {})?;
+        let mut snapshot = read_snapshot(&tx, id, || {})?;
         tx.commit().map_err(db_err)?;
+        if let (Some(snapshot), Some(progress)) = (snapshot.as_mut(), self.memory_progress(id)) {
+            snapshot.progress = progress;
+        }
         Ok(snapshot)
     }
 }

@@ -119,6 +119,7 @@ impl SharedStorageManager {
             &active.remote_name,
             &session_op,
         )?;
+        super::faststore::renew_while_running(remote, &active, &session).await?;
         let key_hex = hex::encode(
             shared_profile_manager()
                 .retrieve_repository_key(context, &active.profile)

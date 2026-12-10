@@ -1060,6 +1060,7 @@ export type StorageProvider =
   | "amazon_s3"
   | "backblaze_b2"
   | "cloudflare_r2"
+  | "fast_store"
   | "wasabi"
   | "digital_ocean_spaces"
   | "generic_s3"

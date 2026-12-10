@@ -40,7 +40,9 @@ test('journaling is checksummed, incremental, and durable before filesystem muta
 });
 
 test('streaming network reads are ordered, bounded, and cancellable', () => {
-  assert.match(storage, /vec!\["cat"\.into\(\)\]/);
+  assert.match(storage, /"cat"\.into\(\),\s*"--files-from-raw"\.into\(\),\s*"-"\.into\(\),\s*"--no-traverse"\.into\(\)/);
+  assert.match(rclone, /download_stream_args\(self\.root_remote\(\)\)/);
+  assert.match(rclone, /send_exact_read_key\(stdin, key\)/);
   assert.match(storage, /consumer\.restart\(\)/);
   assert.match(storage, /consumer\.write\(/);
   assert.match(rclone, /stream::read_attempt\(/);

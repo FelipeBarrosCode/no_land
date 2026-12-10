@@ -8,6 +8,7 @@ mod projections;
 mod restore;
 mod schema;
 mod store;
+mod telemetry;
 
 pub use checkpoint::LearnedCheckpointGeneration;
 pub use metadata_cache::CachedMetadata;

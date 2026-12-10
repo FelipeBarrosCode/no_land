@@ -77,9 +77,38 @@ find_bpf_object() {
   find "$SRC/target/release/build" -path '*/out/noland_observer.bpf.o' -type f -print -quit 2>/dev/null
 }
 
+check_prebuilt_compatibility() {
+  local loader distro libc binary report
+  case "$1" in
+    x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;;
+    aarch64) loader=/lib/ld-linux-aarch64.so.1 ;;
+    *) echo "Unsupported state-agent architecture: $1" >&2; return 1 ;;
+  esac
+  distro="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' || true)"
+  libc="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+  if [[ ! -x "$loader" || "$libc" != glibc\ * ]]; then
+    echo "Cannot load the bundled Linux $1 agents on ${distro:-this rental}: GNU glibc and its dynamic loader are required." >&2
+    return 1
+  fi
+
+  # Resolve dependencies and required symbol versions without running any agent.
+  # Check the whole bundle before replacing the running state agent.
+  for binary in noland-state-agent noland-lifecycle-agent noland-network-agent noland-mic-receiver noland-runtime; do
+    # Older development bundles can omit the optional companion binaries.
+    [[ "$binary" == noland-state-agent || -f "$PREBUILT/$binary" ]] || continue
+    if ! report="$("$loader" --list "$PREBUILT/$binary" 2>&1)"; then
+      echo "Bundled $binary is incompatible with ${distro:-this rental} ($1, $libc)." >&2
+      printf '%s\n' "$report" >&2
+      echo "Use the CI remote-agent bundle built on Ubuntu 22.04 for $1." >&2
+      return 1
+    fi
+  done
+}
+
 mkdir -p "$NOLAND_STATE_ROOT" "$NOLAND_RUN_ROOT"
 
-PREBUILT="$SRC/prebuilt/$(uname -m)"
+ARCH="$(uname -m)"
+PREBUILT="$SRC/prebuilt/$ARCH"
 if [[ -f "$PREBUILT/agents.tar.gz" ]]; then
   # Client packages carry opaque archives to protect ELF bytes from linuxdeploy.
   # Expand only on the remote machine, then verify before installing anything.
@@ -89,6 +118,7 @@ if [[ -f "$PREBUILT/agents.tar.gz" ]]; then
 fi
 if [[ -f "$PREBUILT/SHA256SUMS" ]]; then
   (cd "$PREBUILT" && sha256sum -c SHA256SUMS)
+  check_prebuilt_compatibility "$ARCH"
   install -m 0755 "$PREBUILT/noland-state-agent" "$BIN"
   export NOLAND_BPF_OBJECT="$PREBUILT/noland_observer.bpf.o"
 elif [[ ${NOLAND_REQUIRE_PREBUILT:-0} = 1 ]]; then

@@ -7,7 +7,7 @@ import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
 const source = readFileSync(new URL('../../src/features/shared-storage/SharedStorageSettingsV2.tsx', import.meta.url), 'utf8');
-const code = ts.transpileModule(source, { compilerOptions: {
+const code = ts.transpileModule(source.replaceAll('import.meta.env.DEV', 'true').replaceAll('import.meta.env.NOLAND_FASTSTORE_ENABLED', 'true'), { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
 } }).outputText;
 
@@ -42,6 +42,7 @@ function harness(provider, { profile, approved = false, check = async () => null
     },
   };
   const mocks = {
+    './QuickSaveAccountCard': { QuickSaveAccountCard: 'QuickSaveAccountCard' },
     react: hooks,
     '@tauri-apps/plugin-dialog': { ask: async () => approved },
     '../../lib/i18n': { translate: (value) => value, translateSource: (value) => value },
@@ -81,7 +82,8 @@ function harness(provider, { profile, approved = false, check = async () => null
   if (provider && !profile) {
     const picker = render().find((node) => node.type === 'Button' && node.props.onClick);
     picker.props.onClick();
-    render().find((node) => node.type === 'button' && node.key === provider.provider).props.onClick();
+    render().find((node) => node.type === 'Dropdown' && node.props['aria-label'] === 'Storage provider')
+      .props.onValueChange(provider.provider);
   }
   return {
     calls, tests, checks, render,
@@ -98,6 +100,23 @@ function harness(provider, { profile, approved = false, check = async () => null
     },
   };
 }
+
+test('FastStore uses the Add provider flow and never the static credential form', () => {
+  const form = harness({ provider: 'fast_store', label: 'FastStore', isOauth: false, fields: [] });
+  const nodes = form.render();
+  const account = nodes.find(node => node.type === 'QuickSaveAccountCard');
+  assert.ok(account);
+  assert.equal(nodes.some(node => node.type === 'InputField'), false);
+  account.props.onConnected();
+  assert.equal(form.render().some(node => node.type === 'QuickSaveAccountCard'), false);
+  assert.equal(form.calls.length, 0);
+});
+
+test('FastStore account form is absent until selected from Add provider', () => {
+  const form = harness(null);
+  assert.equal(form.render().some(node => node.type === 'QuickSaveAccountCard'), false);
+  assert.ok(form.action('Add provider'));
+});
 
 for (const [provider, key, label] of [
   ['backblaze_b2', 'bucket', 'Bucket'], ['amazon_s3', 'bucket', 'Bucket'],

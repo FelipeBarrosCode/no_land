@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, sync::atomic::Ordering, time::Duration};
 use tokio::io::AsyncWriteExt;
 
+#[derive(Clone)]
 pub(super) struct Agent {
     remote: RemoteExec,
     pin: PathBuf,
@@ -151,6 +152,7 @@ impl Agent {
     }
 
     pub(super) async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
+        let params = super::analytics::bind(method, params);
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
         let script = include_str!("../../../../scripts/runtime/call-container-storage.py");
         let line = format!(
@@ -391,6 +393,7 @@ pub(crate) async fn upload(
         let key = shared_profile_manager()
             .retrieve_repository_key(context, &active.profile)
             .await?;
+        super::faststore::renew_docker_while_running(&agent, &active, &session).await?;
         if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
             return Err(AppError::Cancelled);
         }
@@ -452,16 +455,20 @@ async fn verify_destination(context: &AppContext) -> AppResult<()> {
     verify_profile_destination(context, None).await
 }
 
-pub(super) async fn deletion_credentials(context: &AppContext) -> AppResult<Value> {
+pub(super) async fn deletion_credentials(context: &AppContext, agent: &Agent) -> AppResult<Value> {
     let active = SharedStorageManager::resolve_active_profile(context).await?;
-    if active.profile.provider != crate::models::application_bundle::StorageProvider::GoogleDrive {
+    if !matches!(
+        active.profile.provider,
+        crate::models::application_bundle::StorageProvider::GoogleDrive
+            | crate::models::application_bundle::StorageProvider::FastStore
+    ) {
         return Err(AppError::InvalidInput(
-            "Docker cloud deletion requires the active Google Drive profile.".into(),
+            "Docker cloud deletion requires an active Google Drive or FastStore profile.".into(),
         ));
     }
     let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
     verify_profile_destination(context, Some(&active.profile.id)).await?;
-    let params = profile_credentials(context, Some(&active.profile.id)).await?;
+    let params = profile_credentials(context, Some(&active.profile.id), Some(agent)).await?;
     if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
         return Err(AppError::Cancelled);
     }
@@ -490,10 +497,14 @@ async fn verify_profile_destination(
 }
 
 async fn credentials(context: &AppContext) -> AppResult<Value> {
-    profile_credentials(context, None).await
+    profile_credentials(context, None, None).await
 }
 
-async fn profile_credentials(context: &AppContext, profile_id: Option<&str>) -> AppResult<Value> {
+async fn profile_credentials(
+    context: &AppContext,
+    profile_id: Option<&str>,
+    agent: Option<&Agent>,
+) -> AppResult<Value> {
     let active = SharedStorageManager::resolve_profile(context, profile_id).await?;
     let session = mint_ephemeral_session(
         &active.profile.provider,
@@ -504,6 +515,9 @@ async fn profile_credentials(context: &AppContext, profile_id: Option<&str>) -> 
         &active.remote_name,
         &uuid::Uuid::new_v4().to_string(),
     )?;
+    if let Some(agent) = agent {
+        super::faststore::renew_docker_while_running(agent, &active, &session).await?;
+    }
     let key = shared_profile_manager()
         .retrieve_repository_key(context, &active.profile)
         .await?;
@@ -583,7 +597,7 @@ pub(crate) async fn restore_bundles(
     };
     let mut registration_errors = Vec::new();
     for (app, bundle) in selections {
-        let mut params = profile_credentials(context, profile_id).await?;
+        let mut params = profile_credentials(context, profile_id, Some(&agent)).await?;
         params["app_id"] = json!(app);
         params["bundle_id"] = json!(bundle);
         params["mode"] = json!("complete_application");

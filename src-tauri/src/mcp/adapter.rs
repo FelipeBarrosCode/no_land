@@ -410,9 +410,9 @@ impl Backend for DesktopBackend {
                     commands::stop_provisioning_after_current_stage(app.clone(), app.state()).await,
                 )
             }
-            "instance_destroy" => pack(
-                commands::destroy_instance(app.clone(), app.state(), app.state(), id(&args)?).await,
-            ),
+            "instance_destroy" => {
+                pack(commands::destroy_instance(app.clone(), app.state(), id(&args)?).await)
+            }
             "instance_power" => {
                 if text(&args, "action")? == "stop" {
                     pack(

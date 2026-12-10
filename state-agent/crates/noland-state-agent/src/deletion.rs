@@ -369,7 +369,11 @@ impl DeletionPlan {
         progress.total_units = Some(total as u64);
         progress.unit = Some("items".into());
         progress.detail_json = self.preview.clone();
-        agent.db.set_operation_progress(self.id, Some(&progress))?;
+        if self.cloud.is_none() {
+            *agent.local_deletion_progress.lock() = Some((self.id, progress.clone()));
+        } else {
+            agent.db.set_operation_progress(self.id, Some(&progress))?;
+        }
         for leaf in &self.local {
             if progress.completed_units % 128 == 0 {
                 ensure_apps_stopped(agent, &self.apps)?;
@@ -377,7 +381,10 @@ impl DeletionPlan {
             let source = self.check_leaf(agent, leaf)?;
             source.delete_leaf(&leaf.metadata)?;
             progress.completed_units += 1;
-            agent.db.set_operation_progress(self.id, Some(&progress))?;
+            if let Some((_, live)) = agent.local_deletion_progress.lock().as_mut() {
+                live.completed_units = progress.completed_units;
+                live.updated_at = chrono::Utc::now();
+            }
             tokio::task::yield_now().await;
         }
         if let Some(full) = &self.cloud {
@@ -619,6 +626,20 @@ mod tests {
         let replay = rpc(&agent, "StartDeletion", confirm).await.unwrap();
         assert_eq!(replay["state"], "COMPLETED", "{replay}");
         assert_eq!(replay["operation_id"], accepted["operation_id"]);
+        assert_eq!(replay["progress"]["completed_units"], 1);
+        let id = Uuid::parse_str(accepted["operation_id"].as_str().unwrap()).unwrap();
+        assert!(
+            agent.db.get_operation_progress(id).unwrap().is_none(),
+            "local deletion counters must never be persisted"
+        );
+        let status = rpc(
+            &agent,
+            "GetOperationStatus",
+            json!({"operation_id":id,"projection":"progress"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["progress"]["completed_units"], 1);
         assert!(!path.exists());
         assert!(package.exists());
         assert!(old.exists());

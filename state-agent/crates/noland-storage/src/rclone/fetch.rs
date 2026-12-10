@@ -5,7 +5,6 @@ use super::*;
 use crate::fetch::{absent, validate_small_read, SmallReadBuffer};
 use std::future::Future;
 use std::time::Instant;
-use tokio::io::AsyncWriteExt;
 
 #[derive(Default)]
 pub(super) struct MetadataReadCounters {
@@ -176,16 +175,10 @@ impl RcloneStorage {
         let mut child = ReapedChild(command.spawn().map_err(|error| {
             ReadFailure::Remote(classify_remote_error(None, &error.to_string()))
         })?);
-        let mut stdin = child.stdin.take().expect("piped metadata stdin");
+        let stdin = child.stdin.take().expect("piped metadata stdin");
         let stdout = child.stdout.take().expect("piped metadata stdout");
         let stderr = child.stderr.take().expect("piped metadata stderr");
-        let input = async move {
-            stdin.write_all(key.as_str().as_bytes()).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.shutdown().await?;
-            drop(stdin); // files-from must see EOF before rclone opens the object
-            Ok::<_, std::io::Error>(())
-        };
+        let input = send_exact_read_key(stdin, key);
         let result = tokio::time::timeout(self.control_timeout, async {
             // A limit violation aborts immediately, not after draining an
             // unbounded stdout or waiting for the child to finish producing it.

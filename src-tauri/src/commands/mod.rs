@@ -22,9 +22,10 @@ pub use self::launch_library::{
 };
 pub use self::shared_storage::{
     begin_oauth_authorization, cancel_oauth_authorization, check_shared_storage_bucket_access,
-    complete_oauth_authorization, disconnect_shared_storage_profile, get_shared_storage_profiles,
-    list_storage_providers, save_static_provider_credentials, set_active_shared_storage_profile,
-    test_shared_storage_connection,
+    complete_oauth_authorization, connect_faststore_repository, disconnect_shared_storage_profile,
+    get_shared_storage_profiles, list_storage_providers, quicksave_staging_connect,
+    quicksave_staging_disconnect, quicksave_staging_status, save_static_provider_credentials,
+    set_active_shared_storage_profile, test_shared_storage_connection,
 };
 pub use self::spend::{
     acknowledge_spend_alert, get_pending_spend_alerts, get_spend_summary, update_budget_settings,
@@ -5398,13 +5399,17 @@ pub async fn sync_instance_from_shared_storage_selected(
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageSyncSelectionRequest,
 ) -> Result<String, FrontendError> {
-    InstanceLifecycleService::sync_instance_from_shared_storage_selected(
-        context.inner(),
-        instance_id,
-        payload.selected_paths,
-    )
-    .await
-    .map_err(Into::into)
+    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+        .scope(
+            cfg!(debug_assertions) && payload.persist_analytics,
+            InstanceLifecycleService::sync_instance_from_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            ),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -5423,13 +5428,17 @@ pub async fn save_instance_to_shared_storage_selected(
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageBackupSelectionRequest,
 ) -> Result<String, FrontendError> {
-    InstanceLifecycleService::save_instance_to_shared_storage_selected(
-        context.inner(),
-        instance_id,
-        payload.selected_paths,
-    )
-    .await
-    .map_err(Into::into)
+    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+        .scope(
+            cfg!(debug_assertions) && payload.persist_analytics,
+            InstanceLifecycleService::save_instance_to_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            ),
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -5648,11 +5657,12 @@ pub async fn reconnect_instance_wireguard(
     .map_err(Into::into)
 }
 
-pub(crate) async fn teardown_local_instance_session(
+async fn teardown_local_instance_session(
     app: &AppHandle,
     context: &AppContext,
     moonlight: &MoonlightManager,
     instance_id: u64,
+    destroyed: bool,
 ) {
     cancel_docker_play(Some(instance_id));
     let _serial = DOCKER_PLAY_LOCK.lock().await;
@@ -5668,19 +5678,21 @@ pub(crate) async fn teardown_local_instance_session(
     let active_instance_id = context.load_state().await.instance.instance_id;
     if active_instance_id == Some(instance_id) {
         crate::services::feedback::before_teardown(app, context).await;
-    } else {
+    } else if !destroyed {
         let feedback_context = context.clone();
         let _ = crate::services::feedback::native_task(async move {
             feedback_context.feedback.checkpoint(false).await;
         })
         .await;
     }
-    if let Err(error) = MicPassthroughService::disable(context, instance_id).await {
-        if !matches!(error, AppError::InvalidInput(_)) {
-            warn!(
-                instance_id = instance_id,
-                "Failed to disable mic passthrough during teardown: {}", error
-            );
+    if !destroyed {
+        if let Err(error) = MicPassthroughService::disable(context, instance_id).await {
+            if !matches!(error, AppError::InvalidInput(_)) {
+                warn!(
+                    instance_id = instance_id,
+                    "Failed to disable mic passthrough during teardown: {}", error
+                );
+            }
         }
     }
 
@@ -5712,6 +5724,28 @@ pub(crate) async fn teardown_local_instance_session(
     }
 }
 
+pub(crate) async fn teardown_destroyed_instance_session(
+    app: &AppHandle,
+    context: &AppContext,
+    instance_id: u64,
+) {
+    MicPassthroughService::stop_for_destroyed_instance(instance_id).await;
+    if let Some(moonlight) = app.try_state::<MoonlightManager>() {
+        if tokio::time::timeout(
+            Duration::from_secs(8),
+            teardown_local_instance_session(app, context, moonlight.inner(), instance_id, true),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                instance_id,
+                "Local stream teardown timed out after destruction"
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn pause_instance(
     app: AppHandle,
@@ -5719,7 +5753,8 @@ pub async fn pause_instance(
     moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
 ) -> Result<(), FrontendError> {
-    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
+    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id, false)
+        .await;
 
     InstanceLifecycleService::pause_instance(context.inner(), instance_id)
         .await
@@ -5730,16 +5765,20 @@ pub async fn pause_instance(
 pub async fn destroy_instance(
     app: AppHandle,
     context: State<'_, AppContext>,
-    moonlight: State<'_, MoonlightManager>,
     instance_id: u64,
 ) -> Result<(), FrontendError> {
+    let api_key = context.state.read().await.credentials.vast_api_key.clone();
     let reservation =
         InstanceLifecycleService::reserve_destroy(context.inner(), instance_id).await?;
-    teardown_local_instance_session(&app, context.inner(), moonlight.inner(), instance_id).await;
 
-    InstanceLifecycleService::destroy_instance(context.inner(), reservation, None)
-        .await
-        .map_err(Into::into)
+    InstanceLifecycleService::destroy_instance(
+        context.inner(),
+        reservation,
+        &api_key,
+        teardown_destroyed_instance_session(&app, context.inner(), instance_id),
+    )
+    .await
+    .map_err(Into::into)
 }
 
 fn desired_display_profile(
