@@ -13,6 +13,7 @@ import type {
   ProfileReference,
 } from "../../lib/types";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
+import { QuickSaveAccountCard } from "./QuickSaveAccountCard";
 
 interface Props {
   busy: boolean;
@@ -36,12 +37,6 @@ interface Props {
   onCompleteOauthFlow: (sessionId: string) => Promise<void>;
   onCancelOauthFlow: (sessionId: string) => Promise<void>;
 }
-
-const CATEGORY_LABELS: Record<string, string> = {
-  "object-storage": "storage.category.object",
-  "cloud-drives": "storage.category.drives",
-  "enterprise-and-self-hosted": "storage.category.enterprise",
-};
 
 export function SharedStorageSettingsV2({
   busy,
@@ -170,16 +165,6 @@ export function SharedStorageSettingsV2({
     };
   }, [bucketProfileId, bucketAccessKey]);
 
-  const categorizedProviders = providers.reduce<Record<string, ProviderDefinition[]>>(
-    (acc, p) => {
-      const cat = p.category || "object-storage";
-      if (!acc[cat]) acc[cat] = [];
-      acc[cat].push(p);
-      return acc;
-    },
-    {},
-  );
-
   const PROVIDER_PROMPT_MAP: Record<string, string> = {};
 
   function handleProviderSelect(provider: ProviderDefinition) {
@@ -276,16 +261,57 @@ All data is encrypted before upload and can only be decrypted with your reposito
             {translate("generated.567127c5b616cc02")}
           </p>
           <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy}>
-            {translate("generated.320c8881eac2ca36")}
+            {translateSource("Add provider")}
           </Button>
         </Card>
       )}
 
-      {/* Connected state */}
-      {connectedProfile && !selectedProvider && (
+      {profiles.length > 1 && (
+        <Card className="p-6">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <h3 className="text-lg font-display text-neon-cyan">{translateSource("Connected providers")}</h3>
+            <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy || selectedProvider !== null}>
+              {translateSource("Add provider")}
+            </Button>
+          </div>
+          <p className="mb-4 text-sm text-gray-400">
+            {translateSource("Choose an upload destination or download source for each transfer. Adding a provider keeps your existing connections.")}
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {profiles.map(profile => (
+              <div key={profile.id} className="rounded border border-[#3f476c] bg-[#0b0f23]/60 p-4">
+                <p className="text-sm font-medium text-gray-100">{profile.displayName}</p>
+                <p className="text-xs text-gray-400">{profile.providerLabel}</p>
+                <p className="mt-2 break-all text-xs text-gray-400">{[profile.bucket, profile.prefix].filter(Boolean).join("/")}</p>
+                <p className={profile.destinationReady ? "mt-2 text-xs text-green-400" : "mt-2 text-xs text-amber-300"}>
+                  {profile.destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Button variant="secondary" onClick={() => handleDestinationAction(profile)} disabled={busy || selectedProvider !== null}>
+                    {profile.destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
+                  </Button>
+                  {profile.active ? (
+                    <span className="text-xs uppercase tracking-wide text-neon-lime">{translateSource("Default provider")}</span>
+                  ) : (
+                    <Button variant="secondary" onClick={() => onSetActiveProfile(profile.id)} disabled={busy || selectedProvider !== null}>
+                      {translateSource("Set as default")}
+                    </Button>
+                  )}
+                  <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(profile.id)} disabled={busy || selectedProvider !== null}>
+                    {translate("generated.acfc5be785a9bb3d")}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* Default provider details */}
+      {profiles.length === 1 && connectedProfile && !selectedProvider && (
         <Card className="p-6">
           <h3 className="text-lg font-display text-neon-cyan mb-4">
-            {translate("generated.2ec3eb563477a32a")}
+            {translateSource("Default provider details")}
           </h3>
           <div className="space-y-3 mb-6">
             <div className="flex items-center justify-between">
@@ -311,46 +337,6 @@ All data is encrypted before upload and can only be decrypted with your reposito
               <span className="text-sm text-gray-200">{connectedProfile.active ? translate("generated.85a39ab345d672ff") : translate("generated.1ea442a134b2a184")}</span>
             </div>
           </div>
-
-          {profiles.length > 1 && (
-            <div className="mb-6 rounded border border-[#3f476c] bg-[#0b0f23]/60 p-3">
-              <p className="text-sm text-gray-200">{translate("generated.17ee1bb8b8821502")}</p>
-              <div className="mt-3 space-y-2">
-                {profiles.map((profile) => (
-                  <div
-                    key={profile.id}
-                    className="flex items-center justify-between gap-3 rounded border border-[#3f476c] px-3 py-2"
-                  >
-                    <div>
-                      <p className="text-sm text-gray-100">{profile.displayName}</p>
-                      <p className="text-xs text-gray-500">{profile.providerLabel}</p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {profile.active ? (
-                        <span className="text-xs uppercase tracking-wide text-neon-lime">{translate("generated.92340695899bd2d8")}</span>
-                      ) : (
-                        <Button
-                          variant="secondary"
-                          onClick={() => onSetActiveProfile(profile.id)}
-                          disabled={busy}
-                        >
-                          {translate("generated.edec3be72b3ed02b")}
-                        </Button>
-                      )}
-                      <Button
-                        variant="ghost"
-                        className="text-red-400"
-                        onClick={() => onDisconnect(profile.id)}
-                        disabled={busy}
-                      >
-                        {translate("generated.acfc5be785a9bb3d")}
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
 
           {bucketProfileId && (
             <p role="status" className="mb-4 rounded border border-[#3f476c] bg-[#0b0f23]/60 p-3 text-sm text-gray-200">
@@ -388,6 +374,17 @@ All data is encrypted before upload and can only be decrypted with your reposito
             {translateSource("Create or verify the destination before starting a backup. Google Drive verification checks the configured folder and repository subfolders directly.")}
           </p>}
           <div className="flex gap-2 flex-wrap">
+            <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy}>
+              {translateSource("Add provider")}
+            </Button>
+            {!connectedProfile.active && (
+              <Button variant="secondary" onClick={() => onSetActiveProfile(connectedProfile.id)} disabled={busy}>
+                {translateSource("Set as default")}
+              </Button>
+            )}
+            <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(connectedProfile.id)} disabled={busy}>
+              {translate("generated.acfc5be785a9bb3d")}
+            </Button>
             <Button
               variant="secondary"
               onClick={() => handleDestinationAction(connectedProfile)}
@@ -397,21 +394,6 @@ All data is encrypted before upload and can only be decrypted with your reposito
             >
               {destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
             </Button>
-            <Button
-              variant="ghost"
-              onClick={() => setShowProviderPicker(true)}
-              disabled={busy}
-            >
-              {translate("generated.70fed393a3cc3aef")}
-            </Button>
-            <Button
-              variant="ghost"
-              className="text-red-400"
-              onClick={() => onDisconnect(connectedProfile.id)}
-              disabled={busy}
-            >
-              {translate("generated.acfc5be785a9bb3d")}
-            </Button>
           </div>
         </Card>
       )}
@@ -420,55 +402,38 @@ All data is encrypted before upload and can only be decrypted with your reposito
       {showProviderPicker && (
         <Card className="p-6">
           <div className="flex items-center justify-between mb-4">
-            <h3 className="text-lg font-display text-neon-cyan">{translate("generated.c2f590058ef5d597")}</h3>
+            <h3 className="text-lg font-display text-neon-cyan">{translateSource("Add provider")}</h3>
             <Button variant="ghost" onClick={() => setShowProviderPicker(false)}>
               {translate("generated.76900f1bfd16c8d4")}
             </Button>
           </div>
-          <div className="space-y-6">
-            {Object.entries(categorizedProviders).map(([category, catProviders]) => (
-              <div key={category}>
-                <h4 className="text-xs font-display uppercase tracking-wider text-gray-500 mb-2">
-                  {CATEGORY_LABELS[category] ? translate(CATEGORY_LABELS[category]) : category}
-                </h4>
-                <div className="grid gap-2 sm:grid-cols-2">
-                  {catProviders.map((provider) => (
-                    <button
-                      key={provider.provider}
-                      className="group relative border border-[#3f476c] bg-[#0b0f23] p-3 pr-10 text-left text-sm transition hover:border-neon-cyan hover:bg-[#121731]"
-                      onClick={() => handleProviderSelect(provider)}
-                    >
-                      {provider.provider === "google_drive" && (
-                        <span
-                          className="absolute right-2 top-2 text-lg leading-none text-amber-300"
-                          title={translate("generated.53aa318cddeb0e19")}
-                        >
-                          <span aria-hidden="true">★</span>
-                          <span className="sr-only">{translate("generated.53aa318cddeb0e19")}</span>
-                        </span>
-                      )}
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-gray-200 font-medium">{translateSource(provider.label)}</p>
-                        {PROVIDER_PROMPT_MAP[provider.provider] && (
-                          <AIPromptHelper
-                            topic={translate("storage.provider.setup.topic", { provider: provider.label })}
-                            promptText={PROVIDER_PROMPT_MAP[provider.provider]}
-                            variant="icon"
-                          />
-                        )}
-                      </div>
-                      <p className="text-xs text-gray-500 mt-1">{translateSource(provider.description)}</p>
-                    </button>
-                  ))}
-                </div>
-              </div>
+          <Dropdown
+            value=""
+            aria-label={translateSource("Storage provider")}
+            disabled={busy}
+            onValueChange={value => {
+              const provider = providers.find(item => item.provider === value);
+              if (provider) handleProviderSelect(provider);
+            }}
+          >
+            <DropdownOption value="" disabled>{translateSource("Choose a provider")}</DropdownOption>
+            {providers.map(provider => (
+              <DropdownOption key={provider.provider} value={provider.provider}>
+                {translateSource(provider.label)}
+              </DropdownOption>
             ))}
-          </div>
+          </Dropdown>
         </Card>
       )}
 
       {/* Provider form - static credentials */}
-      {selectedProvider && !selectedProvider.isOauth && (
+      {import.meta.env.NOLAND_FASTSTORE_ENABLED && selectedProvider?.provider === "fast_store" && (
+        <QuickSaveAccountCard
+          onConnected={() => setSelectedProvider(null)}
+          onCancel={() => setSelectedProvider(null)}
+        />
+      )}
+      {selectedProvider && selectedProvider.provider !== "fast_store" && !selectedProvider.isOauth && (
         <Card className="p-6">
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-2">

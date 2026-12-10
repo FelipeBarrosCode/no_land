@@ -55,6 +55,15 @@ impl AgentRpc {
     async fn dispatch(&self, request: &RpcRequest) -> Result<serde_json::Value> {
         let agent = &self.0;
         match request.method.as_str() {
+            "RenewStorageSession" => {
+                let session: EphemeralRcloneSession =
+                    serde_json::from_value(request.params["session"].clone())?;
+                let renewed = noland_storage::renew_ephemeral_session(
+                    &agent.config.paths.run_root,
+                    &session,
+                )?;
+                Ok(json!({ "renewed": renewed }))
+            }
             "PrepareDeletion" => deletion::prepare(agent, &request.params).await,
             "StartDeletion" => deletion::start(agent, &request.params).await,
             "GetHealth" => {
@@ -80,6 +89,7 @@ impl AgentRpc {
                     .as_object_mut()
                     .expect("HealthStatus serializes as an object");
                 fields.insert("agent_api_version".into(), AGENT_API_VERSION.into());
+                fields.insert("storage_session_renewal_supported".into(), true.into());
                 fields.insert(
                     "database_contention".into(),
                     serde_json::to_value(agent.db.contention_snapshot())?,
@@ -288,7 +298,7 @@ impl AgentRpc {
                 } else {
                     Some(AppId(app_id_raw.into()))
                 };
-                let detail = json!({
+                let mut detail = json!({
                     "app_id": app_id.as_ref().map(|id| id.as_str()).unwrap_or("*"),
                     "mode": mode.as_str(),
                     "performance_mode": performance.as_str(),
@@ -311,6 +321,11 @@ impl AgentRpc {
                         binding,
                     } => (operation_id, binding),
                 };
+                detail["persist_analytics"] = json!(request
+                    .params
+                    .get("persist_analytics")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
                 let reset_journal_entries = upsert_queued_operation(
                     agent,
                     op_id,
@@ -440,6 +455,7 @@ impl AgentRpc {
                 };
                 let mut detail = submission::bind_details(selection, operation_id, binding);
                 detail["session_operation"] = json!(session.operation_id);
+                detail["persist_analytics"] = json!(false);
                 let reset_journal_entries = upsert_queued_operation(
                     agent,
                     operation_id,
@@ -532,6 +548,7 @@ impl AgentRpc {
                     json!({
                         "session_operation": session.as_ref().map(|value| value.operation_id.as_str()),
                         "remote_commit_requested": session.is_some(),
+                        "persist_analytics": false,
                     }),
                     retry_operation_id.is_some(),
                 )?;
@@ -624,7 +641,7 @@ impl AgentRpc {
                 let session = parse_session(&request.params)?;
                 let master = master_from_params(&request.params, agent)?;
                 let retry_operation_id = internal_retry_operation_id(&request.params)?;
-                let detail = json!({
+                let mut detail = json!({
                     "app_id": app_id.0.clone(),
                     "mode": match mode {
                         RestoreMode::CompleteApplication => "complete_application",
@@ -650,6 +667,11 @@ impl AgentRpc {
                         binding,
                     } => (operation_id, binding),
                 };
+                detail["persist_analytics"] = json!(request
+                    .params
+                    .get("persist_analytics")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
                 let reset_journal_entries = upsert_queued_operation(
                     agent,
                     operation_id,
@@ -795,6 +817,9 @@ impl AgentRpc {
                 }
                 let descriptor = retry_descriptor_for(&operation)?;
                 let mut params = descriptor.params;
+                if request.params.get("persist_analytics") == Some(&json!(false)) {
+                    params["persist_analytics"] = json!(false);
+                }
                 overlay_retry_secrets(&mut params, &request.params)?;
                 let object = params.as_object_mut().ok_or_else(|| {
                     StateError::Invalid("stored retry parameters are not an object".into())
@@ -1187,6 +1212,7 @@ fn serialize_operation_progress(
     pack_transfer: SyncJournalSummary,
 ) -> Result<serde_json::Value> {
     let operation_id = operation.operation_id;
+    let progress = local_deletion_progress(agent, operation_id).or(progress);
     Ok(json!({
         "operation_id": operation_id,
         "kind": operation.kind,
@@ -1200,6 +1226,15 @@ fn serialize_operation_progress(
         "progress": progress,
         "pack_transfer": pack_transfer,
     }))
+}
+
+fn local_deletion_progress(agent: &StateAgent, id: uuid::Uuid) -> Option<OperationProgress> {
+    agent
+        .local_deletion_progress
+        .lock()
+        .as_ref()
+        .filter(|(operation_id, _)| *operation_id == id)
+        .map(|(_, progress)| progress.clone())
 }
 
 fn serialize_operation(
@@ -1217,7 +1252,8 @@ fn serialize_operation(
         .db
         .get_operation_metrics(operation_id)?
         .or(detail_metrics);
-    let progress = agent.db.get_operation_progress(operation_id)?;
+    let progress = local_deletion_progress(agent, operation_id)
+        .or(agent.db.get_operation_progress(operation_id)?);
     let journal_summary = agent.db.sync_journal_summary(operation_id)?;
     let pack_transfer = agent
         .db

@@ -8,6 +8,15 @@ use crate::models::application_bundle::{
 impl StorageProvider {
     pub fn definition(&self) -> ProviderDefinition {
         match self {
+            Self::FastStore => ProviderDefinition {
+                provider: self.clone(),
+                label: self.label().to_string(),
+                category: self.category(),
+                is_oauth: false,
+                description: "Managed encrypted game storage using your FastStore account"
+                    .to_string(),
+                fields: vec![],
+            },
             Self::BackblazeB2 => ProviderDefinition {
                 provider: self.clone(),
                 label: self.label().to_string(),
@@ -654,6 +663,7 @@ impl StorageProvider {
 
 pub fn list_all_providers() -> Vec<ProviderDefinition> {
     vec![
+        StorageProvider::FastStore.definition(),
         StorageProvider::BackblazeB2.definition(),
         StorageProvider::AmazonS3.definition(),
         StorageProvider::CloudflareR2.definition(),

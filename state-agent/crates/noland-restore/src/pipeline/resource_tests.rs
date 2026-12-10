@@ -426,6 +426,36 @@ fn final_admission_retains_workload_when_io_pressure_arrives_after_planning() {
 }
 
 #[test]
+fn pressured_restore_keeps_the_default_worker_split_for_streaming_and_staged_packs() {
+    let host = resources(23, Some(24 * 1024 * 1024 * 1024), false);
+    let pressured = WorkerResources {
+        io_pressure: true,
+        ..host
+    };
+    let tuning = TransferTuning {
+        max_parallel_downloads: 16,
+        ..TransferTuning::default()
+    };
+    let requested =
+        PipelineOptions::for_transfer_tuning(host, TransferWorkload::Throughput, &tuning);
+    let provider =
+        CeilingProvider::new(LocalStorage::new("unused-pressured-restore"), Some(tuning));
+
+    let (streaming, io) = requested
+        .resolve(pressured, &StreamingCeiling(&provider))
+        .unwrap();
+    assert_eq!(io.cpu_worker_budget, 12);
+    assert_eq!(streaming.max_parallel_packs, 6);
+    assert_eq!(streaming.reconstruction_workers, 5);
+    assert_shared_admission(streaming, pressured, TransferWorkload::Throughput);
+
+    let (staged, _) = requested.resolve(pressured, &provider).unwrap();
+    assert_eq!(staged.max_parallel_packs, 6);
+    assert_eq!(staged.reconstruction_workers, 5);
+    assert_shared_admission(staged, pressured, TransferWorkload::Throughput);
+}
+
+#[test]
 fn thirty_cpu_active_gameplay_uses_full_cpu_budget_but_keeps_provider_and_requested_caps() {
     let host = resources(30, Some(20 * 1024 * 1024 * 1024), false);
     assert_eq!(host.cpu_workers(TransferWorkload::GameplaySafe, 1), 8);

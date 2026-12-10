@@ -107,6 +107,31 @@ async fn restore_reuses_authenticated_metadata_but_checks_current_commit_and_reb
 }
 
 #[tokio::test]
+async fn cold_restore_overlaps_manifest_and_pack_index_reads() {
+    let (root, agent, mut provider, master, manifest) = fixture("parallel-restore-metadata").await;
+    provider.overlap = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
+    let bundle_id = manifest.bundle_id;
+    let app_id = &manifest.app.app_id;
+    let (restored, index, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_restore_metadata(
+            &agent,
+            &provider,
+            &master,
+            app_id,
+            bundle_id,
+            Uuid::new_v4(),
+        ),
+    )
+    .await
+    .expect("manifest and index reads must overlap")
+    .unwrap();
+    assert_eq!(restored.bundle_id, bundle_id);
+    assert!(index.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn deleted_bundle_and_transport_failure_are_not_hidden_by_authenticated_metadata() {
     let (root, agent, provider, master, manifest) = fixture("restore-deleted").await;
     let app = &manifest.app.app_id;

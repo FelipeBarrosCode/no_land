@@ -58,8 +58,18 @@ pub(crate) fn session_identity(session: &EphemeralRcloneSession) -> Option<Provi
             return None;
         }
         let (key, value) = line.split_once('=')?;
-        if fields.insert(key.trim(), value.trim()).is_some() {
-            return None;
+        let key = key.trim();
+        let value = value.trim();
+        if let Some(previous) = fields.insert(key, value) {
+            // Older desktops append this flag even when the R2 adapter already
+            // emitted it. Identical setup-only flags cannot change the namespace.
+            if session.backend_type != "s3"
+                || key != "no_check_bucket"
+                || value != "true"
+                || previous != value
+            {
+                return None;
+            }
         }
     }
     // Aliases, config inheritance and duplicate sections are not guessed.
@@ -148,6 +158,8 @@ pub(crate) fn session_identity(session: &EphemeralRcloneSession) -> Option<Provi
                 "access_key_id",
                 "secret_access_key",
                 "session_token",
+                // Controls bucket setup, not the repository namespace.
+                "no_check_bucket",
             ]
         }
         // Drive/Dropbox/Box tokens, B2 key IDs and S3 access keys do not provide a
@@ -216,6 +228,81 @@ mod tests {
         changed.operation_id = "new-credentials".into();
         changed.expires_at_unix = 123;
         assert_eq!(Some(scope), binding(session_identity(&changed), &key));
+    }
+
+    #[test]
+    fn generated_r2_sessions_keep_deletion_binding_across_credential_rotation() {
+        use noland_rclone_adapter::{
+            session_from_input, AdapterCredential, AdapterInput, ProviderKind, TokenMode,
+        };
+
+        let key = MasterKey::generate();
+        let mut input = AdapterInput {
+            provider: ProviderKind::CloudflareR2,
+            remote_name: "faststore".into(),
+            credentials: AdapterCredential::S3 {
+                access_key_id: "first-access".into(),
+                secret_access_key: "first-secret".into(),
+                session_token: Some("first-token".into()),
+            },
+            fields: BTreeMap::from([("account_id".into(), "account1".into())]),
+            bucket: Some("repository-bucket".into()),
+            prefix: Some("repositories/user1/v1".into()),
+        };
+        let original = session_from_input(&input, "preview", TokenMode::Operation).unwrap();
+        assert!(session_identity(&original).is_some());
+        let scope = crate::deletion::binding(&original, &key).unwrap();
+        let mut legacy = original.clone();
+        legacy.config_ini.push_str("no_check_bucket = true\n");
+        assert!(session_identity(&legacy).is_some());
+        assert_eq!(scope, crate::deletion::binding(&legacy, &key).unwrap());
+
+        input.credentials = AdapterCredential::S3 {
+            access_key_id: "renewed-access".into(),
+            secret_access_key: "renewed-secret".into(),
+            session_token: Some("renewed-token".into()),
+        };
+        let renewed = session_from_input(&input, "confirmation", TokenMode::Operation).unwrap();
+        assert_eq!(scope, crate::deletion::binding(&renewed, &key).unwrap());
+        let mut legacy_renewed = renewed.clone();
+        legacy_renewed
+            .config_ini
+            .push_str("no_check_bucket = true\n");
+        assert_eq!(
+            scope,
+            crate::deletion::binding(&legacy_renewed, &key).unwrap()
+        );
+        let mut conflicting = renewed.clone();
+        conflicting.config_ini.push_str("no_check_bucket = false\n");
+        assert!(session_identity(&conflicting).is_none());
+        assert_ne!(
+            scope,
+            crate::deletion::binding(&renewed, &MasterKey::generate()).unwrap()
+        );
+
+        for changed in [
+            AdapterInput {
+                fields: BTreeMap::from([("account_id".into(), "account2".into())]),
+                ..input.clone()
+            },
+            AdapterInput {
+                bucket: Some("other-bucket".into()),
+                ..input.clone()
+            },
+            AdapterInput {
+                prefix: Some("repositories/user2/v1".into()),
+                ..input.clone()
+            },
+        ] {
+            let session =
+                session_from_input(&changed, "confirmation", TokenMode::Operation).unwrap();
+            assert_ne!(scope, crate::deletion::binding(&session, &key).unwrap());
+        }
+        let mut unknown = renewed;
+        unknown
+            .config_ini
+            .push_str("unknown_namespace_option = value\n");
+        assert!(session_identity(&unknown).is_none());
     }
 
     #[test]

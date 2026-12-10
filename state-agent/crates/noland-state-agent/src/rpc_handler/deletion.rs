@@ -150,6 +150,7 @@ pub(super) async fn start(
     })?;
     plan.validate(&target, repository_binding.as_deref())?;
     let mut detail = plan.preview.clone();
+    detail["persist_analytics"] = json!(false);
     detail["deletion_binding"] = json!(repository_binding);
     let retry = agent.db.get_operation(id)?.is_some();
     upsert_queued_operation(agent, id, "delete", None, "QUEUED", detail, retry)?;

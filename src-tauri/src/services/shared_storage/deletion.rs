@@ -80,7 +80,7 @@ impl SharedStorageManager {
         plan_id: Option<&str>,
     ) -> AppResult<Value> {
         let agent = docker_upload::Agent::connect(context, remote, instance_id).await?;
-        let mut params = docker_upload::deletion_credentials(context).await?;
+        let mut params = docker_upload::deletion_credentials(context, &agent).await?;
         params["target"] = json!("cloud");
         deletion_request(
             context,

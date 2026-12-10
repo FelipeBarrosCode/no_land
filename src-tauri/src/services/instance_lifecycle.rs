@@ -1,8 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     path::Path,
     sync::atomic::Ordering,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -802,18 +803,15 @@ impl InstanceLifecycleService {
         Ok(reservation)
     }
 
-    /// The reservation is held through provider confirmation and local cleanup.
+    /// Keep the reservation through cleanup, but send DELETE before waiting on
+    /// the local session. A stale session must not delay the provider request.
     pub(crate) async fn destroy_instance(
         context: &AppContext,
         action: DestroyActionGuard,
-        expected_provider_key: Option<&str>,
+        expected_provider_key: &str,
+        teardown_after_confirmation: impl Future<Output = ()>,
     ) -> AppResult<()> {
         let instance_id = action.instance_id;
-        let feedback_context = context.clone();
-        let _ = super::feedback::native_task(async move {
-            feedback_context.feedback.checkpoint(false).await;
-        })
-        .await;
 
         let result = async {
             let state = context.load_state().await;
@@ -825,7 +823,7 @@ impl InstanceLifecycleService {
                     .then(|| state.wireguard.config_path.clone()))
                 .unwrap_or_default();
             let api_key = state.credentials.vast_api_key;
-            if expected_provider_key.is_some_and(|expected| expected != api_key) {
+            if expected_provider_key != api_key {
                 return Err(AppError::Cancelled);
             }
             if api_key.trim().is_empty() {
@@ -837,6 +835,8 @@ impl InstanceLifecycleService {
                 api_key.clone(),
             );
             vast.destroy_instance(instance_id).await?;
+            let cleanup_started = Instant::now();
+            teardown_after_confirmation.await;
             let feedback_context = context.clone();
             let _ = super::feedback::native_task(async move {
                 feedback_context.feedback.confirmed_destroy(&feedback_context, instance_id).await;
@@ -885,7 +885,7 @@ impl InstanceLifecycleService {
             }
             drop(provisioning);
 
-            info!(instance_id = instance_id, "Instance destroyed successfully");
+            info!(instance_id, cleanup_ms = cleanup_started.elapsed().as_millis() as u64, "Instance destroyed successfully");
             Ok(())
         }
         .await;

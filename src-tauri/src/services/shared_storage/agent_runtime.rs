@@ -706,6 +706,7 @@ async fn call_agent_raw_unlocked(
     method: &str,
     params: serde_json::Value,
 ) -> AppResult<serde_json::Value> {
+    let params = super::analytics::bind(method, params);
     let request_id = uuid::Uuid::new_v4();
     let request = serde_json::json!({
         "id": request_id.to_string(),

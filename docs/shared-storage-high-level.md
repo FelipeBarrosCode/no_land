@@ -15,6 +15,26 @@ For S3-compatible providers, B2, Google Cloud Storage, and Azure Blob, the desti
 
 Regular rclone operations disable implicit creation for S3-compatible providers, GCS, and Azure. The native B2 backend has no equivalent option; for least privilege after setup, use a bucket-scoped B2 key that cannot create other buckets. This setup is separate from managed FastStore provisioning.
 
+## FastStore staging account
+
+Open **Settings → Cloud Storage → Add provider → FastStore** and choose **Sign in with FastStore**. No Land starts native OAuth in your browser. Finish sign-in, MFA, and desktop consent; No Land then connects and saves the repository profile. If already signed in, choose **Add provider** in the FastStore setup form. The account form appears only while adding FastStore, alongside the same setup flow as other providers. This integration still uses the staging API.
+
+The existing `https://quicksave-api-staging.no-land.net` hostname is a technical deployment identifier; users sign in with a FastStore account, not with a QuickSave or No Land account. Signing in does not create a bucket, activate managed backup storage, change the active storage provider, or send repository keys to FastStore. The OS credential vault holds the rotating refresh token; the WebView receives only the account summary. If refresh fails after the old token was consumed locally, sign in again instead of retrying the old token.
+
+### FastStore repository provider
+
+After repository registration succeeds, FastStore appears in **Connected providers** and in the normal **Upload Games** and **Download Games** provider dropdowns. Adding FastStore retains existing connections and their default selection. The saved state contains the repository and account binding; temporary R2 credentials are obtained for each operation. Multiple providers can stay connected; choose one upload destination or download source for each transfer. The dialogs use the existing encrypted bundles and cloud catalog, with no filename field, Downloads-folder restriction, single-file slot, or 64 MiB game limit.
+
+The staging API supplies short-lived R2 credentials restricted to the account's durable repository prefix. The rental transfers bytes directly to R2. Native account tokens remain on the desktop, which renews credentials for live rental sessions. Cloud deletion retains authenticated previews and explicit confirmation. The existing No Land repository key is retained; another desktop needs that same key to decrypt the catalog and bundles. The backend's independent staging bundle-storage flag and tester allowlist must be enabled; a sandbox purchase alone does not enable this lane. See `quicksave-managed-api/docs/runbooks/staging-repository.md`.
+
+FastStore reuses the existing R2 tuning: 128 MiB multipart cutoff, 32 MiB parts, two concurrent parts per object, and the existing R2 transfer budgets. The older disposable-file endpoints remain separate compatibility utilities and are no longer used by game dialogs.
+
+### Managed FastStore customer-flow rehearsal (not wired into No Land yet)
+
+The target flow is a FastStore subscription verified by the backend, then an explicit managed-storage setup in No Land. The backend provisions one private R2 bucket for the FastStore account on first setup. Another registered desktop signed into the same account must discover that same bucket and repository generation, not submit its own credentials or create another bucket. A new device still needs the user-held recovery code to unlock encrypted backups.
+
+Use the managed API's `docs/runbooks/staging-feature-tests.md` for the staging checklist. The staging repository provider does not exercise this paid managed-envelope provisioning flow. A full pass is a Stripe test payment, first setup on desktop A, a synthetic encrypted backup, and a byte-for-byte restore on desktop B without another bucket being created.
+
 ## Big Picture
 
 ```mermaid

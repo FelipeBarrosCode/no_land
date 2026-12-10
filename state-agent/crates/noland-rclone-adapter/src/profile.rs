@@ -166,14 +166,23 @@ impl TransferProfile {
                 "--drive-upload-cutoff".into(),
                 format_size_mib(options.upload_cutoff)?,
             ],
-            ProviderOptions::S3 => vec![
-                "--s3-upload-cutoff".into(),
-                "64M".into(),
-                "--s3-chunk-size".into(),
-                "16M".into(),
-                "--s3-upload-concurrency".into(),
-                "4".into(),
-            ],
+            ProviderOptions::S3 => {
+                let (cutoff, part_size, part_concurrency) =
+                    if provider == ProviderKind::CloudflareR2 {
+                        // 32 MiB × 2 keeps the same 64 MiB part buffer per object as 16 MiB × 4.
+                        ("128M", "32M", "2")
+                    } else {
+                        ("64M", "16M", "4")
+                    };
+                vec![
+                    "--s3-upload-cutoff".into(),
+                    cutoff.into(),
+                    "--s3-chunk-size".into(),
+                    part_size.into(),
+                    "--s3-upload-concurrency".into(),
+                    part_concurrency.into(),
+                ]
+            }
             ProviderOptions::BackblazeB2 => vec![
                 "--b2-upload-cutoff".into(),
                 "64M".into(),
@@ -364,6 +373,61 @@ mod tests {
                     .unwrap()
                     .rclone_backend_args
                     .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn r2_multipart_defaults_keep_the_transfer_budget() {
+        let profile = TransferProfile::for_provider(ProviderKind::CloudflareR2, "s3").unwrap();
+        assert_eq!(
+            profile.rclone_backend_args,
+            [
+                "--s3-upload-cutoff",
+                "128M",
+                "--s3-chunk-size",
+                "32M",
+                "--s3-upload-concurrency",
+                "2",
+            ]
+        );
+        assert!(profile.rclone_global_args.is_empty());
+        assert_eq!(
+            (profile.upload_concurrency, profile.download_concurrency),
+            (8, 8)
+        );
+
+        let capabilities = ProviderCapabilities::for_provider(ProviderKind::CloudflareR2);
+        assert_eq!(capabilities.max_upload_concurrency, 32);
+        assert_eq!(capabilities.max_download_concurrency, 32);
+        assert_eq!(capabilities.estimated_memory_per_transfer, 128 * MIB);
+    }
+
+    #[test]
+    fn other_s3_providers_keep_the_existing_multipart_defaults() {
+        for provider in [
+            ProviderKind::AmazonS3,
+            ProviderKind::Wasabi,
+            ProviderKind::DigitalOceanSpaces,
+            ProviderKind::GenericS3,
+        ] {
+            let profile = TransferProfile::for_provider(provider, "s3").unwrap();
+            assert_eq!(
+                profile.rclone_backend_args,
+                [
+                    "--s3-upload-cutoff",
+                    "64M",
+                    "--s3-chunk-size",
+                    "16M",
+                    "--s3-upload-concurrency",
+                    "4",
+                ],
+                "{provider:?}"
+            );
+            assert!(profile.rclone_global_args.is_empty());
+            assert_eq!(
+                (profile.upload_concurrency, profile.download_concurrency),
+                (8, 8)
             );
         }
     }

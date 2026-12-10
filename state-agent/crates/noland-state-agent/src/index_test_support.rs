@@ -124,7 +124,10 @@ impl SharedStorageProvider for TestProvider {
                 "fixture metadata transport failure".into(),
             ));
         }
-        if key.as_str() == "catalog/LATEST" {
+        if key.as_str() == "catalog/LATEST"
+            || key.as_str().ends_with("/manifest.enc")
+            || key.as_str().ends_with("/index.enc")
+        {
             if let Some(barrier) = &self.overlap {
                 barrier.wait().await;
             }

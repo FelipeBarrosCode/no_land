@@ -26,6 +26,9 @@ pub struct StreamTransferDiagnostics {
     pub attempt_bytes: u64,
     pub received_bytes: u64,
     pub network_wait_us: u64,
+    /// Time spent waiting for the current attempt's first byte on its input pipe.
+    pub first_payload_wait_us: Option<u64>,
+    pub reused_client: bool,
     pub consumer_us: u64,
     pub process_exit_wait_us: u64,
     pub limiter_wait_us: u64,
@@ -418,6 +421,7 @@ pub(crate) async fn read_attempt(
     let mut peers_observed =
         PeerObservation::new(context, policy.io_pressure, policy.observation_interval);
     let mut slow = SlowPeerTracker::new();
+    let wait_before_attempt = diagnostics.network_wait_us;
     loop {
         peers_observed.begin_read();
         let (read, receive) = observed_wait(
@@ -437,6 +441,13 @@ pub(crate) async fn read_attempt(
             .map_err(|error| StreamReadFailure::Local(error.into()))?;
         if count == 0 {
             return Ok(diagnostics.attempt_bytes);
+        }
+        if diagnostics.attempt_bytes == 0 {
+            diagnostics.first_payload_wait_us = Some(
+                diagnostics
+                    .network_wait_us
+                    .saturating_sub(wait_before_attempt),
+            );
         }
         diagnostics.attempt_bytes = diagnostics.attempt_bytes.saturating_add(count as u64);
         diagnostics.received_bytes = diagnostics.received_bytes.saturating_add(count as u64);

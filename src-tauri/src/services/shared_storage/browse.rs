@@ -392,9 +392,11 @@ async fn load_frozen(
     let remote = resolve_frozen_remote(context, frozen).await?;
     if frozen.docker {
         let params = if let Some(active) = &frozen.active {
+            let mut active = active.clone();
+            super::faststore::authorize(&mut active, true).await?;
             let key = frozen.master.as_ref().expect("cloud key");
             Some(super::agent_handoff::catalog_browse_params(
-                active,
+                &active,
                 &hex::encode(key.0),
             )?)
         } else {
@@ -413,13 +415,14 @@ async fn load_frozen(
     let started = Instant::now();
     let result = match frozen.target {
         BrowseTarget::Cloud => {
-            let active = frozen.active.as_ref().expect("cloud profile");
+            let mut active = frozen.active.as_ref().expect("cloud profile").clone();
+            super::faststore::authorize(&mut active, true).await?;
             let key_hex = BrowseKeyHex(
                 hex::encode(frozen.master.as_ref().expect("cloud key").0.as_slice()).into_bytes(),
             );
             let catalog = SharedStorageManager::browse_agent_catalog(
                 &remote,
-                active,
+                &active,
                 std::str::from_utf8(&key_hex.0).expect("hex encoding"),
             )
             .await;
@@ -572,7 +575,8 @@ async fn load_local_metadata(
 ) -> AppResult<Vec<SharedStorageObjectEntry>> {
     use noland_storage::SharedStorageProvider;
     let started = Instant::now();
-    let active = frozen.active.as_ref().expect("cloud profile");
+    let mut active = frozen.active.as_ref().expect("cloud profile").clone();
+    super::faststore::authorize(&mut active, true).await?;
     let master = frozen.master.as_ref().expect("cloud key");
     let session = mint_ephemeral_session(
         &active.profile.provider,

@@ -47,13 +47,18 @@ impl MetadataReadMetrics {
     }
 }
 
-pub(crate) fn validate_small_read(key: &RemoteKey, limit: u64) -> Result<usize> {
+pub(crate) fn validate_exact_read_key(key: &RemoteKey) -> Result<()> {
     crate::transfer::validate_remote_key(key)?;
     if key.as_str().split('/').any(|part| {
         part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', '\0', '\n', '\r'])
     }) {
-        return Err(StateError::UnsafePath("noncanonical metadata key".into()));
+        return Err(StateError::UnsafePath("noncanonical object key".into()));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_small_read(key: &RemoteKey, limit: u64) -> Result<usize> {
+    validate_exact_read_key(key)?;
     if limit > MAX_SMALL_READ_BYTES {
         return Err(StateError::Invalid(
             "small read limit exceeds metadata bound".into(),

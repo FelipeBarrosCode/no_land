@@ -9,13 +9,14 @@ use crate::models::application_bundle::{
     SharedStorageTestResult, StorageProvider,
 };
 use crate::services::app_context::AppContext;
+use crate::services::quicksave_account::{self, AccountView};
 use crate::services::remote_exec::RemoteExec;
-use crate::services::shared_storage::bucket_access;
 use crate::services::shared_storage::object_storage::StorageCredential;
 use crate::services::shared_storage::provider_profiles::{
     shared_profile_manager, SharedStorageProfileManager,
 };
 use crate::services::shared_storage::shared_storage_manager::SharedStorageManager;
+use crate::services::shared_storage::{bucket_access, faststore};
 use crate::services::vast_api::VastApiClient;
 
 fn get_profile_manager() -> std::sync::Arc<SharedStorageProfileManager> {
@@ -25,9 +26,40 @@ fn get_profile_manager() -> std::sync::Arc<SharedStorageProfileManager> {
 // ─── Commands ──────────────────────────────────────────────
 
 #[tauri::command]
+pub async fn quicksave_staging_connect(
+    app: tauri::AppHandle,
+) -> Result<AccountView, FrontendError> {
+    faststore::require_available()?;
+    Ok(quicksave_account::connect(&app).await?)
+}
+
+#[tauri::command]
+pub async fn quicksave_staging_status() -> Result<Option<AccountView>, FrontendError> {
+    if !faststore::is_available() {
+        return Ok(None);
+    }
+    Ok(quicksave_account::status().await?)
+}
+
+#[tauri::command]
+pub async fn quicksave_staging_disconnect() -> Result<(), FrontendError> {
+    Ok(quicksave_account::disconnect().await?)
+}
+
+#[tauri::command]
+pub async fn connect_faststore_repository(
+    context: State<'_, AppContext>,
+) -> Result<ProfileReference, FrontendError> {
+    Ok(faststore::connect(context.inner()).await?)
+}
+
+#[tauri::command]
 pub async fn list_storage_providers() -> Result<Vec<ProviderDefinition>, FrontendError> {
-    let manager = get_profile_manager();
-    Ok(manager.list_providers())
+    let mut providers = get_profile_manager().list_providers();
+    if !faststore::is_available() {
+        providers.retain(|provider| provider.provider != StorageProvider::FastStore);
+    }
+    Ok(providers)
 }
 
 #[tauri::command]
@@ -323,6 +355,10 @@ fn build_storage_credentials(
     raw_fields: &HashMap<String, String>,
 ) -> Result<StorageCredential, FrontendError> {
     match provider {
+        StorageProvider::FastStore => Err(AppError::InvalidInput(
+            "FastStore must be connected with your FastStore account.".into(),
+        )
+        .into()),
         StorageProvider::BackblazeB2 => Ok(StorageCredential::BackblazeB2 {
             key_id: required_field(raw_fields, "key_id")?.to_string(),
             application_key: required_field(raw_fields, "application_key")?.to_string(),

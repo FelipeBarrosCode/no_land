@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 function compile(source, mocks = {}, globals = {}) {
   const exports = {};
-  const code = ts.transpileModule(source, { compilerOptions: {
+  const code = ts.transpileModule(source.replaceAll('import.meta.env.DEV', 'Boolean(globalThis.__DEV__)').replaceAll('import.meta.env.NOLAND_FASTSTORE_ENABLED', 'Boolean(globalThis.__DEV__)'), { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
   } }).outputText;
   vm.runInNewContext(code, { exports, require: (name) => mocks[name] ?? require(name), ...globals });
@@ -483,7 +483,7 @@ test('Docker export shows unmapped apps and submits only available apps through 
       uploadUnavailableReason: 'Installation paths need mapping' },
   ];
   let index = 0;
-  const states = [false, ['/apps/desktop:game'], {}, null];
+  const states = [false, ['/apps/desktop:game'], false, {}, null];
   const { SharedStorageExportModal } = compile(read('src/features/shared-storage-manager/SharedStorageExportModal.tsx'), {
     react: {
       useState: () => [states[index++], () => {}],
@@ -496,6 +496,8 @@ test('Docker export shows unmapped apps and submits only available apps through 
     '../../components/ui/BlockingLoaderOverlay': { BlockingLoaderOverlay: 'loader' },
     './StorageDeleteAction': { StorageDeleteAction: 'delete-action' },
     './StorageBrowseStatus': { StorageBrowseStatus: 'browse-status' },
+    './StorageTransferProviderSelect': { StorageTransferProviderSelect: 'provider-select' },
+    './StorageAnalyticsOption': { StorageAnalyticsOption: 'analytics-option' },
     './useStorageBrowse': { useStorageBrowse: () => ({
       entries, snapshot: { scope: 'docker', freshness: 'fresh' },
       refreshing: false, preparingHelper: false, error: null, reload() {}, prepareHelper() {},
@@ -524,8 +526,85 @@ test('Docker export shows unmapped apps and submits only available apps through 
     node.props.loadingText === 'storage.games.upload…');
   assert.equal(submit.props.disabled, false);
   await submit.props.onClick();
-  assert.equal(calls[0].length, 1);
+  assert.equal(calls[0].length, 2);
+  assert.equal(calls[0][1], false);
   assert.deepEqual(Array.from(calls[0][0]), ['/apps/desktop:game']);
+});
+
+for (const [component, direction, target] of [
+  ['SharedStorageExportModal', 'upload', 'remote_pc'],
+  ['SharedStorageSyncModal', 'download', 'cloud'],
+]) {
+  test(`Game ${direction} uses normal repository browsing with the shared provider selector`, () => {
+    const browseCalls = [];
+    const { [component]: render } = compile(read(`src/features/shared-storage-manager/${component}.tsx`), {
+      react: {
+        useState: (initial) => [initial, () => {}],
+        useEffect() {},
+        useMemo: (fn) => fn(),
+      },
+      '../../lib/i18n': { translate: (key) => key, translateSource: (text) => text },
+      '../../components/ui/Button': { Button: 'button' },
+      '../../components/ui/ModalFrame': { ModalFrame: 'modal', ModalBody: 'body' },
+      '../../components/ui/BlockingLoaderOverlay': { BlockingLoaderOverlay: 'loader' },
+      './StorageDeleteAction': { StorageDeleteAction: 'delete-action' },
+      './StorageBrowseStatus': { StorageBrowseStatus: 'browse-status' },
+      './StorageTransferProviderSelect': { StorageTransferProviderSelect: 'provider-select' },
+      './StorageAnalyticsOption': { StorageAnalyticsOption: 'analytics-option' },
+      './useStorageBrowse': { useStorageBrowse: (...args) => {
+        browseCalls.push(args);
+        return { entries: [] };
+      } },
+    });
+    const props = { open: true, busy: false, instanceId: 42, onClose() {} };
+    const gameModal = render(props);
+    const body = gameModal.props.children.find((node) => node.type === 'body');
+    const picker = body.props.children.find((node) => node.type === 'provider-select');
+    assert.equal(picker.props.disabled, undefined);
+    assert.equal(gameModal.type, 'modal');
+    assert.deepEqual(browseCalls, [[true, 42, target]]);
+  });
+}
+
+test('database analytics option is available only in development', () => {
+  const source = read('src/features/shared-storage-manager/StorageAnalyticsOption.tsx');
+  const mocks = { '../../lib/i18n': { translateSource: text => text } };
+  for (const dev of [false, true]) {
+    const { StorageAnalyticsOption } = compile(source, mocks, { __DEV__: dev });
+    const selected = [];
+    const tree = StorageAnalyticsOption({ checked: false, disabled: false, onChange: value => selected.push(value) });
+    if (!dev) {
+      assert.equal(tree, null);
+    } else {
+      const checkbox = tree.props.children.find(node => node?.type === 'input');
+      assert.equal(checkbox.props.checked, false);
+      checkbox.props.onChange({ target: { checked: true } });
+      assert.deepEqual(selected, [true]);
+    }
+  }
+});
+
+test('Transfer provider selection activates the actual FastStore repository profile', async () => {
+  const profiles = [
+    { id: 'drive', displayName: 'Drive', providerLabel: 'Google Drive', active: true },
+    { id: 'managed', displayName: 'Games', providerLabel: 'FastStore', active: false },
+  ];
+  const activated = [];
+  const { StorageTransferProviderSelect } = compile(
+    read('src/features/shared-storage-manager/StorageTransferProviderSelect.tsx'), {
+      '../../components/ui/Dropdown': { Dropdown: 'Dropdown', DropdownOption: 'DropdownOption' },
+      '../../lib/i18n': { translateSource: text => text },
+      '../../store/appStore': { useAppStore: select => select({
+        sharedStorageProfiles: profiles,
+        setActiveStorageProfile: async id => activated.push(id),
+      }) },
+    },
+  );
+  const tree = StorageTransferProviderSelect({ disabled: false });
+  const select = tree.props.children.find(node => node?.type === 'Dropdown');
+  assert.equal(select.props.value, 'drive');
+  select.props.onValueChange('managed');
+  assert.deepEqual(activated, ['managed']);
 });
 
 test('Docker provisioning shows allocation and job progress in a dismissible spinner modal', () => {

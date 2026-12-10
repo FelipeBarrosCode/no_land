@@ -41,10 +41,11 @@ pub(crate) async fn check(context: &AppContext, profile_id: &str) -> Result<(), 
         })
         .ok_or("Save an explicit bucket or container before checking access.")?;
     let prefix = listing_prefix(profile.prefix.as_deref())?;
-    let saved = state
+    let mut saved = state
         .shared_storage_credentials
         .profiles
         .get(profile_id)
+        .cloned()
         .ok_or("The saved storage credentials are unavailable. Reconnect the provider.")?;
     let client = Client::builder()
         .https_only(true)
@@ -57,6 +58,21 @@ pub(crate) async fn check(context: &AppContext, profile_id: &str) -> Result<(), 
         .map_err(|_| "Could not start the automatic bucket access check.")?;
 
     tokio::time::timeout(Duration::from_secs(12), async {
+        if *provider == StorageProvider::FastStore {
+            let mut active =
+                super::shared_storage_manager::SharedStorageManager::profile_from_state(
+                    &state,
+                    Some(profile_id),
+                )
+                .map_err(|_| "The FastStore repository profile is unavailable.")?;
+            super::faststore::authorize(&mut active, true)
+                .await
+                .map_err(|_| {
+                    "FastStore authorization failed. Reconnect the account and repository."
+                })?;
+            saved.credentials = active.credentials;
+            saved.provider_fields = active.provider_fields;
+        }
         match (provider, &saved.credentials) {
             (
                 StorageProvider::BackblazeB2,

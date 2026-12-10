@@ -76,6 +76,10 @@ The approved Sunshine snapshot is an `amd64` Debian package, version
 userspace**, not every x86-64 distribution: dependencies include `libc6 >= 2.38`,
 Ubuntu t64 library names, and `libicu74`. Stock Ubuntu 22.04 and 32-bit x86 are not
 supported by these bytes. Rental NVIDIA driver/runtime access is still required.
+Docker provisioning checks the rental's architecture and glibc before uploading these
+components. The common remote agents use the Ubuntu 22.04 (glibc 2.35) build
+for both KVM and Docker. KVM provisioning checks the chosen agent bundle with
+the rental's own loader before replacing installed binaries.
 
 The approved package, relay binary, `SHA256SUMS` and README are tracked under
 `streaming-images/vast-docker/artifacts/linux-x86_64/`. An optional local handoff
