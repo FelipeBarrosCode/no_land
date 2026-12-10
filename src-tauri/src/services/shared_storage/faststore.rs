@@ -82,7 +82,21 @@ struct Credentials {
     expires_at: String,
 }
 
+pub(crate) const fn is_available() -> bool {
+    cfg!(debug_assertions) && tauri::is_dev()
+}
+
+pub(crate) fn require_available() -> AppResult<()> {
+    if !is_available() {
+        return Err(AppError::InvalidInput(
+            "Select a supported storage provider in Settings.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
+    require_available()?;
     let account = quicksave_account::status()
         .await?
         .ok_or_else(|| AppError::State("Sign in to FastStore first.".into()))?;
@@ -156,6 +170,7 @@ pub async fn authorize(active: &mut ActiveSharedStorageProfile, read_only: bool)
     if active.profile.provider != StorageProvider::FastStore {
         return Ok(());
     }
+    require_available()?;
     let field = |name: &str| {
         active.provider_fields.get(name).cloned().ok_or_else(|| {
             AppError::State("Reconnect the FastStore repository in Settings.".into())

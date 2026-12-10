@@ -81,7 +81,7 @@ pub enum RemoteTransferDirection {
 }
 
 fn main_window(window: &WebviewWindow) -> Result<()> {
-    if !cfg!(debug_assertions) || window.label() != "main" {
+    if !super::shared_storage::faststore::is_available() || window.label() != "main" {
         return Err(TransferError::NotAllowed);
     }
     Ok(())

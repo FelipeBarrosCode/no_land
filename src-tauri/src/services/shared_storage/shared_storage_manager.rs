@@ -661,10 +661,8 @@ impl SharedStorageManager {
                 )
             })?;
 
-        if !cfg!(debug_assertions) && provider == StorageProvider::FastStore {
-            return Err(AppError::InvalidInput(
-                "Select a supported storage provider in Settings.".into(),
-            ));
+        if provider == StorageProvider::FastStore {
+            super::faststore::require_available()?;
         }
 
         let profile = SharedStorageProfile {

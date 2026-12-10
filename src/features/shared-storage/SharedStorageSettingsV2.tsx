@@ -427,7 +427,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
       )}
 
       {/* Provider form - static credentials */}
-      {import.meta.env.DEV && selectedProvider?.provider === "fast_store" && (
+      {import.meta.env.NOLAND_FASTSTORE_ENABLED && selectedProvider?.provider === "fast_store" && (
         <QuickSaveAccountCard
           onConnected={() => setSelectedProvider(null)}
           onCancel={() => setSelectedProvider(null)}

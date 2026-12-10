@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 function compile(source, mocks = {}, globals = {}) {
   const exports = {};
-  const code = ts.transpileModule(source.replaceAll('import.meta.env.DEV', 'Boolean(globalThis.__DEV__)'), { compilerOptions: {
+  const code = ts.transpileModule(source.replaceAll('import.meta.env.DEV', 'Boolean(globalThis.__DEV__)').replaceAll('import.meta.env.NOLAND_FASTSTORE_ENABLED', 'Boolean(globalThis.__DEV__)'), { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
   } }).outputText;
   vm.runInNewContext(code, { exports, require: (name) => mocks[name] ?? require(name), ...globals });
