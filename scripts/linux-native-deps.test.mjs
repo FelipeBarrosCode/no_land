@@ -19,7 +19,8 @@ test('native dependencies explicitly resolve the GStreamer/libunwind runner conf
 test('remote microphone agent builds also explicitly select libunwind-dev', () => {
   const workflow = readFileSync('.github/workflows/_build.yml', 'utf8');
   const agentJob = workflow.split('  build-unix:')[0];
-  const install = agentJob.split('\n').find((line) => line.includes('apt-get install'));
+  const install = agentJob.replace(/\\\r?\n[ \t]*/gu, ' ')
+    .match(/^[ \t]+bash scripts\/ci\/install-release-apt-deps\.sh ([^\r\n]+)$/mu);
   assert.ok(install);
-  assert.ok(install.split(' ').includes('libunwind-dev'));
+  assert.ok(install[1].split(/\s+/u).includes('libunwind-dev'));
 });
