@@ -24,9 +24,21 @@ test('package extraction tools are installed in each consuming job before filesy
   const build = job(workflow('_build'), 'build-unix');
   const linuxInstall = step(build, 'Install Linux build and package dependencies');
   assert.match(linuxInstall, /packages=\([\s\S]*?\bsquashfs-tools\b[\s\S]*?\)/u);
-  assert.match(linuxInstall, /apt-get .* install -y "\$\{packages\[@\]\}"/u);
-  assert.match(linuxInstall, /for attempt in 1 2 3; do[\s\S]*?APT::Update::Error-Mode=any update &&/u);
+  assert.match(linuxInstall, /bash scripts\/ci\/install-release-apt-deps\.sh "\$\{packages\[@\]\}"/u);
   assert.ok(build.indexOf('Install Linux build and package dependencies') < build.indexOf('Repair and re-sign portable AppImage metadata'));
+});
+
+test('remote-agent and desktop release jobs refresh APT indexes before retrying', () => {
+  const build = workflow('_build');
+  const agents = step(job(build, 'remote-agents'), 'Install agent build dependencies');
+  const desktop = step(job(build, 'build-unix'), 'Install Linux build and package dependencies');
+  for (const install of [agents, desktop]) {
+    assert.match(install, /bash scripts\/ci\/install-release-apt-deps\.sh/u);
+    assert.match(install, /timeout-minutes: 15/u);
+  }
+  const apt = readFileSync(new URL('./install-release-apt-deps.sh', import.meta.url), 'utf8');
+  assert.match(apt, /for attempt in 1 2 3; do[\s\S]*?APT::Update::Error-Mode=any update &&/u);
+  assert.match(apt, /apt-get .* install -y "\$@"/u);
 });
 
 test('all six platforms have a required, unprivileged no-build regression lane', () => {
