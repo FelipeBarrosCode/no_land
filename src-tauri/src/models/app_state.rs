@@ -1460,20 +1460,25 @@ mod tests {
     }
 
     #[test]
-    fn backup_selection_contains_only_application_selection() {
+    fn backup_selection_defaults_analytics_off_and_ignores_legacy_options() {
         let request: SharedStorageBackupSelectionRequest =
             serde_json::from_str(r#"{"selectedPaths":["/apps/example"]}"#).unwrap();
         assert_eq!(
             serde_json::to_value(request).unwrap(),
-            serde_json::json!({"selectedPaths":["/apps/example"]})
+            serde_json::json!({"selectedPaths":["/apps/example"], "persistAnalytics":false})
         );
         let legacy: SharedStorageBackupSelectionRequest = serde_json::from_value(serde_json::json!({
             "selectedPaths":["/apps/example"], "performanceMode":"balanced", "regenerableCaches":"exclude"
         })).unwrap();
         assert_eq!(
             serde_json::to_value(legacy).unwrap(),
-            serde_json::json!({"selectedPaths":["/apps/example"]})
+            serde_json::json!({"selectedPaths":["/apps/example"], "persistAnalytics":false})
         );
+        let opted_in =
+            serde_json::json!({"selectedPaths":["/apps/example"], "persistAnalytics":true});
+        let request: SharedStorageBackupSelectionRequest =
+            serde_json::from_value(opted_in.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), opted_in);
     }
 
     #[test]
