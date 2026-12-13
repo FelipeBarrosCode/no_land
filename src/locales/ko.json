@@ -1129,7 +1129,7 @@
   "generated.7e04950e0f3e2234": "최소한도 신뢰성 (0.8-1)",
   "generated.72cff20907a9a4f6": "KVM 템플릿 해시",
   "settings.server.dockerTemplateHash": "Docker 템플릿 해시",
-  "settings.server.dockerTemplateHashHint": "Vast의 Linux 데스크톱 컨테이너 템플릿입니다. 설정을 지우려면 비워 두세요. 저장해도 Docker 인스턴스 대여는 활성화되지 않습니다.",
+  "settings.server.dockerTemplateHashHint": "Vast의 Linux 데스크톱 컨테이너 템플릿입니다. Docker 오퍼를 숨기려면 비워 두세요.",
   "settings.server.dockerTemplateHashInvalid": "32자리 16진수 해시를 입력하거나 비워 두세요.",
   "generated.4efbc56987dc1373": "EDID 형태",
   "generated.2ef8a7821645caab": "EDID 새로 고침 빈도 (30~240 Hz)",

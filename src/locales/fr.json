@@ -1129,7 +1129,7 @@
   "generated.7e04950e0f3e2234": "Fiabilité minimale (0,8-1)",
   "generated.72cff20907a9a4f6": "Empreinte du modèle KVM",
   "settings.server.dockerTemplateHash": "Empreinte du modèle Docker",
-  "settings.server.dockerTemplateHashHint": "Modèle Vast de conteneur avec bureau Linux. Laissez le champ vide pour le retirer. L’enregistrement n’active pas la location Docker.",
+  "settings.server.dockerTemplateHashHint": "Modèle Vast de conteneur avec bureau Linux. Laissez le champ vide pour masquer les offres Docker.",
   "settings.server.dockerTemplateHashInvalid": "Saisissez une empreinte hexadécimale de 32 caractères ou laissez le champ vide.",
   "generated.4efbc56987dc1373": "Mode EDID",
   "generated.2ef8a7821645caab": "EDID Taux de rafraîchissement (30-240 Hz)",

@@ -1129,7 +1129,7 @@
   "generated.7e04950e0f3e2234": "Min Affidabilità (0.8-1)",
   "generated.72cff20907a9a4f6": "Hash del modello KVM",
   "settings.server.dockerTemplateHash": "Hash del modello Docker",
-  "settings.server.dockerTemplateHashHint": "Modello Vast per un container con desktop Linux. Lascia il campo vuoto per rimuoverlo. Il salvataggio non abilita i noleggi Docker.",
+  "settings.server.dockerTemplateHashHint": "Modello Vast per un container con desktop Linux. Lascia il campo vuoto per nascondere le offerte Docker.",
   "settings.server.dockerTemplateHashInvalid": "Inserisci un hash esadecimale di 32 caratteri o lascia il campo vuoto.",
   "generated.4efbc56987dc1373": "EDID Modalità",
   "generated.2ef8a7821645caab": "EDID Tasso di aggiornamento (30-240 Hz)",

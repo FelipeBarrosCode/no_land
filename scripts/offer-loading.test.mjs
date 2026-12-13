@@ -7,7 +7,12 @@ import ts from 'typescript';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('Docker offers refresh on opening, timer and focus, but preserve pagination and approved selections', async () => {
+for (const [desktop, url] of [
+  ['development', 'http://localhost:1420'],
+  ['macOS and Linux packages', 'tauri://localhost'],
+  ['Windows packages', 'http://tauri.localhost'],
+  ['Windows packages with HTTPS', 'https://tauri.localhost'],
+]) test(`Docker search and quote work in ${desktop}; refresh preserves pagination and approved selections`, async () => {
   const hooks = [];
   const timeouts = new Map();
   const intervals = new Map();
@@ -15,10 +20,11 @@ test('Docker offers refresh on opening, timer and focus, but preserve pagination
   const calls = [];
   let cursor = 0;
   let timerId = 0;
+  let marketAvailable = true;
   const document = { visibilityState: 'visible',
     addEventListener: (name, fn) => listeners.set(name, fn),
     removeEventListener: (name) => listeners.delete(name) };
-  const window = { location: { protocol: 'http:', hostname: 'localhost' },
+  const window = { location: new URL(url), __TAURI_INTERNALS__: {},
     setTimeout: (fn) => { timeouts.set(++timerId, fn); return timerId; },
     clearTimeout: (id) => timeouts.delete(id),
     setInterval: (fn) => { intervals.set(++timerId, fn); return timerId; },
@@ -40,19 +46,30 @@ test('Docker offers refresh on opening, timer and focus, but preserve pagination
         }
       } },
     '../../lib/i18n': { translate: (key) => key },
-    '../../lib/tauri': { invokeSafe: async (command, payload) => {
+    '@tauri-apps/api/core': { invoke: async (command, payload) => {
       calls.push({ command, payload });
+      if (command === 'quote_docker_test_offer') {
+        return { quoteId: 'approved', storageGb: payload.storageGb };
+      }
+      if (!marketAvailable) return null;
       return { page: payload.page, offers: [], availableCountries: [] };
     } },
   };
-  const exports = {};
-  vm.runInNewContext(ts.transpileModule(read('src/features/servers/useDockerTestOffers.ts'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText, { exports, require: (name) => modules[name], window, document });
+  const compile = (path) => {
+    const exports = {};
+    vm.runInNewContext(ts.transpileModule(read(path), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText, { exports, require: (name) => modules[name], window, document });
+    return exports;
+  };
+  modules['../../lib/tauri'] = compile('src/lib/tauri.ts');
+  const exports = compile('src/features/servers/useDockerTestOffers.ts');
   const preferences = { dockerTemplateHash: 'template', geolocationCountryCode: 'GLOBAL' };
-  const render = (open = true, paused = false) => {
+  const render = (open = true, paused = false, quoteRequest = null) => {
     cursor = 0;
-    return exports.useDockerTestOffers(open, preferences, paused);
+    const offers = exports.useDockerTestOffers(open, preferences, paused);
+    const quote = exports.useDockerStorageQuote(quoteRequest);
+    return { ...offers, quote };
   };
   const flush = async () => {
     for (const [id, fn] of [...timeouts]) { timeouts.delete(id); fn(); }
@@ -60,6 +77,7 @@ test('Docker offers refresh on opening, timer and focus, but preserve pagination
     await Promise.resolve();
   };
   assert.equal(render().loading, true);
+  assert.equal(render().available, true);
   await flush();
   assert.equal(calls[0].payload.refresh, true);
   assert.equal(calls[0].payload.pageSize, 9);
@@ -92,6 +110,19 @@ test('Docker offers refresh on opening, timer and focus, but preserve pagination
   render();
   await flush();
   assert.equal(calls.at(-1).payload.refresh, true, 'reopening must not silently reuse the old snapshot');
+  const request = { marketId: 'market', candidateKey: 'candidate', storageGb: 150 };
+  assert.equal(render(true, true, request).quote.loading, true);
+  await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), { command: 'quote_docker_test_offer', payload: request });
+  assert.equal(render(true, true, request).quote.quote?.quoteId, 'approved');
+  marketAvailable = false;
+  render().refresh();
+  render();
+  await flush();
+  assert.equal(render().market, null);
+  assert.equal(render().available, true, 'an empty response must not hide the market switch');
+  delete window.__TAURI_INTERNALS__;
+  assert.equal(render().available, false, 'an ordinary browser cannot call the native marketplace');
 });
 
 test('Docker verifies precompiled artifacts before remote setup and never calls the Sunshine builder', () => {

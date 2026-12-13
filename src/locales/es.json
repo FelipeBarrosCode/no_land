@@ -1129,7 +1129,7 @@
   "generated.7e04950e0f3e2234": "Fiabilidad mínima (0,8-1)",
   "generated.72cff20907a9a4f6": "Hash de la plantilla KVM",
   "settings.server.dockerTemplateHash": "Hash de la plantilla Docker",
-  "settings.server.dockerTemplateHashHint": "Plantilla de Vast para un contenedor con escritorio Linux. Deja el campo vacío para quitarla. Guardarlo no habilita los alquileres Docker.",
+  "settings.server.dockerTemplateHashHint": "Plantilla de Vast para un contenedor con escritorio Linux. Deja el campo vacío para ocultar las ofertas de Docker.",
   "settings.server.dockerTemplateHashInvalid": "Introduce un hash hexadecimal de 32 caracteres o deja el campo vacío.",
   "generated.4efbc56987dc1373": "EDID Modo",
   "generated.2ef8a7821645caab": "EDID Tasa de refrescos (30–240 Hz)",

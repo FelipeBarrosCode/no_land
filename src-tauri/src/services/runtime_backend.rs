@@ -6,12 +6,14 @@ use crate::{
 
 use super::{app_context::AppContext, vast_api::VastApiClient};
 
+pub(crate) const DOCKER_PROVISIONING_AVAILABLE: bool = cfg!(debug_assertions);
+
 pub(crate) fn require_docker_test_build() -> AppResult<()> {
-    if cfg!(debug_assertions) {
+    if DOCKER_PROVISIONING_AVAILABLE {
         Ok(())
     } else {
         Err(AppError::InvalidInput(
-            "Docker test rentals are only available in development builds.".into(),
+            "This Docker operation is only available in development builds.".into(),
         ))
     }
 }
@@ -20,7 +22,7 @@ pub fn require_new_rental(backend: ExecutionBackend) -> AppResult<()> {
     match backend {
         ExecutionBackend::Kvm => Ok(()),
         ExecutionBackend::Docker => Err(AppError::InvalidInput(
-            "Docker cannot use the normal rental and Play flow. In a development build, use Rent for testing in the Docker offers list.".into(),
+            "Docker cannot use the normal rental and Play flow. Use the Docker offers list to request a test rental.".into(),
         )),
     }
 }

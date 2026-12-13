@@ -1131,7 +1131,7 @@
   "generated.7e04950e0f3e2234": "Min Reliability (0.8-1)",
   "generated.72cff20907a9a4f6": "KVM template hash",
   "settings.server.dockerTemplateHash": "Docker template hash",
-  "settings.server.dockerTemplateHashHint": "Vast Linux desktop container template. Leave blank to unset it. Saving this does not enable Docker rentals.",
+  "settings.server.dockerTemplateHashHint": "Vast Linux desktop container template. Leave blank to hide Docker offers.",
   "settings.server.dockerTemplateHashInvalid": "Enter a 32-character hexadecimal Docker template hash, or leave it blank.",
   "generated.4efbc56987dc1373": "EDID Mode",
   "generated.2ef8a7821645caab": "EDID Refresh Rate (30–240 Hz)",

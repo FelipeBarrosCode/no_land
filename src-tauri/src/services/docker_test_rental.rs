@@ -22,7 +22,6 @@ use super::{
     instance_lifecycle::InstanceLifecycleService,
     offer_selector::OfferSelector,
     provider_creation::{provider_key_fingerprint, ProviderCreationService},
-    runtime_backend::require_docker_test_build,
     ssh_keys::SshKeyService,
     vast_api::{
         DockerTemplate, OfferSearchCoverage, VastApiClient, DOCKER_MARKET_LIMIT,
@@ -58,6 +57,7 @@ pub(crate) struct TestOffers {
     total_offers: usize,
     has_next_page: bool,
     available_countries: Vec<OfferCountryAvailability>,
+    provisioning_available: bool,
 }
 
 #[derive(Serialize)]
@@ -118,6 +118,7 @@ impl MarketSnapshot {
         let start = (page - 1) * page_size;
         let end = (start + page_size).min(total_offers);
         TestOffers {
+            provisioning_available: super::runtime_backend::DOCKER_PROVISIONING_AVAILABLE,
             market_id,
             template_hash: self.template.hash.clone(),
             launch_mode: self.template.launch_mode.clone(),
@@ -249,9 +250,6 @@ pub(crate) async fn search(
     page_size: usize,
     refresh: bool,
 ) -> AppResult<Option<TestOffers>> {
-    if !cfg!(debug_assertions) {
-        return Ok(None);
-    }
     let (market, key, location) = {
         let state = context.state.read().await;
         if state
@@ -356,7 +354,6 @@ pub(crate) async fn quote_offer(
     candidate_key: &str,
     storage_gb: u32,
 ) -> AppResult<RentalQuote> {
-    require_docker_test_build()?;
     let (market, key) = {
         let state = context.state.read().await;
         let cache = context.docker_test_cache.lock();
@@ -523,7 +520,6 @@ pub(crate) async fn rent(
     quote_id: Uuid,
     candidate_key: &str,
 ) -> AppResult<String> {
-    require_docker_test_build()?;
     // Use the existing orchestration lock so an allocation cannot race a KVM rental,
     // an instance action, or another test confirmation. Do not queue paid requests.
     let guard = context
