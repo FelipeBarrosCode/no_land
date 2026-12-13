@@ -588,17 +588,27 @@ mod tests {
         assert!(backend.0.lock().unwrap().is_empty());
     }
 
+    // BE-S03-F002-T001 — protected onboarding secrets and completion survive a fresh wrapper.
     #[tokio::test]
     async fn persists_no_plaintext_secrets_and_hydrates_them_on_load() {
-        let state_path = path("round-trip");
+        let root = tempfile::tempdir().unwrap();
+        let state_path = root.path().join("state.json");
         let backend = Arc::new(MemorySecrets::default());
         let inner: Arc<dyn StateStore> = Arc::new(JsonStateStore::new(state_path.clone(), 4));
-        let store = KeychainBackedStateStore::with_backend(inner, backend);
-        let expected = populated_state();
+        let mut expected = populated_state();
+        expected.onboarding_completed = true;
+        expected.credentials.app_username = "synthetic-onboarding-user".into();
+        expected.credentials.app_password = "synthetic-onboarding-password".into();
+        expected.credentials.vast_api_key = "synthetic-onboarding-vast-key".into();
+        expected.ssh.ssh_password = "synthetic-onboarding-ssh-password".into();
+        let store = KeychainBackedStateStore::with_backend(inner.clone(), backend.clone());
 
         store.save_state(&expected).await.unwrap();
         let json = std::fs::read_to_string(&state_path).unwrap();
         for forbidden in [
+            "synthetic-onboarding-password",
+            "synthetic-onboarding-vast-key",
+            "synthetic-onboarding-ssh-password",
             "app-password",
             "vast-key",
             "twitch-secret",
@@ -615,7 +625,14 @@ mod tests {
             assert!(!json.contains(forbidden), "state JSON leaked {forbidden}");
         }
 
-        let loaded = store.load_state().await.unwrap();
+        drop(store);
+        let restarted = KeychainBackedStateStore::with_backend(inner, backend);
+        let loaded = restarted.load_state().await.unwrap();
+        assert!(loaded.onboarding_completed);
+        assert_eq!(
+            loaded.credentials.app_username,
+            expected.credentials.app_username
+        );
         assert_eq!(
             loaded.credentials.app_password,
             expected.credentials.app_password
@@ -639,22 +656,59 @@ mod tests {
         );
     }
 
+    // BE-S03-F002-T002 — legacy onboarding credentials migrate without losing completion.
     #[tokio::test]
     async fn migrates_legacy_plaintext_then_scrubs_the_json() {
-        let state_path = path("migration");
-        let legacy = populated_state();
+        let root = tempfile::tempdir().unwrap();
+        let state_path = root.path().join("state.json");
+        let mut legacy = populated_state();
+        legacy.onboarding_completed = true;
+        legacy.credentials.app_username = "synthetic-legacy-user".into();
+        legacy.credentials.app_password = "synthetic-legacy-password".into();
+        legacy.credentials.vast_api_key = "synthetic-legacy-vast-key".into();
+        legacy.ssh.ssh_password = "synthetic-legacy-ssh-password".into();
         std::fs::write(&state_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
         let backend = Arc::new(MemorySecrets::default());
         let inner: Arc<dyn StateStore> = Arc::new(JsonStateStore::new(state_path.clone(), 4));
-        let store = KeychainBackedStateStore::with_backend(inner, backend);
+        let store = KeychainBackedStateStore::with_backend(inner.clone(), backend.clone());
 
         let loaded = store.load_state().await.unwrap();
-        assert_eq!(loaded.credentials.vast_api_key, "vast-key");
-        assert_eq!(loaded.ssh.ssh_password, "ssh-password");
+        assert!(loaded.onboarding_completed);
+        assert_eq!(loaded.credentials.app_username, "synthetic-legacy-user");
+        assert_eq!(loaded.credentials.app_password, "synthetic-legacy-password");
+        assert_eq!(loaded.credentials.vast_api_key, "synthetic-legacy-vast-key");
+        assert_eq!(loaded.ssh.ssh_password, "synthetic-legacy-ssh-password");
+        let json = std::fs::read_to_string(&state_path).unwrap();
+        for forbidden in [
+            "synthetic-legacy-password",
+            "synthetic-legacy-vast-key",
+            "synthetic-legacy-ssh-password",
+            "storage-password",
+            "private-key",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "migrated JSON leaked {forbidden}"
+            );
+        }
+
+        drop(store);
+        let restarted = KeychainBackedStateStore::with_backend(inner, backend);
+        let reloaded = restarted.load_state().await.unwrap();
+        assert!(reloaded.onboarding_completed);
+        assert_eq!(reloaded.credentials.app_username, "synthetic-legacy-user");
+        assert_eq!(
+            reloaded.credentials.app_password,
+            "synthetic-legacy-password"
+        );
+        assert_eq!(
+            reloaded.credentials.vast_api_key,
+            "synthetic-legacy-vast-key"
+        );
+        assert_eq!(reloaded.ssh.ssh_password, "synthetic-legacy-ssh-password");
         let json = std::fs::read_to_string(state_path).unwrap();
-        assert!(!json.contains("vast-key"));
-        assert!(!json.contains("storage-password"));
-        assert!(!json.contains("private-key"));
+        assert!(!json.contains("synthetic-legacy-vast-key"));
+        assert!(!json.contains("synthetic-legacy-password"));
     }
 
     #[tokio::test]

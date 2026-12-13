@@ -401,12 +401,506 @@ fn unix_time_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_token;
+    use std::{
+        net::SocketAddr,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex as StdMutex},
+        time::Duration,
+    };
+
+    use chrono::Utc;
+    use futures_util::{SinkExt, StreamExt};
+    use noland_network_contracts::{
+        control::{
+            auth_hello_mac, verify_auth_ok_mac, AuthHello, AuthOk, RpcRequest, RpcResponse,
+            CONTROL_SUBPROTOCOL,
+        },
+        errors::NetworkErrorCode,
+        CONTROL_PROTOCOL_VERSION,
+    };
+    use serde::de::DeserializeOwned;
+    use serde_json::{json, Value};
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+        time::timeout,
+    };
+    use tokio_tungstenite::{
+        client_async,
+        tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+        WebSocketStream,
+    };
+    use uuid::Uuid;
+
+    use crate::{
+        link_profile::LinkController, remote_control::RemoteControl, shared_state,
+        turn_manager::TurnManager,
+    };
+
+    use super::{decode_token, handle_connection, ClassifierThresholds};
+
+    const TEST_SECRET: [u8; 32] = [0x7b; 32];
+    const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+    struct MemoryLinkController {
+        mtu: StdMutex<u16>,
+    }
+
+    impl MemoryLinkController {
+        fn new(mtu: u16) -> Self {
+            Self {
+                mtu: StdMutex::new(mtu),
+            }
+        }
+    }
+
+    impl LinkController for MemoryLinkController {
+        fn get_mtu(&self, _interface_name: &str) -> anyhow::Result<u16> {
+            Ok(*self.mtu.lock().unwrap())
+        }
+
+        fn set_mtu(&self, _interface_name: &str, mtu: u16) -> anyhow::Result<()> {
+            *self.mtu.lock().unwrap() = mtu;
+            Ok(())
+        }
+    }
+
+    fn test_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("noland-ws-control-{label}-{}", Uuid::new_v4()))
+    }
+
+    fn test_manager(root: &Path, shared: crate::SharedState) -> Arc<TurnManager> {
+        TurnManager::new_with_test_link_controller(
+            "42".into(),
+            "test".into(),
+            root.join("network-state.json"),
+            "127.0.0.1:51820".parse().unwrap(),
+            shared,
+            "wg0".into(),
+            Arc::new(MemoryLinkController::new(1280)),
+        )
+        .unwrap()
+    }
+
+    async fn serve_one(
+        remote_control: Option<Arc<RemoteControl>>,
+        shared: crate::SharedState,
+    ) -> (SocketAddr, JoinHandle<anyhow::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            handle_connection(
+                stream,
+                shared,
+                Arc::new(ClassifierThresholds::default()),
+                remote_control,
+            )
+            .await
+        });
+        (address, task)
+    }
+
+    async fn connect(
+        address: SocketAddr,
+        request_control_subprotocol: bool,
+    ) -> (
+        WebSocketStream<TcpStream>,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ) {
+        let mut request = format!("ws://{address}/").into_client_request().unwrap();
+        if request_control_subprotocol {
+            request.headers_mut().insert(
+                "sec-websocket-protocol",
+                HeaderValue::from_static(CONTROL_SUBPROTOCOL),
+            );
+        }
+        let stream = TcpStream::connect(address).await.unwrap();
+        timeout(IO_TIMEOUT, client_async(request, stream))
+            .await
+            .expect("WebSocket client handshake timed out")
+            .expect("WebSocket client handshake failed")
+    }
+
+    async fn read_json<S, T>(socket: &mut WebSocketStream<S>) -> T
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        T: DeserializeOwned,
+    {
+        let message = timeout(IO_TIMEOUT, socket.next())
+            .await
+            .expect("WebSocket response timed out")
+            .expect("WebSocket closed before response")
+            .expect("WebSocket frame failed");
+        match message {
+            Message::Text(text) => serde_json::from_str(text.as_ref()).unwrap(),
+            other => panic!("expected a text response, got {other:?}"),
+        }
+    }
+
+    async fn open_control(
+        label: &str,
+    ) -> (
+        WebSocketStream<TcpStream>,
+        AuthOk,
+        JoinHandle<anyhow::Result<()>>,
+        Arc<TurnManager>,
+        crate::SharedState,
+        PathBuf,
+    ) {
+        let root = test_root(label);
+        let shared = shared_state(4, 20);
+        let manager = test_manager(&root, shared.clone());
+        let remote_control = RemoteControl::new("42".into(), TEST_SECRET, manager.clone());
+        let (address, server) = serve_one(Some(remote_control), shared.clone()).await;
+        let (mut socket, response) = connect(address, true).await;
+        assert_eq!(
+            response
+                .headers()
+                .get("sec-websocket-protocol")
+                .and_then(|value| value.to_str().ok()),
+            Some(CONTROL_SUBPROTOCOL),
+            "the privileged protocol is selected only for a configured control service",
+        );
+
+        let client_nonce = "5a".repeat(32);
+        let timestamp = Utc::now().to_rfc3339();
+        let hello = AuthHello {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            instance_id: "42".into(),
+            client_nonce: client_nonce.clone(),
+            timestamp: timestamp.clone(),
+            mac: auth_hello_mac(
+                &TEST_SECRET,
+                CONTROL_PROTOCOL_VERSION,
+                "42",
+                &client_nonce,
+                &timestamp,
+            ),
+        };
+        timeout(
+            IO_TIMEOUT,
+            socket.send(Message::Text(serde_json::to_string(&hello).unwrap())),
+        )
+        .await
+        .expect("sending AuthHello timed out")
+        .expect("sending AuthHello failed");
+        let auth_ok: AuthOk = read_json(&mut socket).await;
+        assert_eq!(auth_ok.protocol_version, CONTROL_PROTOCOL_VERSION);
+        assert_eq!(auth_ok.next_sequence, 1);
+        assert!(
+            verify_auth_ok_mac(&TEST_SECRET, &client_nonce, &auth_ok),
+            "AuthOk must authenticate the session and next sequence",
+        );
+        (socket, auth_ok, server, manager, shared, root)
+    }
+
+    fn rpc_request(
+        control_session_id: Uuid,
+        sequence: u64,
+        method: &str,
+        expected_host_revision: Option<u64>,
+        params: Value,
+    ) -> RpcRequest {
+        RpcRequest {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            control_session_id,
+            request_id: Uuid::new_v4(),
+            sequence,
+            method: method.into(),
+            expected_host_revision,
+            params,
+        }
+    }
+
+    async fn send_rpc(socket: &mut WebSocketStream<TcpStream>, request: &RpcRequest) {
+        timeout(
+            IO_TIMEOUT,
+            socket.send(Message::Text(serde_json::to_string(request).unwrap())),
+        )
+        .await
+        .expect("sending control RPC timed out")
+        .expect("sending control RPC failed");
+    }
+
+    async fn close_control(
+        socket: WebSocketStream<TcpStream>,
+        server: JoinHandle<anyhow::Result<()>>,
+        root: &Path,
+    ) {
+        drop(socket);
+        if !server.is_finished() {
+            server.abort();
+        }
+        let _ = timeout(IO_TIMEOUT, server)
+            .await
+            .expect("local WebSocket server task did not stop");
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn token_requires_exact_hex_length_and_accepts_uppercase() {
         assert_eq!(decode_token(&"AA".repeat(32)), Some([0xaa; 32]));
         assert!(decode_token(&"aa".repeat(31)).is_none());
         assert!(decode_token(&"gg".repeat(32)).is_none());
+    }
+
+    #[tokio::test]
+    async fn authenticated_control_enforces_rpc_identity_revision_size_and_sequence() {
+        // V01: a valid RPC is correlated to its request, session, sequence and host revision.
+        let (mut socket, auth, server, manager, _shared, root) = open_control("valid").await;
+        let first = rpc_request(
+            auth.control_session_id,
+            1,
+            "get_link_state",
+            None,
+            json!({}),
+        );
+        let first_id = first.request_id;
+        send_rpc(&mut socket, &first).await;
+        let response: RpcResponse = read_json(&mut socket).await;
+        assert_eq!(response.protocol_version, CONTROL_PROTOCOL_VERSION);
+        assert_eq!(response.control_session_id, auth.control_session_id);
+        assert_eq!(response.request_id, first_id);
+        assert_eq!(response.sequence, 1);
+        assert_eq!(response.host_revision, manager.host_revision().await);
+        assert!(response.error.is_none());
+        assert_eq!(
+            response.result.as_ref().unwrap()["observedMtu"],
+            1280,
+            "V01 returns the synthetic memory link state",
+        );
+        // V06: the matching success consumes sequence 1 and the next request uses sequence 2.
+        let second = rpc_request(
+            auth.control_session_id,
+            2,
+            "get_capabilities",
+            None,
+            json!({}),
+        );
+        let second_id = second.request_id;
+        send_rpc(&mut socket, &second).await;
+        let response: RpcResponse = read_json(&mut socket).await;
+        assert_eq!(response.request_id, second_id);
+        assert_eq!(response.control_session_id, auth.control_session_id);
+        assert_eq!(response.sequence, 2);
+        assert!(response.error.is_none());
+        close_control(socket, server, &root).await;
+
+        // V02: a request bound to a different session is rejected and echoed exactly.
+        let (mut socket, auth, server, _manager, _shared, root) = open_control("session").await;
+        let mut wrong_session = rpc_request(
+            auth.control_session_id,
+            1,
+            "get_link_state",
+            None,
+            json!({}),
+        );
+        wrong_session.control_session_id = Uuid::new_v4();
+        let expected = wrong_session.clone();
+        send_rpc(&mut socket, &wrong_session).await;
+        let response: RpcResponse = read_json(&mut socket).await;
+        assert_eq!(response.request_id, expected.request_id);
+        assert_eq!(response.control_session_id, expected.control_session_id);
+        assert_eq!(response.sequence, expected.sequence);
+        assert_eq!(
+            response.error.unwrap().code,
+            NetworkErrorCode::Unauthorized,
+            "V02 rejects a wrong session",
+        );
+        close_control(socket, server, &root).await;
+
+        // V03: an out-of-order sequence is rejected before method dispatch.
+        let (mut socket, auth, server, _manager, _shared, root) = open_control("sequence").await;
+        let stale_sequence = rpc_request(
+            auth.control_session_id,
+            2,
+            "get_link_state",
+            None,
+            json!({}),
+        );
+        send_rpc(&mut socket, &stale_sequence).await;
+        let response: RpcResponse = read_json(&mut socket).await;
+        assert_eq!(response.request_id, stale_sequence.request_id);
+        assert_eq!(response.sequence, stale_sequence.sequence);
+        assert_eq!(
+            response.error.unwrap().code,
+            NetworkErrorCode::ReplayedRequest,
+            "V03 rejects a stale or skipped sequence",
+        );
+        close_control(socket, server, &root).await;
+
+        // V04: unsupported request versions are rejected before method dispatch.
+        let (mut socket, auth, server, _manager, _shared, root) = open_control("protocol").await;
+        let mut unsupported = rpc_request(
+            auth.control_session_id,
+            1,
+            "get_link_state",
+            None,
+            json!({}),
+        );
+        unsupported.protocol_version = CONTROL_PROTOCOL_VERSION.saturating_add(1);
+        send_rpc(&mut socket, &unsupported).await;
+        let response: RpcResponse = read_json(&mut socket).await;
+        assert_eq!(response.request_id, unsupported.request_id);
+        assert_eq!(
+            response.error.unwrap().code,
+            NetworkErrorCode::UnsupportedProtocolVersion,
+            "V04 rejects an unsupported version",
+        );
+        close_control(socket, server, &root).await;
+
+        // V05: a stale host revision cannot install a probe session; its rejection
+        // is retryable and consumes sequence 1, so sequence 2 remains usable.
+        let (mut socket, auth, server, manager, shared, root) = open_control("revision").await;
+        let probe_session_id = Uuid::new_v4();
+        let stale_revision = rpc_request(
+            auth.control_session_id,
+            1,
+            "install_probe_session",
+            Some(manager.host_revision().await.saturating_add(1)),
+            json!({
+                "probeSessionId": probe_session_id,
+                "token": "ab".repeat(32),
+                "expiresAt": (Utc::now() + chrono::Duration::minutes(2)).to_rfc3339(),
+                "maxPacketsPerSecond": 20,
+                "allowedPaths": ["direct"],
+            }),
+        );
+        send_rpc(&mut socket, &stale_revision).await;
+        let response: RpcResponse = read_json(&mut socket).await;
+        let stale_error = response.error.unwrap();
+        assert_eq!(stale_error.code, NetworkErrorCode::StaleRevision);
+        assert!(stale_error.retryable);
+        assert!(
+            shared.lock().await.get_mut(&probe_session_id).is_none(),
+            "V05 must reject before probe session dispatch",
+        );
+        let next = rpc_request(
+            auth.control_session_id,
+            2,
+            "get_link_state",
+            None,
+            json!({}),
+        );
+        send_rpc(&mut socket, &next).await;
+        let response: RpcResponse = read_json(&mut socket).await;
+        assert_eq!(response.request_id, next.request_id);
+        assert_eq!(response.sequence, 2);
+        assert!(response.error.is_none());
+        close_control(socket, server, &root).await;
+
+        // V07: oversized text frames receive InvalidRequest and terminate the RPC loop.
+        let (mut socket, auth, server, _manager, _shared, root) = open_control("oversize").await;
+        timeout(
+            IO_TIMEOUT,
+            socket.send(Message::Text("x".repeat(64 * 1024 + 1))),
+        )
+        .await
+        .expect("sending oversized frame timed out")
+        .expect("sending oversized frame failed");
+        let response: RpcResponse = read_json(&mut socket).await;
+        assert_eq!(response.control_session_id, auth.control_session_id);
+        assert_eq!(response.request_id, Uuid::nil());
+        assert_eq!(response.sequence, 1);
+        assert_eq!(
+            response.error.unwrap().code,
+            NetworkErrorCode::InvalidRequest,
+            "V07 rejects frames larger than 64 KiB",
+        );
+        close_control(socket, server, &root).await;
+    }
+
+    async fn telemetry_handshake() -> (
+        WebSocketStream<TcpStream>,
+        JoinHandle<anyhow::Result<()>>,
+        crate::SharedState,
+        Uuid,
+    ) {
+        let shared = shared_state(4, 20);
+        let (address, server) = serve_one(None, shared.clone()).await;
+        let (mut socket, response) = connect(address, false).await;
+        assert!(
+            response.headers().get("sec-websocket-protocol").is_none(),
+            "the privileged subprotocol must not be negotiated without a host secret",
+        );
+        let session_id = Uuid::new_v4();
+        let auth = json!({
+            "type": "auth",
+            "sessionId": session_id,
+            "token": "cd".repeat(32),
+        });
+        socket.send(Message::Text(auth.to_string())).await.unwrap();
+        let stats: Value = read_json(&mut socket).await;
+        assert_eq!(stats["type"], "stats_update");
+        assert_eq!(stats["sessionId"], session_id.to_string());
+        (socket, server, shared, session_id)
+    }
+
+    async fn raw_handshake_offering_control(address: SocketAddr) -> (TcpStream, String) {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {address}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: {CONTROL_SUBPROTOCOL}\r\n\
+             \r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        timeout(IO_TIMEOUT, async {
+            let mut buffer = [0; 1024];
+            while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+                let received = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(received, 0, "server closed before the handshake response");
+                response.extend_from_slice(&buffer[..received]);
+            }
+        })
+        .await
+        .expect("raw WebSocket handshake timed out");
+        (
+            stream,
+            String::from_utf8(response).expect("HTTP response is valid UTF-8"),
+        )
+    }
+
+    #[tokio::test]
+    async fn control_subprotocol_is_not_negotiated_without_a_host_secret() {
+        // T004 covers the ordinary telemetry handshake without the privileged
+        // subprotocol, then a raw client offer that the no-secret server declines.
+        let (socket, server, shared, session_id) = telemetry_handshake().await;
+        let mut registered = shared.lock().await;
+        assert!(
+            registered.get_mut(&session_id).is_some(),
+            "ordinary telemetry auth works without the privileged subprotocol",
+        );
+        drop(registered);
+        drop(socket);
+        server.abort();
+        let _ = timeout(IO_TIMEOUT, server)
+            .await
+            .expect("telemetry WebSocket task did not stop");
+
+        let shared = shared_state(4, 20);
+        let (address, server) = serve_one(None, shared).await;
+        let (stream, response) = raw_handshake_offering_control(address).await;
+        let response_lower = response.to_ascii_lowercase();
+        assert!(
+            response_lower.starts_with("http/1.1 101 switching protocols\r\n"),
+            "the no-secret server completes the ordinary WebSocket upgrade",
+        );
+        assert!(
+            !response_lower.contains("sec-websocket-protocol:"),
+            "the privileged subprotocol is declined without a host secret",
+        );
+        drop(stream);
+        server.abort();
+        let _ = timeout(IO_TIMEOUT, server)
+            .await
+            .expect("no-secret WebSocket task did not stop");
     }
 }

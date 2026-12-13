@@ -635,8 +635,153 @@ pub(crate) async fn rent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{models::vast::VastOffer, services::app_config::AppConfig};
+    use crate::{
+        models::vast::VastOffer,
+        services::{
+            app_config::AppConfig, app_context::AppContext,
+            instance_lifecycle::InstanceLifecycleService, state_store::JsonStateStore,
+        },
+    };
     use serde_json::json;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        task::JoinHandle,
+    };
+
+    const SYNTHETIC_KEY: &str = "synthetic-docker-account";
+    const QUOTE_CANDIDATE: &str = "vast:docker:91:on-demand";
+
+    struct RequestRecorder {
+        base_url: String,
+        requests: Arc<StdMutex<Vec<(String, String)>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl RequestRecorder {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let recorded = requests.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut bytes = Vec::new();
+                    loop {
+                        if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                            break;
+                        }
+                        let mut chunk = [0; 4096];
+                        let Ok(count) = stream.read(&mut chunk).await else {
+                            break;
+                        };
+                        if count == 0 {
+                            break;
+                        }
+                        bytes.extend_from_slice(&chunk[..count]);
+                    }
+                    if let Some(line) = String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .next()
+                        .map(str::to_owned)
+                    {
+                        let mut parts = line.split_whitespace();
+                        if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push((method.to_owned(), path.to_owned()));
+                        }
+                    }
+                    let body = r#"{"error":"test recorder refuses provider operations"}"#;
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body,
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+            Self {
+                base_url,
+                requests,
+                task,
+            }
+        }
+
+        fn requests(&self) -> Vec<(String, String)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for RequestRecorder {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    struct RentalFixture {
+        _root: TempDir,
+        context: AppContext,
+        provider: RequestRecorder,
+    }
+
+    async fn rental_fixture() -> RentalFixture {
+        let root = tempfile::tempdir().unwrap();
+        let app_data = root.path().join("app-data");
+        std::fs::create_dir_all(&app_data).unwrap();
+        let provider = RequestRecorder::start().await;
+        let config = AppConfig {
+            vast_base_url: provider.base_url.clone(),
+            ..AppConfig::default()
+        };
+        let store = Arc::new(JsonStateStore::new(
+            app_data.join("state.json"),
+            config.state_schema_version,
+        ));
+        let mut state = PersistedAppState::default();
+        state.credentials.vast_api_key = SYNTHETIC_KEY.into();
+        let mut context = AppContext::new(config, store, state);
+        context.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        RentalFixture {
+            _root: root,
+            context,
+            provider,
+        }
+    }
+
+    async fn seed_quote(context: &AppContext, expired: bool) -> Uuid {
+        let state = context.load_state().await;
+        let mut quote = approval(&state, 175);
+        if expired {
+            quote.observed_at -= QUOTE_TTL;
+        }
+        let id = quote.id;
+        context.docker_test_cache.lock().quotes.push_back(quote);
+        id
+    }
+
+    async fn assert_no_rental_side_effects(fixture: &RentalFixture, variant: &str) {
+        assert!(
+            fixture.provider.requests().is_empty(),
+            "BE-S02-F002-{variant}: rejected approval causes no local provider requests"
+        );
+        assert_eq!(
+            fixture.context.load_state().await.pending_provider_creation,
+            None,
+            "BE-S02-F002-{variant}: pending provider-create state is unchanged"
+        );
+        assert!(
+            !fixture._root.path().join("app-data/keys").exists(),
+            "BE-S02-F002-{variant}: rejection happens before SSH key setup"
+        );
+    }
 
     fn candidate(id: u64, machine: u64, price: f64) -> OfferCandidate {
         let vast = VastOffer::from_value(&json!({
@@ -870,6 +1015,141 @@ mod tests {
         offer.available_storage_gb = 12_000;
         assert!(price(offer.clone(), &preferences, 10_000).is_some());
         assert!(price(offer, &preferences, 10_001).is_none());
+    }
+
+    // BE-S02-F002-T003 — stale/replayed quote failures stop before key setup or provider I/O.
+    #[tokio::test]
+    async fn be_s02_f002_t003_rejects_stale_or_replayed_quotes_before_provider_creation() {
+        for (variant, scenario) in [
+            ("V01", "expired"),
+            ("V02", "replayed"),
+            ("V03", "wrong-candidate"),
+            ("V04", "changed-account"),
+            ("V05", "changed-preference"),
+        ] {
+            let fixture = rental_fixture().await;
+            let quote_id = seed_quote(&fixture.context, scenario == "expired").await;
+            if scenario == "replayed" {
+                let state = fixture.context.load_state().await;
+                fixture
+                    .context
+                    .docker_test_cache
+                    .lock()
+                    .take_quote(&state, quote_id, QUOTE_CANDIDATE)
+                    .expect("the first consumption represents the prior rent");
+            }
+            if scenario == "changed-account" {
+                fixture
+                    .context
+                    .update_state(|state| {
+                        state.credentials.vast_api_key = "other-synthetic-account".into();
+                    })
+                    .await
+                    .unwrap();
+            }
+            if scenario == "changed-preference" {
+                fixture
+                    .context
+                    .update_state(|state| {
+                        state.server_preferences.include_interruptible = false;
+                    })
+                    .await
+                    .unwrap();
+            }
+            let candidate_key = if scenario == "wrong-candidate" {
+                "vast:docker:92:on-demand"
+            } else {
+                QUOTE_CANDIDATE
+            };
+
+            assert!(
+                rent(&fixture.context, quote_id, candidate_key)
+                    .await
+                    .is_err(),
+                "BE-S02-F002-{variant}: stale, replayed, or mismatched quote is rejected"
+            );
+            assert_no_rental_side_effects(&fixture, variant).await;
+
+            // Wrong-candidate lookup must not consume the still-valid quote. State changes
+            // invalidate the cache, while expired/replayed entries are already unavailable.
+            if scenario == "wrong-candidate" {
+                let state = fixture.context.load_state().await;
+                fixture
+                    .context
+                    .docker_test_cache
+                    .lock()
+                    .take_quote(&state, quote_id, QUOTE_CANDIDATE)
+                    .expect(
+                        "BE-S02-F002-V03: mismatched candidate leaves the correct quote usable",
+                    );
+                assert!(fixture
+                    .context
+                    .docker_test_cache
+                    .lock()
+                    .take_quote(&state, quote_id, QUOTE_CANDIDATE)
+                    .is_err());
+            }
+        }
+    }
+
+    // BE-S02-F002-T004 — orchestration/action contention rejects before consuming approval.
+    #[tokio::test]
+    async fn be_s02_f002_t004_rejects_competing_operations_before_consuming_quote() {
+        for (variant, blocker) in [("V01", "orchestration"), ("V02", "instance-action")] {
+            let fixture = rental_fixture().await;
+            let quote_id = seed_quote(&fixture.context, false).await;
+            let state = fixture.context.load_state().await;
+
+            if blocker == "orchestration" {
+                let guard = fixture.context.orchestration_guard.try_lock().unwrap();
+                assert!(
+                    rent(&fixture.context, quote_id, QUOTE_CANDIDATE)
+                        .await
+                        .is_err(),
+                    "BE-S02-F002-{variant}: held orchestration guard blocks admission"
+                );
+                drop(guard);
+            } else {
+                let instance_id = if variant == "V02" {
+                    9_100_002
+                } else {
+                    9_100_001
+                };
+                let action = InstanceLifecycleService::begin_action(
+                    &fixture.context,
+                    instance_id,
+                    "synthetic test action",
+                )
+                .await
+                .expect("synthetic instance action reserves locally");
+                assert!(
+                    rent(&fixture.context, quote_id, QUOTE_CANDIDATE)
+                        .await
+                        .is_err(),
+                    "BE-S02-F002-{variant}: active instance action blocks admission"
+                );
+                drop(action);
+            }
+
+            assert_no_rental_side_effects(&fixture, variant).await;
+            fixture
+                .context
+                .docker_test_cache
+                .lock()
+                .take_quote(&state, quote_id, QUOTE_CANDIDATE)
+                .unwrap_or_else(|error| {
+                    panic!("BE-S02-F002-{variant}: same quote remains available: {error}")
+                });
+            assert!(
+                fixture
+                    .context
+                    .docker_test_cache
+                    .lock()
+                    .take_quote(&state, quote_id, QUOTE_CANDIDATE)
+                    .is_err(),
+                "BE-S02-F002-{variant}: after release, approval is consumable exactly once"
+            );
+        }
     }
 
     #[test]

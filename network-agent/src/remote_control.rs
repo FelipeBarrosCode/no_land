@@ -337,7 +337,55 @@ mod tests {
     use super::*;
     use noland_network_contracts::control::auth_hello_mac;
 
-    use crate::shared_state;
+    use crate::{link_profile::LinkController, shared_state};
+
+    fn control_for_test(root: &Path, name: &str, secret: [u8; 32]) -> Arc<RemoteControl> {
+        let manager = TurnManager::new_with_test_link_controller(
+            "42".to_string(),
+            "test".to_string(),
+            root.join(format!("{name}.json")),
+            "127.0.0.1:51820".parse().unwrap(),
+            shared_state(4, 20),
+            "wg0".into(),
+            Arc::new(MemoryLinkController),
+        )
+        .unwrap();
+        RemoteControl::new("42".to_string(), secret, manager)
+    }
+
+    struct MemoryLinkController;
+
+    impl LinkController for MemoryLinkController {
+        fn get_mtu(&self, _interface_name: &str) -> Result<u16> {
+            Ok(1280)
+        }
+
+        fn set_mtu(&self, _interface_name: &str, _mtu: u16) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn signed_hello(
+        secret: &[u8; 32],
+        protocol_version: u16,
+        instance_id: &str,
+        client_nonce: &str,
+        timestamp: &str,
+    ) -> AuthHello {
+        AuthHello {
+            protocol_version,
+            instance_id: instance_id.to_string(),
+            client_nonce: client_nonce.to_string(),
+            timestamp: timestamp.to_string(),
+            mac: auth_hello_mac(
+                secret,
+                protocol_version,
+                instance_id,
+                client_nonce,
+                timestamp,
+            ),
+        }
+    }
 
     #[test]
     fn only_state_changing_methods_require_revision_checks() {
@@ -354,45 +402,90 @@ mod tests {
     #[tokio::test]
     async fn authentication_binds_instance_time_mac_and_rejects_nonce_replay() {
         let root = std::env::temp_dir().join(format!("noland-control-test-{}", Uuid::new_v4()));
-        let manager = TurnManager::new(
-            "42".to_string(),
-            "test".to_string(),
-            root.join("state.json"),
-            "127.0.0.1:51820".parse().unwrap(),
-            shared_state(4, 20),
-        )
-        .unwrap();
         let secret = [0x44; 32];
-        let control = RemoteControl::new("42".to_string(), secret, manager);
-        let client_nonce = "ab".repeat(32);
         let timestamp = Utc::now().to_rfc3339();
-        let hello = AuthHello {
-            protocol_version: CONTROL_PROTOCOL_VERSION,
-            instance_id: "42".to_string(),
-            client_nonce: client_nonce.clone(),
-            timestamp: timestamp.clone(),
-            mac: auth_hello_mac(
-                &secret,
-                CONTROL_PROTOCOL_VERSION,
-                "42",
-                &client_nonce,
-                &timestamp,
+        let cases = [
+            (
+                "V01",
+                signed_hello(
+                    &secret,
+                    CONTROL_PROTOCOL_VERSION.saturating_add(1),
+                    "42",
+                    &"01".repeat(32),
+                    &timestamp,
+                ),
             ),
-        };
-        control.authenticate(&hello).await.unwrap();
-        assert!(control.authenticate(&hello).await.is_err());
+            (
+                "V02",
+                signed_hello(
+                    &secret,
+                    CONTROL_PROTOCOL_VERSION,
+                    "43",
+                    &"02".repeat(32),
+                    &timestamp,
+                ),
+            ),
+            (
+                "V03",
+                signed_hello(
+                    &secret,
+                    CONTROL_PROTOCOL_VERSION,
+                    "42",
+                    &"03".repeat(31),
+                    &timestamp,
+                ),
+            ),
+            (
+                "V04",
+                signed_hello(
+                    &secret,
+                    CONTROL_PROTOCOL_VERSION,
+                    "42",
+                    &"04".repeat(32),
+                    &(Utc::now() - chrono::Duration::seconds(61)).to_rfc3339(),
+                ),
+            ),
+        ];
+        for (case_id, hello) in cases {
+            let control = control_for_test(&root, case_id, secret);
+            let error = control.authenticate(&hello).await.expect_err(&format!(
+                "{case_id}: invalid authentication input was accepted"
+            ));
+            assert!(
+                !error.to_string().contains(&hex::encode(secret)),
+                "{case_id}: error exposed the synthetic secret"
+            );
+        }
 
-        let mut wrong_instance = hello;
-        wrong_instance.client_nonce = "cd".repeat(32);
-        wrong_instance.instance_id = "43".to_string();
-        wrong_instance.mac = auth_hello_mac(
+        let invalid_mac_control = control_for_test(&root, "V05", secret);
+        let mut invalid_mac = signed_hello(
             &secret,
             CONTROL_PROTOCOL_VERSION,
-            "43",
-            &wrong_instance.client_nonce,
-            &wrong_instance.timestamp,
+            "42",
+            &"05".repeat(32),
+            &timestamp,
         );
-        assert!(control.authenticate(&wrong_instance).await.is_err());
+        invalid_mac.mac = "00".repeat(32);
+        let error = invalid_mac_control
+            .authenticate(&invalid_mac)
+            .await
+            .expect_err("V05: invalid HMAC was accepted");
+        assert!(!error.to_string().contains(&hex::encode(secret)));
+
+        let replay_control = control_for_test(&root, "V06", secret);
+        let replay = signed_hello(
+            &secret,
+            CONTROL_PROTOCOL_VERSION,
+            "42",
+            &"06".repeat(32),
+            &timestamp,
+        );
+        replay_control.authenticate(&replay).await.unwrap();
+        let replay_error = replay_control
+            .authenticate(&replay)
+            .await
+            .expect_err("V06: an accepted nonce replay was accepted again");
+        assert!(!replay_error.to_string().contains(&hex::encode(secret)));
         let _ = std::fs::remove_dir_all(root);
     }
 }

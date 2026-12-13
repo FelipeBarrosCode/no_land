@@ -113,6 +113,12 @@ struct Job {
     stop: AtomicBool,
 }
 
+static JOBS: OnceLock<Mutex<HashMap<PathBuf, Arc<Job>>>> = OnceLock::new();
+
+fn jobs() -> &'static Mutex<HashMap<PathBuf, Arc<Job>>> {
+    JOBS.get_or_init(Default::default)
+}
+
 async fn save(path: PathBuf, snapshot: Snapshot) -> AppResult<()> {
     tokio::task::spawn_blocking(move || {
         let bytes = serde_json::to_vec(&snapshot)?;
@@ -139,8 +145,7 @@ async fn job(context: &AppContext, key: &str, id: u64) -> AppResult<Arc<Job>> {
         .join("docker-provisioning-v1")
         .join(scope)
         .join(format!("{id}.json"));
-    static JOBS: OnceLock<Mutex<HashMap<PathBuf, Arc<Job>>>> = OnceLock::new();
-    let mut jobs = JOBS.get_or_init(Default::default).lock().await;
+    let mut jobs = jobs().lock().await;
     if let Some(job) = jobs.get(&path) {
         return Ok(job.clone());
     }
@@ -539,6 +544,59 @@ async fn release((app, context, job, id, epoch): (AppHandle, AppContext, Arc<Job
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::{app_config::AppConfig, state_store::JsonStateStore};
+    use std::{path::Path, sync::Arc};
+    use tempfile::TempDir;
+
+    const ACCOUNT_A: &str = "synthetic-account-a";
+    const ACCOUNT_B: &str = "synthetic-account-b";
+
+    struct Fixture {
+        root: TempDir,
+        context: AppContext,
+    }
+
+    fn context_for(root: &Path, api_key: &str) -> AppContext {
+        let app_data = root.join("app-data");
+        std::fs::create_dir_all(&app_data).unwrap();
+        let config = AppConfig::default();
+        let store = Arc::new(JsonStateStore::new(
+            app_data.join("state.json"),
+            config.state_schema_version,
+        ));
+        let mut state = PersistedAppState::default();
+        state.credentials.vast_api_key = api_key.into();
+        AppContext::new(config, store, state)
+    }
+
+    fn fixture(root: TempDir, api_key: &str) -> Fixture {
+        let context = context_for(root.path(), api_key);
+        Fixture { root, context }
+    }
+
+    fn journal_path(root: &Path, api_key: &str, instance_id: u64) -> PathBuf {
+        root.join("app-data")
+            .join("docker-provisioning-v1")
+            .join(hex::encode(Sha256::digest(api_key.trim().as_bytes())))
+            .join(format!("{instance_id}.json"))
+    }
+
+    fn snapshot(instance_id: u64, status: Status, revision: u64) -> Snapshot {
+        let mut snapshot = Snapshot::empty(instance_id);
+        snapshot.operation_id = "op-current".into();
+        snapshot.revision = revision;
+        snapshot.status = status;
+        snapshot.updated_at = "2026-12-04T00:00:00Z".into();
+        snapshot
+    }
+
+    async fn clear_test_jobs(root: &Path) {
+        let prefix = root.join("app-data").join("docker-provisioning-v1");
+        jobs()
+            .lock()
+            .await
+            .retain(|path, _| !path.starts_with(&prefix));
+    }
 
     #[test]
     fn v1_journal_without_compatibility_runtime_remains_readable() {
@@ -566,5 +624,146 @@ mod tests {
         assert!(restored
             .completed_stages
             .contains(&ProvisionStage::InstallCompatibilityRuntime));
+    }
+
+    #[tokio::test]
+    async fn be_s02_f005_t001_restart_interrupts_active_journals_without_crossing_account_scope() {
+        for (variant, status, expected_status) in [
+            ("V01", Status::Running, Status::Interrupted),
+            ("V02", Status::StopRequested, Status::Interrupted),
+            ("V03", Status::Succeeded, Status::Succeeded),
+        ] {
+            let fixture = fixture(tempfile::tempdir().unwrap(), ACCOUNT_A);
+            let path = journal_path(fixture.root.path(), ACCOUNT_A, 42);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let before = snapshot(42, status, 17);
+            let before_bytes = serde_json::to_vec(&before).unwrap();
+            std::fs::write(&path, &before_bytes).unwrap();
+
+            let loaded = job(&fixture.context, ACCOUNT_A, 42)
+                .await
+                .unwrap_or_else(|error| panic!("BE-S02-F005-T001-{variant}: {error}"));
+            let actual = loaded.snapshot.lock().await.clone();
+            assert!(
+                actual.status == expected_status,
+                "BE-S02-F005-T001-{variant}: unexpected restart status"
+            );
+            if status.active() {
+                assert_eq!(actual.revision, 18, "BE-S02-F005-{variant}");
+                let error = actual.error.expect("active journal records retry guidance");
+                assert_eq!(error.code, "interrupted");
+                assert!(error.retryable);
+                assert!(error.message.to_lowercase().contains("resume"));
+                let persisted: Snapshot =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(persisted.revision, actual.revision);
+                assert!(
+                    persisted.status == Status::Interrupted,
+                    "BE-S02-F005-{variant}: Interrupted status is durable"
+                );
+                assert_eq!(persisted.error.unwrap().code, "interrupted");
+            } else {
+                assert_eq!(
+                    actual.revision, before.revision,
+                    "terminal history is untouched"
+                );
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    before_bytes,
+                    "terminal journal bytes remain unchanged"
+                );
+            }
+            assert_eq!(
+                fixture.context.load_state().await.credentials.vast_api_key,
+                ACCOUNT_A,
+                "journal recovery does not mutate app state"
+            );
+            clear_test_jobs(fixture.root.path()).await;
+        }
+
+        for (variant, contents) in [
+            (
+                "V04",
+                serde_json::to_vec(&snapshot(43, Status::Running, 8)).unwrap(),
+            ),
+            ("V05", b"{ malformed journal".to_vec()),
+            ("V06", vec![b' '; 64 * 1024 + 1]),
+        ] {
+            let fixture = fixture(tempfile::tempdir().unwrap(), ACCOUNT_A);
+            let path = journal_path(fixture.root.path(), ACCOUNT_A, 42);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &contents).unwrap();
+
+            assert!(
+                job(&fixture.context, ACCOUNT_A, 42).await.is_err(),
+                "BE-S02-F005-T001-{variant}: invalid journal is rejected"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                contents,
+                "BE-S02-F005-T001-{variant}: rejected journal bytes are preserved"
+            );
+            assert_eq!(
+                fixture.context.load_state().await.credentials.vast_api_key,
+                ACCOUNT_A,
+                "rejected journal does not mutate app state"
+            );
+            clear_test_jobs(fixture.root.path()).await;
+        }
+
+        let fixture_a = fixture(tempfile::tempdir().unwrap(), ACCOUNT_A);
+        let path_a = journal_path(fixture_a.root.path(), ACCOUNT_A, 42);
+        std::fs::create_dir_all(path_a.parent().unwrap()).unwrap();
+        let original = serde_json::to_vec(&snapshot(42, Status::Running, 9)).unwrap();
+        std::fs::write(&path_a, &original).unwrap();
+        let context_b = context_for(fixture_a.root.path(), ACCOUNT_B);
+        let path_b = journal_path(fixture_a.root.path(), ACCOUNT_B, 42);
+
+        let account_b_job = job(&context_b, ACCOUNT_B, 42)
+            .await
+            .expect("account B reads only its own journal scope");
+        assert!(
+            account_b_job.snapshot.lock().await.status == Status::NotStarted,
+            "account B receives an empty job in its own scope"
+        );
+        assert_eq!(
+            context_b.load_state().await.credentials.vast_api_key,
+            ACCOUNT_B
+        );
+        assert!(!path_b.exists(), "account B lookup creates no journal");
+        assert_eq!(
+            std::fs::read(&path_a).unwrap(),
+            original,
+            "account A journal is neither read nor rewritten by account B"
+        );
+        clear_test_jobs(fixture_a.root.path()).await;
+    }
+
+    #[test]
+    fn be_s02_f005_t002_requires_the_exact_current_operation_id() {
+        let current = snapshot(81, Status::Running, 23);
+        let original = serde_json::to_vec(&current).unwrap();
+
+        for (case, supplied) in [
+            ("missing", None),
+            ("stale-stop", Some("old-operation")),
+            ("stale-resume", Some("different-operation")),
+            ("empty", Some("")),
+        ] {
+            assert!(
+                require_operation(&current, supplied).is_err(),
+                "BE-S02-F005-T002-{case}: missing or stale operation ID is rejected"
+            );
+            assert_eq!(
+                serde_json::to_vec(&current).unwrap(),
+                original,
+                "BE-S02-F005-T002-{case}: rejected ID does not mutate journal state"
+            );
+        }
+        assert!(
+            require_operation(&current, Some("op-current")).is_ok(),
+            "BE-S02-F005-T002-V02: exact current operation ID is accepted"
+        );
+        assert_eq!(serde_json::to_vec(&current).unwrap(), original);
     }
 }

@@ -605,7 +605,263 @@ fn ambiguous() -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::{
+        app_config::AppConfig, app_context::AppContext, state_store::JsonStateStore,
+    };
     use serde_json::json;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex as StdMutex},
+    };
+    use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+    };
+
+    const FIXTURE_KEY: &str = "synthetic-provider-key";
+
+    struct ScriptedReply {
+        status: String,
+        body: String,
+        close_without_response: bool,
+    }
+
+    impl ScriptedReply {
+        fn json(status: &str, body: serde_json::Value) -> Self {
+            Self {
+                status: status.into(),
+                body: body.to_string(),
+                close_without_response: false,
+            }
+        }
+
+        fn close() -> Self {
+            Self {
+                status: String::new(),
+                body: String::new(),
+                close_without_response: true,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    struct ScriptedProvider {
+        base_url: String,
+        requests: Arc<StdMutex<Vec<RecordedRequest>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl ScriptedProvider {
+        async fn start(replies: Vec<ScriptedReply>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let recorded = requests.clone();
+            let replies = Arc::new(StdMutex::new(VecDeque::from(replies)));
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let Some(request) = read_request(&mut stream).await else {
+                        continue;
+                    };
+                    recorded.lock().unwrap().push(request);
+                    let reply = replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+                        ScriptedReply::json("500 Internal Server Error", json!({}))
+                    });
+                    if reply.close_without_response {
+                        continue;
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.status,
+                        reply.body.len(),
+                        reply.body,
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+            Self {
+                base_url,
+                requests,
+                task,
+            }
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for ScriptedProvider {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            if let Some(position) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                break position;
+            }
+            let mut chunk = [0; 4096];
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while bytes.len() < body_start + content_length {
+            let mut chunk = [0; 4096];
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        let mut request_line = headers.lines().next()?.split_whitespace();
+        let method = request_line.next()?.to_string();
+        let path = request_line.next()?.to_string();
+        let body =
+            String::from_utf8_lossy(&bytes[body_start..body_start + content_length]).to_string();
+        Some(RecordedRequest { method, path, body })
+    }
+
+    struct TestFixture {
+        _root: TempDir,
+        context: AppContext,
+        provider: ScriptedProvider,
+    }
+
+    async fn fixture(replies: Vec<ScriptedReply>) -> TestFixture {
+        let root = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::start(replies).await;
+        let config = AppConfig {
+            vast_base_url: provider.base_url.clone(),
+            ..AppConfig::default()
+        };
+        let state_path = root.path().join("state.json");
+        let store = Arc::new(JsonStateStore::new(state_path, config.state_schema_version));
+        let mut state = crate::models::app_state::PersistedAppState::default();
+        state.credentials.vast_api_key = FIXTURE_KEY.into();
+        state.server_preferences.storage_gb = 50;
+        state.server_preferences.template_hash = "synthetic-kvm-template".into();
+        let mut context = AppContext::new(config, store, state);
+        context.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        TestFixture {
+            _root: root,
+            context,
+            provider,
+        }
+    }
+
+    fn offer(backend: ExecutionBackend) -> OfferCandidate {
+        OfferCandidate {
+            id: 81,
+            candidate_key: String::new(),
+            execution_backend: backend,
+            machine_id: Some("71".into()),
+            host_id: Some(5),
+            host_label: "Synthetic provider host".into(),
+            location_label: "Synthetic region".into(),
+            city: "Synthetic city".into(),
+            region: "Synthetic region".into(),
+            country: "ZZ".into(),
+            latitude: 0.0,
+            longitude: 0.0,
+            reliability: 0.99,
+            gpu_name: "Synthetic GPU".into(),
+            gpu_ram_mb: 8192,
+            gpu_count: 1,
+            cpu_name: "Synthetic CPU".into(),
+            cpu_cores: 8.0,
+            internet_down_mbps: 100.0,
+            internet_up_mbps: 50.0,
+            hourly_price: 0.25,
+            compute_hourly_price: 0.2,
+            storage_hourly_price: 0.05,
+            available_storage_gb: 200,
+            estimated_distance_km: 1.0,
+            score: 1.0,
+            time_remaining_hours: 0.0,
+            is_verified: true,
+            is_datacenter: false,
+            offer_type: "on-demand".into(),
+            has_static_ip: false,
+            has_avx: false,
+        }
+    }
+
+    fn kvm_intent(
+        offer: &OfferCandidate,
+        preferences: &crate::models::app_state::ServerPreferences,
+    ) -> ProviderLaunchIntent {
+        ProviderLaunchIntent {
+            execution_backend: ExecutionBackend::Kvm,
+            template_hash: preferences.template_hash.clone(),
+            storage_gb: preferences.storage_gb,
+            candidate_key: offer.candidate_key(),
+            docker_test: None,
+        }
+    }
+
+    async fn prepare_kvm_attempt(
+        fixture: &TestFixture,
+    ) -> (OfferCandidate, ProviderCreationAttempt) {
+        let offer = offer(ExecutionBackend::Kvm);
+        let preferences = fixture.context.load_state().await.server_preferences;
+        let attempt = ProviderCreationService::prepare_intent(
+            &fixture.context,
+            &offer,
+            FIXTURE_KEY,
+            kvm_intent(&offer, &preferences),
+            None,
+        )
+        .await
+        .expect("synthetic KVM attempt is durably prepared");
+        (offer, attempt)
+    }
+
+    fn list_reply(instances: serde_json::Value) -> ScriptedReply {
+        ScriptedReply::json("200 OK", json!({"instances": instances}))
+    }
+
+    fn provider_instance(
+        id: u64,
+        label: &str,
+        machine_id: u64,
+        runtype: &str,
+    ) -> serde_json::Value {
+        json!({
+            "id": id,
+            "label": label,
+            "machine_id": machine_id,
+            "status": "running",
+            "image_runtype": runtype,
+        })
+    }
 
     #[test]
     fn only_docker_can_use_quoted_storage_and_every_saved_preference_is_bound() {
@@ -772,5 +1028,430 @@ mod tests {
             ..accepted
         };
         assert!(match_allocation(vec![wrong_machine], &attempt).is_err());
+    }
+
+    // BE-S02-F003-T001 — prepared intent is durable before submit; drift rejects before PUT.
+    #[tokio::test]
+    async fn be_s02_f003_t001_persists_intent_and_rejects_changed_kvm_account_or_settings() {
+        for (variant, changed) in [("V01", "account"), ("V02", "storage"), ("V03", "template")] {
+            let fixture = fixture(Vec::new()).await;
+            let (offer, attempt) = prepare_kvm_attempt(&fixture).await;
+            let durable = fixture.context.state_store.load_state().await.unwrap();
+            assert_eq!(
+                durable.pending_provider_creation.as_ref(),
+                Some(&attempt),
+                "BE-S02-F003-T001-{variant}: approval is durable before the provider request"
+            );
+            assert!(
+                fixture.provider.requests().is_empty(),
+                "BE-S02-F003-T001-{variant}: prepare does not send a paid request"
+            );
+
+            fixture
+                .context
+                .update_state(|state| match changed {
+                    "account" => state.credentials.vast_api_key = "changed-synthetic-key".into(),
+                    "storage" => state.server_preferences.storage_gb = 51,
+                    "template" => {
+                        state.server_preferences.template_hash = "changed-template".into()
+                    }
+                    _ => unreachable!(),
+                })
+                .await
+                .unwrap();
+            let result =
+                ProviderCreationService::submit_intent(&fixture.context, &attempt, None, None)
+                    .await;
+            assert!(
+                result.is_err(),
+                "BE-S02-F003-T001-{variant}: changed {changed} rejects the saved approval"
+            );
+            assert!(
+                fixture.provider.requests().is_empty(),
+                "BE-S02-F003-T001-{variant}: rejection happens before any provider request"
+            );
+            assert!(
+                fixture
+                    .context
+                    .state_store
+                    .load_state()
+                    .await
+                    .unwrap()
+                    .pending_provider_creation
+                    .is_none(),
+                "BE-S02-F003-T001-{variant}: rejected unconfirmed intent is cleared"
+            );
+            drop(offer);
+        }
+
+        // V04 — a Docker quote is bound to the full saved preference object.
+        let fixture = fixture(Vec::new()).await;
+        let offer = offer(ExecutionBackend::Docker);
+        let preferences = fixture.context.load_state().await.server_preferences;
+        let quoted_preferences = preferences.clone();
+        let intent = ProviderLaunchIntent {
+            execution_backend: ExecutionBackend::Docker,
+            template_hash: preferences.docker_template_hash.clone(),
+            storage_gb: 175,
+            candidate_key: offer.candidate_key(),
+            docker_test: Some(crate::models::app_state::DockerTestLaunch {
+                launch_mode: "jupyter".into(),
+                template_config_hash: "synthetic-template-config".into(),
+                approved_hourly_microusd: 125_000,
+            }),
+        };
+        let attempt = ProviderCreationService::prepare_intent(
+            &fixture.context,
+            &offer,
+            FIXTURE_KEY,
+            intent,
+            Some(&quoted_preferences),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture
+                .context
+                .state_store
+                .load_state()
+                .await
+                .unwrap()
+                .pending_provider_creation
+                .as_ref(),
+            Some(&attempt),
+            "BE-S02-F003-T001-V04: Docker approval is durable before submit"
+        );
+        fixture
+            .context
+            .update_state(|state| state.server_preferences.require_avx = true)
+            .await
+            .unwrap();
+        assert!(ProviderCreationService::submit_intent(
+            &fixture.context,
+            &attempt,
+            None,
+            Some(&quoted_preferences),
+        )
+        .await
+        .is_err());
+        assert!(
+            fixture.provider.requests().is_empty(),
+            "BE-S02-F003-T001-V04: changed Docker preferences reject before PUT"
+        );
+    }
+
+    // BE-S02-F003-T002 — distinguish definite rejection, ambiguity, and accepted-ID checkpoint.
+    #[tokio::test]
+    async fn be_s02_f003_t002_retains_ambiguous_create_and_checkpoints_confirmed_id() {
+        let scenarios = [
+            (
+                "V01",
+                vec![ScriptedReply::json(
+                    "400 Bad Request",
+                    json!({"error": "synthetic rejection"}),
+                )],
+            ),
+            (
+                "V02",
+                vec![ScriptedReply::json(
+                    "408 Request Timeout",
+                    json!({"error": "synthetic timeout"}),
+                )],
+            ),
+            (
+                "V03",
+                vec![ScriptedReply::json(
+                    "503 Service Unavailable",
+                    json!({"error": "synthetic server failure"}),
+                )],
+            ),
+            (
+                "V04",
+                vec![ScriptedReply::json("200 OK", json!({"success": true}))],
+            ),
+            ("V05", vec![ScriptedReply::close()]),
+            (
+                "V06",
+                vec![
+                    ScriptedReply::json("200 OK", json!({"success": true, "new_contract": 81})),
+                    ScriptedReply::json(
+                        "503 Service Unavailable",
+                        json!({"error": "synthetic hydration failure"}),
+                    ),
+                ],
+            ),
+        ];
+
+        for (variant, replies) in scenarios {
+            let fixture = fixture(replies).await;
+            let (offer, attempt) = prepare_kvm_attempt(&fixture).await;
+            let result =
+                ProviderCreationService::submit_intent(&fixture.context, &attempt, None, None)
+                    .await;
+            let requests = fixture.provider.requests();
+            assert_eq!(
+                requests.first().map(|request| request.method.as_str()),
+                Some("PUT"),
+                "BE-S02-F003-T002-{variant}: one create request is sent after preparation"
+            );
+            assert_eq!(
+                requests[0].path,
+                format!("/api/v0/asks/{}/", offer.id),
+                "BE-S02-F003-T002-{variant}: exact synthetic offer is submitted"
+            );
+            let payload: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+            assert_eq!(payload["disk"], 50);
+            assert_eq!(payload["label"], attempt.provider_label);
+
+            let saved = fixture.context.state_store.load_state().await.unwrap();
+            if variant == "V01" {
+                assert!(result.is_err());
+                assert!(
+                    saved.pending_provider_creation.is_none(),
+                    "BE-S02-F003-T002-V01: definite rejection clears only the unconfirmed attempt"
+                );
+                assert_eq!(requests.len(), 1);
+            } else if variant == "V06" {
+                let instance = result.expect("accepted creation returns a pending placeholder");
+                assert_eq!(instance.id, 81);
+                assert!(instance.is_loading());
+                assert_eq!(
+                    saved
+                        .pending_provider_creation
+                        .as_ref()
+                        .and_then(|pending| pending.confirmed_instance_id),
+                    Some(81),
+                    "BE-S02-F003-T002-V06: callback checkpoints ID before failed hydration"
+                );
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[1].method, "GET");
+                assert_eq!(requests[1].path, "/api/v0/instances/81/");
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|request| request.method == "PUT")
+                        .count(),
+                    1,
+                    "BE-S02-F003-T002-V06: failed detail hydration never retries the paid create"
+                );
+            } else {
+                assert!(
+                    result.is_err(),
+                    "BE-S02-F003-T002-{variant}: ambiguous outcome is not reported as success"
+                );
+                assert!(
+                    saved.pending_provider_creation.is_some(),
+                    "BE-S02-F003-T002-{variant}: ambiguous create retains its durable block"
+                );
+                assert_eq!(requests.len(), 1);
+            }
+        }
+    }
+
+    // BE-S02-F003-T003 — recovery adopts only the exact unique allocation, never an active fallback.
+    #[tokio::test]
+    async fn be_s02_f003_t003_recovers_only_the_matching_provider_allocation() {
+        let attempt_label = "synthetic pending allocation";
+        let scenarios = [
+            (
+                "V01",
+                vec![provider_instance(81, attempt_label, 71, "vm")],
+                None,
+                Some(81),
+            ),
+            ("V02", vec![], None, None),
+            (
+                "V03",
+                vec![
+                    provider_instance(81, attempt_label, 71, "vm"),
+                    provider_instance(82, attempt_label, 71, "vm"),
+                ],
+                None,
+                None,
+            ),
+            (
+                "V04",
+                vec![provider_instance(81, attempt_label, 72, "vm")],
+                None,
+                None,
+            ),
+            (
+                "V05",
+                vec![
+                    provider_instance(81, "different provider label", 71, "vm"),
+                    provider_instance(82, attempt_label, 71, "vm"),
+                ],
+                Some(81),
+                Some(81),
+            ),
+            (
+                "V06",
+                vec![provider_instance(81, attempt_label, 71, "jupyter")],
+                None,
+                None,
+            ),
+        ];
+
+        for (variant, instances, confirmed_id, expected_id) in scenarios {
+            let fixture = fixture(vec![list_reply(json!(instances))]).await;
+            let _ = prepare_kvm_attempt(&fixture).await;
+            fixture
+                .context
+                .update_state(|state| {
+                    let pending = state.pending_provider_creation.as_mut().unwrap();
+                    pending.provider_label = attempt_label.into();
+                    pending.confirmed_instance_id = confirmed_id;
+                })
+                .await
+                .unwrap();
+            let api = VastApiClient::new(
+                fixture.context.http_client.clone(),
+                fixture.provider.base_url.clone(),
+                FIXTURE_KEY.into(),
+            );
+            let recovered = ProviderCreationService::recover(&fixture.context, &api).await;
+            let requests = fixture.provider.requests();
+            assert_eq!(
+                requests.len(),
+                1,
+                "BE-S02-F003-T003-{variant}: one inventory read"
+            );
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests[0].path, "/api/v1/instances/");
+            assert!(
+                requests.iter().all(|request| request.method != "PUT"),
+                "BE-S02-F003-T003-{variant}: recovery never submits a paid request"
+            );
+            let saved = fixture.context.state_store.load_state().await.unwrap();
+            if let Some(expected_id) = expected_id {
+                let recovered = recovered
+                    .unwrap_or_else(|error| panic!("BE-S02-F003-T003-{variant}: {error}"))
+                    .expect("matching allocation is recovered");
+                assert_eq!(recovered.id, expected_id);
+                assert_eq!(saved.instance.instance_id, Some(expected_id));
+                assert_eq!(
+                    saved.instance.execution_backend,
+                    Some(ExecutionBackend::Kvm)
+                );
+                assert_eq!(saved.instance.machine_id.as_deref(), Some("71"));
+                assert_eq!(saved.instance.offer_id, Some(81));
+                assert!(saved.pending_provider_creation.is_none());
+                let server = saved
+                    .provisioned_servers
+                    .iter()
+                    .find(|server| server.instance_id == expected_id)
+                    .expect("recovery creates the matching provisioned-server record");
+                assert_eq!(server.offer_id, Some(81));
+                assert_eq!(server.execution_backend, Some(ExecutionBackend::Kvm));
+                assert!(server.steps.instance_created);
+            } else {
+                assert!(
+                    recovered.is_err(),
+                    "BE-S02-F003-T003-{variant}: ambiguous inventory is not adopted"
+                );
+                assert!(
+                    saved.pending_provider_creation.is_some(),
+                    "BE-S02-F003-T003-{variant}: pending attempt remains recoverable"
+                );
+                if variant == "V06" {
+                    assert_eq!(
+                        saved
+                            .pending_provider_creation
+                            .as_ref()
+                            .and_then(|pending| pending.confirmed_instance_id),
+                        Some(81),
+                        "backend mismatch pins the observed provider ID for safe follow-up"
+                    );
+                }
+            }
+        }
+    }
+
+    // BE-S02-F003-T004 — only explicit confirmation plus a fresh empty provider list clears.
+    #[tokio::test]
+    async fn be_s02_f003_t004_clears_only_after_explicit_fresh_absence_confirmation() {
+        let scenarios = [
+            ("V01", false, false, false, "empty"),
+            ("V02", true, true, false, "empty"),
+            ("V03", true, true, true, "empty"),
+            ("V04", true, false, false, "present"),
+            ("V05", true, false, false, "empty"),
+            ("V06", true, false, false, "error"),
+            ("V07", true, false, false, "changed-key"),
+        ];
+
+        for (variant, confirmed_absent, wrong_request, confirmed_id, provider_response) in scenarios
+        {
+            let replies = match provider_response {
+                "present" => vec![list_reply(json!([provider_instance(
+                    81, "pending", 71, "vm"
+                )]))],
+                "error" => vec![ScriptedReply::json(
+                    "503 Service Unavailable",
+                    json!({"error": "synthetic inventory failure"}),
+                )],
+                _ if matches!(variant, "V04" | "V05") => vec![list_reply(json!([]))],
+                _ => Vec::new(),
+            };
+            let fixture = fixture(replies).await;
+            let (_offer, attempt) = prepare_kvm_attempt(&fixture).await;
+            let provider_label = "pending";
+            fixture
+                .context
+                .update_state(|state| {
+                    let pending = state.pending_provider_creation.as_mut().unwrap();
+                    pending.provider_label = provider_label.into();
+                    if confirmed_id {
+                        pending.confirmed_instance_id = Some(81);
+                    }
+                    if provider_response == "changed-key" {
+                        state.credentials.vast_api_key = "changed-synthetic-key".into();
+                    }
+                })
+                .await
+                .unwrap();
+            let request_id = if wrong_request {
+                "different-request-id"
+            } else {
+                attempt.request_id.as_str()
+            };
+            let result = ProviderCreationService::clear_unconfirmed(
+                &fixture.context,
+                request_id,
+                confirmed_absent,
+            )
+            .await;
+            let requests = fixture.provider.requests();
+            let expected_gets = usize::from(matches!(variant, "V04" | "V05" | "V06"));
+            assert_eq!(
+                requests.len(),
+                expected_gets,
+                "BE-S02-F003-T004-{variant}: provider inventory is read only after preflight checks"
+            );
+            assert!(
+                requests.iter().all(|request| request.method == "GET"),
+                "BE-S02-F003-T004-{variant}: clearing never issues a paid PUT"
+            );
+            let saved = fixture.context.state_store.load_state().await.unwrap();
+            if variant == "V05" {
+                assert!(
+                    result.is_ok(),
+                    "BE-S02-F003-T004-V05: explicit fresh absence clears the pending attempt"
+                );
+                assert!(saved.pending_provider_creation.is_none());
+            } else {
+                assert!(
+                    result.is_err(),
+                    "BE-S02-F003-T004-{variant}: this row cannot clear the attempt"
+                );
+                let pending = saved
+                    .pending_provider_creation
+                    .as_ref()
+                    .expect("rejected clear preserves the pending attempt");
+                if confirmed_id {
+                    assert_eq!(pending.confirmed_instance_id, Some(81));
+                }
+            }
+        }
     }
 }
