@@ -183,7 +183,7 @@ export function ServerPickerModal({
 }: Props) {
   const [pendingCountry, setPendingCountry] = useState<string | null>(null);
   const countryUpdate = useRef(false);
-  const countryCode = pendingCountry ?? (serverPreferences.geolocationCountryCode || GLOBAL_COUNTRY_CODE);
+  const countryCode = (pendingCountry ?? (serverPreferences.geolocationCountryCode || GLOBAL_COUNTRY_CODE)).toUpperCase();
   const [sortMode, setSortMode] = useState<SortMode>("recommended");
   const [minPriceInput, setMinPriceInput] = useState("");
   const [maxPriceInput, setMaxPriceInput] = useState("");
@@ -198,6 +198,7 @@ export function ServerPickerModal({
   const [submitting, setSubmitting] = useState(false);
   const submission = useRef(false);
   const [rentalError, setRentalError] = useState<string | null>(null);
+  const [acceptedDockerRental, setAcceptedDockerRental] = useState<string | null>(null);
   const [reviewOffer, setReviewOffer] = useState<OfferCandidate | null>(null);
   const retryFeedbackReads = useFeedbackStore((state) => state.retryReads);
   const docker = useDockerTestOffers(open && market === "docker", serverPreferences, !!selection || submitting || !!pendingCountry);
@@ -216,11 +217,15 @@ export function ServerPickerModal({
       .map(({ code, offerCount }) => ({
         code: code.toUpperCase(), label: countryLabel(code), offerCount,
       }));
+    // Keep the saved filter visible even when it has no offers in this market.
+    if (/^[A-Z]{2}$/.test(countryCode) && !countries.some(({ code }) => code === countryCode)) {
+      countries.push({ code: countryCode, label: countryLabel(countryCode), offerCount: 0 });
+    }
     return [
       { code: GLOBAL_COUNTRY_CODE, label: countryLabel(GLOBAL_COUNTRY_CODE), offerCount: null },
       ...countries.sort((left, right) => left.label.localeCompare(right.label)),
     ];
-  }, [availableCountries, dockerMarket, docker.market]);
+  }, [availableCountries, countryCode, dockerMarket, docker.market]);
 
   useEffect(() => {
     const nextStorage = String(serverPreferences.storageGb || "");
@@ -318,14 +323,19 @@ export function ServerPickerModal({
     submission.current = true;
     setSubmitting(true);
     setRentalError(null);
+    setAcceptedDockerRental(null);
     try {
       if (pendingOffer.executionBackend === "docker") {
         if (!dockerQuote) return;
         const request = invokeSafe<string>("rent_docker_test_offer", {
           quoteId: dockerQuote.quoteId, candidateKey: pendingOffer.candidateKey,
         });
-        onDockerTestRent(request);
-        await request.catch(() => {}); // The provisioning route owns this outcome.
+        if (docker.market?.provisioningAvailable) {
+          onDockerTestRent(request);
+          await request.catch(() => {}); // The provisioning route owns this outcome.
+        } else {
+          setAcceptedDockerRental(await request);
+        }
       } else {
         await onSelectOffer(pendingOffer.candidateKey, effectiveStorage);
       }
@@ -344,6 +354,7 @@ export function ServerPickerModal({
       setReviewOffer(null);
       setSelection(null);
       setRentalError(null);
+      setAcceptedDockerRental(null);
     }
   }, [open]);
 
@@ -431,11 +442,11 @@ export function ServerPickerModal({
 
         {docker.available && (
           <div className="mb-3 flex gap-2">
-            <Button variant={dockerMarket ? "ghost" : "secondary"} aria-pressed={!dockerMarket} disabled={submitting || busy}
+            <Button variant={dockerMarket ? "ghost" : "secondary"} aria-pressed={!dockerMarket} disabled={submitting || busy || !!pendingCountry}
               onClick={() => { setMarket("kvm"); setSelection(null); setRentalError(null); }}>
               {translate("runtime.kvm")}
             </Button>
-            <Button variant={dockerMarket ? "secondary" : "ghost"} aria-pressed={dockerMarket} disabled={submitting || busy}
+            <Button variant={dockerMarket ? "secondary" : "ghost"} aria-pressed={dockerMarket} disabled={submitting || busy || !!pendingCountry}
               onClick={() => { setMarket("docker"); setSelection(null); setRentalError(null); }}>
               {translate("runtime.docker")}
             </Button>
@@ -681,6 +692,11 @@ export function ServerPickerModal({
 
         {dockerMarket && <p className="mb-3 text-sm text-[#ffd78a]">{translate("offers.docker.unverified")}</p>}
         {dockerMarket && docker.error && <p role="alert" className="mb-3 break-words text-[#ffd78a]">{docker.error}</p>}
+        {dockerMarket && acceptedDockerRental && (
+          <p role="status" className="mb-3 text-sm text-[#b4c8de]">
+            {translate("offers.docker.created", { instanceId: acceptedDockerRental })}
+          </p>
+        )}
         {rentalError && <p role="alert" className="mb-3 break-words text-[#ffd78a]">{rentalError}</p>}
         <p className="mb-3 text-[1rem] text-[#9ec4df]" aria-live="polite">
           {translate("generated.d604310a789a1848")} {displayedOffers.length} {translate("generated.28391d3bc64ec15c")} {docker.market && dockerMarket ? docker.market.totalOffers : offers.length}

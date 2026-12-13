@@ -443,9 +443,6 @@ impl VastApiClient {
         );
 
         let docker_test = intent.execution_backend == ExecutionBackend::Docker;
-        if docker_test {
-            super::runtime_backend::require_docker_test_build()?;
-        }
         let payload = create_instance_payload(intent, label, env_vars)?;
         info!(
             backend = ?intent.execution_backend,
@@ -1751,7 +1748,6 @@ mod offer_search_tests {
         ));
     }
 
-    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn docker_market_pages_share_one_filtered_provider_snapshot_and_quote_at_custom_storage()
     {
@@ -2169,7 +2165,6 @@ mod offer_search_tests {
         assert!(!instance.has_runtime_metadata());
     }
 
-    #[cfg(debug_assertions)]
     async fn mock_response(
         listener: &tokio::net::TcpListener,
         status: &str,

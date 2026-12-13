@@ -1129,7 +1129,7 @@
   "generated.7e04950e0f3e2234": "Mindestzuverlässigkeit (0,8-1)",
   "generated.72cff20907a9a4f6": "KVM-Vorlagenhash",
   "settings.server.dockerTemplateHash": "Docker-Vorlagenhash",
-  "settings.server.dockerTemplateHashHint": "Vast-Vorlage für einen Linux-Desktop-Container. Zum Entfernen leer lassen. Das Speichern schaltet Docker-Mieten nicht frei.",
+  "settings.server.dockerTemplateHashHint": "Vast-Vorlage für einen Linux-Desktop-Container. Leer lassen, um Docker-Angebote auszublenden.",
   "settings.server.dockerTemplateHashInvalid": "Gib einen 32-stelligen hexadezimalen Docker-Vorlagenhash ein oder lass das Feld leer.",
   "generated.4efbc56987dc1373": "EDID Modus",
   "generated.2ef8a7821645caab": "EDID Erfrischungsrate (30–240 Hz)",

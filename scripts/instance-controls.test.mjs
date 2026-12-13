@@ -172,6 +172,7 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   let enrollment = 'required';
   let dockerPage = 1;
   let searchingDocker = false;
+  let provisioningAvailable = true;
   let pricedStorage = 100;
   let quoteRequest;
   let preferredCountry = 'GLOBAL';
@@ -203,7 +204,7 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
     '../feedback/useFeedbackSummaries': { useFeedbackSummaries: () => ({ summaries: {} }) },
     './useDockerTestOffers': {
       useDockerTestOffers: () => ({ available: true, loading: searchingDocker, page: dockerPage, setPage: (next) => { dockerPage = next; }, refresh() {},
-        market: { ...market, page: dockerPage, hasNextPage: dockerPage === 1,
+        market: { ...market, provisioningAvailable, page: dockerPage, hasNextPage: dockerPage === 1,
           offers: [{ hourlyMicrousd: 185_000, offer: candidate('docker', 41 + dockerPage) }] } }),
       useDockerStorageQuote: (request) => {
         quoteRequest = request;
@@ -266,7 +267,11 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   assert.equal(spinner(render()), undefined);
   assert.ok(badge(render(), 'runtime.docker'));
   assert.ok(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'BR'));
-  assert.equal(find(dropdown(render()), (node) => node?.type === 'country-option' && node.props.value === 'IS'), undefined);
+  assert.equal(dropdown(render()).props.value, 'IS', 'keep the saved country selected even with no Docker offers there');
+  dropdown(render()).props.onValueChange('GLOBAL');
+  await new Promise(setImmediate);
+  assert.deepEqual(selectedCountries, ['IS', 'GLOBAL']);
+  assert.equal(dropdown(render()).props.value, 'GLOBAL');
   const next = 'generated.6ead5dfdc11ef7da';
   const previous = 'generated.8af9987aebfb5adf';
   assert.equal(button(render(), next).disabled, false);
@@ -306,6 +311,17 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   resolveRental('81');
   await new Promise(setImmediate);
   assert.deepEqual(renderedRentals, ['81']);
+
+  provisioningAvailable = false;
+  openedProvisioning = false;
+  pricedStorage = 100;
+  button(render(), review).onClick();
+  button(render(), approve).onClick();
+  assert.equal(calls.at(-1).command, 'rent_docker_test_offer');
+  assert.equal(openedProvisioning, false, 'packaged test rentals stay in the picker');
+  resolveRental('82');
+  await new Promise(setImmediate);
+  assert.ok(find(render(), (node) => node?.props?.children === 'offers.docker.created'));
 });
 
 function terminalHarness(open) {

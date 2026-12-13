@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { translate } from "../../lib/i18n";
-import { invokeSafe } from "../../lib/tauri";
+import { invokeSafe, isRunningInTauri } from "../../lib/tauri";
 import type { FrontendError, OfferCandidate, OfferCountryAvailability, OfferSearchCoverage, ServerPreferences } from "../../lib/types";
 
 type MarketPage = {
@@ -13,6 +13,7 @@ type MarketPage = {
   totalOffers: number;
   hasNextPage: boolean;
   availableCountries: OfferCountryAvailability[];
+  provisioningAvailable: boolean;
 };
 
 type QuoteRequest = { marketId: string; candidateKey: string; storageGb: number };
@@ -30,8 +31,7 @@ export function useDockerTestOffers(open: boolean, preferences: ServerPreference
   const requestedRefresh = useRef(0);
   const freshOpen = useRef(true);
   const [target, setTarget] = useState<{ scope: string; page: number } | null>(null);
-  const enabled = Boolean(preferences.dockerTemplateHash) && typeof window !== "undefined" &&
-    window.location?.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+  const enabled = isRunningInTauri() && Boolean(preferences.dockerTemplateHash.trim());
   const scope = JSON.stringify(preferences);
   const page = target?.scope === scope ? target.page : 1;
   const key = JSON.stringify([scope, page, revision]);
@@ -75,7 +75,7 @@ export function useDockerTestOffers(open: boolean, preferences: ServerPreference
   const current = open && enabled && result?.key === key ? result : null;
   const market = current && "value" in current ? current.value : null;
   return {
-    available: enabled && !(current && "value" in current && market === null),
+    available: enabled,
     loading: open && enabled && current === null,
     market,
     page: market?.page ?? page,

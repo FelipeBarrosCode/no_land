@@ -1129,7 +1129,7 @@
   "generated.7e04950e0f3e2234": "最小信頼性(0.8-1)",
   "generated.72cff20907a9a4f6": "KVM テンプレートのハッシュ",
   "settings.server.dockerTemplateHash": "Docker テンプレートのハッシュ",
-  "settings.server.dockerTemplateHashHint": "Vast の Linux デスクトップ用コンテナテンプレートです。設定を解除するには空欄にしてください。保存しても Docker インスタンスのレンタルは有効になりません。",
+  "settings.server.dockerTemplateHashHint": "Vast の Linux デスクトップ用コンテナテンプレートです。Docker のオファーを非表示にするには空欄にしてください。",
   "settings.server.dockerTemplateHashInvalid": "32 桁の 16 進ハッシュを入力するか、空欄にしてください。",
   "generated.4efbc56987dc1373": "EDIDモード",
   "generated.2ef8a7821645caab": "EDID リフレッシュレート(30〜240Hz)",

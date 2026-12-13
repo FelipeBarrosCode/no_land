@@ -535,7 +535,7 @@ fn require_creation_intent(
                 && profile.approved_hourly_microusd > 0
                 && super::vast_api::is_container_launch_mode(&profile.launch_mode) =>
         {
-            runtime_backend::require_docker_test_build()
+            Ok(())
         }
         _ => Err(AppError::InvalidInput(
             "The approved rental profile is invalid.".into(),

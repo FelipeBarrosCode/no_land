@@ -1129,7 +1129,7 @@
   "generated.7e04950e0f3e2234": "负赔偿责任(0.8-1)",
   "generated.72cff20907a9a4f6": "KVM 模板哈希",
   "settings.server.dockerTemplateHash": "Docker 模板哈希",
-  "settings.server.dockerTemplateHashHint": "Vast 的 Linux 桌面容器模板。留空可清除设置。保存后不会启用 Docker 实例租用。",
+  "settings.server.dockerTemplateHashHint": "Vast 的 Linux 桌面容器模板。留空可隐藏 Docker 报价。",
   "settings.server.dockerTemplateHashInvalid": "请输入 32 位十六进制哈希，或将此字段留空。",
   "generated.4efbc56987dc1373": "EDID 模式",
   "generated.2ef8a7821645caab": "EDID 刷新率(30-240赫兹)",
