@@ -67,7 +67,6 @@ pub(super) async fn browse(
 }
 
 pub(crate) async fn remote(context: &AppContext, rental: u64) -> AppResult<RemoteExec> {
-    crate::services::runtime_backend::require_docker_test_build()?;
     let state = context.load_state().await;
     let key = &state.credentials.vast_api_key;
     if key.trim().is_empty() {
@@ -120,7 +119,6 @@ impl Agent {
         remote: &RemoteExec,
         rental: u64,
     ) -> AppResult<Self> {
-        crate::services::runtime_backend::require_docker_test_build()?;
         if !crate::services::docker_play::is_docker(context, rental).await? {
             return Err(AppError::InvalidInput("Rental backend changed".into()));
         }

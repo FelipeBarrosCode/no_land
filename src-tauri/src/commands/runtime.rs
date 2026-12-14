@@ -26,7 +26,6 @@ async fn require_portable_runtime_backend(
                 .flatten()
         });
     if backend == Some(ExecutionBackend::Docker) {
-        crate::services::runtime_backend::require_docker_test_build()?;
         if !crate::services::docker_play::is_docker(context, instance_id).await? {
             return Err(AppError::InvalidInput("Rental backend changed".into()));
         }

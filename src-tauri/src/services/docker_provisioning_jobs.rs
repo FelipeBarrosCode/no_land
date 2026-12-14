@@ -25,7 +25,6 @@ use crate::{
         app_context::{AppContext, OrchestrationStartRequest},
         instance_lifecycle::InstanceLifecycleService,
         orchestration::OrchestrationService,
-        runtime_backend::{require_docker_test_build, DOCKER_PROVISIONING_AVAILABLE},
     },
     utils::atomic_file::write_atomically,
 };
@@ -189,7 +188,6 @@ pub(crate) async fn command(
     action: Action,
     operation_id: Option<String>,
 ) -> AppResult<Snapshot> {
-    require_docker_test_build()?;
     let initial = context.load_state().await;
     if initial.credentials.vast_api_key.trim().is_empty() {
         return Err(AppError::Authentication);
@@ -321,9 +319,6 @@ async fn start(
 /// Called only after the confirmed rental command. A setup failure must not disguise
 /// a successful paid allocation as a failed rental or cause a replacement allocation.
 pub(crate) async fn after_rental(app: AppHandle, context: AppContext, id: u64, expected_key: &str) {
-    if !DOCKER_PROVISIONING_AVAILABLE {
-        return;
-    }
     let initial = context.load_state().await;
     if initial.credentials.vast_api_key != expected_key {
         return;

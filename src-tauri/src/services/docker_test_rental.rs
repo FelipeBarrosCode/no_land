@@ -1,4 +1,4 @@
-//! Development-only Vast allocation. This never starts a stream or runs guest provisioning.
+//! Vast allocation admission for Docker test rentals. This never starts a stream or runs guest provisioning.
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{atomic::Ordering, Arc},
