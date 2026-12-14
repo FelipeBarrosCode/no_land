@@ -21,7 +21,6 @@ use super::{
     instance_lifecycle::InstanceLifecycleService,
     remote_display::{ApplyDisplayModeResult, InstanceDisplayStatus},
     remote_exec::RemoteExec,
-    runtime_backend::require_docker_test_build,
     vast_api::VastApiClient,
 };
 use crate::{
@@ -131,7 +130,6 @@ async fn control_request(
     play_key: Option<&str>,
     sunshine_request: Option<Value>,
 ) -> AppResult<(Value, String)> {
-    require_docker_test_build()?;
     let read_only = matches!(action, "status" | "sunshine-read");
     let _orchestration = if !read_only && action != "recover" {
         let guard = context.orchestration_guard.try_lock().map_err(|_| AppError::Provisioning(

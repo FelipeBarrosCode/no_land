@@ -8,7 +8,6 @@ use super::{
     docker_stream_transport::{self, RelaySession},
     instance_lifecycle::{ActionAccess, InstanceActionGuard, InstanceLifecycleService},
     remote_exec::RemoteExec,
-    runtime_backend::require_docker_test_build,
     vast_api::VastApiClient,
 };
 use crate::{
@@ -267,7 +266,6 @@ pub async fn prepare_with_transport(
     action: Option<&InstanceActionGuard>,
     selection: RelaySelection,
 ) -> AppResult<PreparedDockerPlay> {
-    require_docker_test_build()?;
     if *PLAY_ADMISSION
         .lock()
         .map_err(|_| AppError::State("Docker Play admission lock unavailable".into()))?
