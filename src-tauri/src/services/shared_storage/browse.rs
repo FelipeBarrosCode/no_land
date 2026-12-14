@@ -484,7 +484,6 @@ async fn resolve_frozen_remote(
         "This PC is unavailable for storage browsing. Start or reconnect it and refresh; last-known options have not been replaced.".into()
     ))?;
     if frozen.docker {
-        crate::services::runtime_backend::require_docker_test_build()?;
         if instance.execution_backend() != Some(crate::models::app_state::ExecutionBackend::Docker)
             || context.state.read().await.credentials.vast_api_key != frozen.api_key
         {

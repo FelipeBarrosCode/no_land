@@ -3093,12 +3093,6 @@ async fn start_docker_play(
     launch_input: Option<&MoonlightStartStreamInput>,
     action: Option<&InstanceActionGuard>,
 ) -> Result<MoonlightStartStreamResponse, FrontendError> {
-    if !cfg!(debug_assertions) {
-        return Err(AppError::InvalidInput(
-            "Docker Play is only available in development builds".into(),
-        )
-        .into());
-    }
     let request_generation = cancel_docker_play(None);
     let api_key = context.load_state().await.credentials.vast_api_key;
     let trust = moonlight
@@ -3997,7 +3991,7 @@ pub async fn get_rented_instances(
             ));
             let embedded_enabled =
                 if backend == Some(crate::models::app_state::ExecutionBackend::Docker) {
-                    cfg!(debug_assertions) && server.is_some() && paired == Some(true)
+                    server.is_some() && paired == Some(true)
                 } else {
                     true
                 };
