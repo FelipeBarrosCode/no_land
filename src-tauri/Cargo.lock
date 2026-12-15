@@ -40,6 +40,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-kw"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69fa2b352dcefb5f7f3a5fb840e02665d311d878955380515e4fd50095dd3d8c"
+dependencies = [
+ "aes",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3053,6 +3062,7 @@ name = "noland-connect"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aes-kw",
  "arboard",
  "async-trait",
  "base64 0.22.1",
@@ -3087,6 +3097,7 @@ dependencies = [
  "raw-window-handle",
  "rcgen",
  "reqwest 0.12.28",
+ "ring",
  "roxmltree",
  "rsa",
  "rustls",
@@ -3113,6 +3124,7 @@ dependencies = [
  "uuid",
  "x25519-dalek",
  "x509-parser",
+ "zeroize",
  "zstd",
 ]
 

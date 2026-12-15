@@ -665,6 +665,7 @@ fn main() {
             services::faststore_transfer::faststore_transfer_test_download,
             services::faststore_transfer::faststore_transfer_test_remote,
             list_storage_providers,
+            services::shared_storage::connection_transfer::transfer_storage_connections,
             save_static_provider_credentials,
             check_shared_storage_bucket_access,
             test_shared_storage_connection,

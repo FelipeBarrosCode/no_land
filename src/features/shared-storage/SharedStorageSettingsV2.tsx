@@ -14,6 +14,7 @@ import type {
 } from "../../lib/types";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 import { QuickSaveAccountCard } from "./QuickSaveAccountCard";
+import { ConnectionTransfer } from "./ConnectionTransfer";
 
 interface Props {
   busy: boolean;
@@ -281,7 +282,9 @@ All data is encrypted before upload and can only be decrypted with your reposito
             {profiles.map(profile => (
               <div key={profile.id} className="rounded border border-[#3f476c] bg-[#0b0f23]/60 p-4">
                 <p className="text-sm font-medium text-gray-100">{profile.displayName}</p>
-                <p className="text-xs text-gray-400">{profile.providerLabel}</p>
+                <p className="text-xs text-gray-400">{profile.providerLabel}
+                  {profile.id.startsWith("token-") && <> · {translateSource("Imported key")}</>}
+                </p>
                 <p className="mt-2 break-all text-xs text-gray-400">{[profile.bucket, profile.prefix].filter(Boolean).join("/")}</p>
                 <p className={profile.destinationReady ? "mt-2 text-xs text-green-400" : "mt-2 text-xs text-amber-300"}>
                   {profile.destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
@@ -316,7 +319,9 @@ All data is encrypted before upload and can only be decrypted with your reposito
           <div className="space-y-3 mb-6">
             <div className="flex items-center justify-between">
               <span className="text-sm text-gray-400">{translate("generated.472590ae974d4c1f")}</span>
-              <span className="text-sm text-neon-lime">{connectedProfile.providerLabel}</span>
+              <span className="text-sm text-neon-lime">{connectedProfile.providerLabel}
+                {connectedProfile.id.startsWith("token-") && <> · {translateSource("Imported key")}</>}
+              </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-sm text-gray-400">{translate("generated.920e413c7d411b61")}</span>
@@ -396,6 +401,15 @@ All data is encrypted before upload and can only be decrypted with your reposito
             </Button>
           </div>
         </Card>
+      )}
+
+      {!selectedProvider && !showProviderPicker && (
+        <ConnectionTransfer
+          busy={busy}
+          canCopy={profiles.some(profile => profile.provider !== "fast_store")}
+          hasFastStore={profiles.some(profile => profile.provider === "fast_store")}
+          onImported={onLoadProfiles}
+        />
       )}
 
       {/* Provider picker */}

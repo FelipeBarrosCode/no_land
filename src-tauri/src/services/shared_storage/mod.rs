@@ -4,6 +4,8 @@ pub(crate) mod analytics;
 pub mod browse;
 mod browse_cache;
 pub(crate) mod bucket_access;
+pub(crate) mod connection_token;
+pub(crate) mod connection_transfer;
 mod deletion;
 pub(crate) mod docker_upload;
 pub(crate) mod drive_destination;
