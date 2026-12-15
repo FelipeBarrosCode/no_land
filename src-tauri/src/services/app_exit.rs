@@ -41,6 +41,18 @@ impl AppExitState {
         self.approved.store(true, Ordering::SeqCst);
     }
 
+    fn approve_without_cleanup(&self) -> Result<(), String> {
+        let mut state = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.pending || !state.presented || state.fallback || state.cleanup_running {
+            return Err("There is no available quit confirmation.".into());
+        }
+        state.pending = false;
+        state.handled = false;
+        state.presented = false;
+        self.approve();
+        Ok(())
+    }
+
     pub fn request(&self) -> Option<u64> {
         let mut state = self.request.lock().unwrap_or_else(|e| e.into_inner());
         if state.pending {
@@ -346,6 +358,16 @@ pub async fn confirm_app_exit(app: AppHandle, window: WebviewWindow) -> Result<(
     destroy_rentals_and_quit(&app, None).await
 }
 
+#[tauri::command]
+pub fn quit_without_stopping_rentals(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can quit the application".into());
+    }
+    app.state::<AppExitState>().approve_without_cleanup()?;
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::AppExitState;
@@ -363,6 +385,22 @@ mod tests {
         state.approve();
         assert!(!state.needs_confirmation(Some(0)));
         assert!(!state.needs_confirmation(None));
+    }
+
+    #[test]
+    fn quitting_without_stopping_rentals_requires_the_rendered_dialog() {
+        let state = AppExitState::default();
+        assert!(state.approve_without_cleanup().is_err());
+
+        state.request();
+        assert!(state.take_request());
+        assert!(state.approve_without_cleanup().is_err());
+        assert!(state.present());
+        assert!(state.approve_without_cleanup().is_ok());
+
+        assert!(!state.needs_confirmation(None));
+        assert!(state.begin_cleanup(None).is_err());
+        assert!(state.request().is_some());
     }
 
     #[test]

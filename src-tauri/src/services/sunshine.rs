@@ -262,6 +262,32 @@ fn encode_standard_timing(mode: DisplayModeSpec) -> Option<[u8; 2]> {
     ])
 }
 
+#[cfg(test)]
+mod edid_generation_tests {
+    use super::{decode_headless_edid_preferred_mode, generate_headless_edid_base64};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    #[test]
+    fn generates_valid_edid_for_detected_display_profile() {
+        let encoded = generate_headless_edid_base64(2940, 1848, 60)
+            .expect("detected display profile should generate an EDID");
+        let bytes = STANDARD
+            .decode(&encoded)
+            .expect("generated EDID should be valid base64");
+
+        assert!(bytes.len() >= 128);
+        assert_eq!(
+            bytes[..128].iter().map(|byte| *byte as u16).sum::<u16>() % 256,
+            0
+        );
+
+        let (width, height, refresh_millihz) =
+            decode_headless_edid_preferred_mode(&encoded).expect("generated EDID should parse");
+        assert_eq!((width, height), (2940, 1848));
+        assert!((59_000..=61_000).contains(&refresh_millihz));
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DisplayProfile {
     pub width: u32,

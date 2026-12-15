@@ -177,9 +177,7 @@ pub async fn launch_instance_software(
     }
     let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
     let is_docker = super::docker_play_instance(context.inner(), instance_id).await?;
-    if is_docker {
-        crate::services::runtime_backend::require_docker_test_build()?;
-    } else {
+    if !is_docker {
         crate::services::runtime_backend::require_streaming_backend(context.inner(), instance_id)
             .await?;
     }

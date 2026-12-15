@@ -1,5 +1,6 @@
 # Runtime-only dependencies; NVIDIA kernel/user driver packages are deliberately absent.
 ca-certificates
+rclone
 python3-minimal
 locales
 tzdata

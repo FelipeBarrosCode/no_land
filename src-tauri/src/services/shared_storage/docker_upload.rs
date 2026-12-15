@@ -67,7 +67,6 @@ pub(super) async fn browse(
 }
 
 pub(crate) async fn remote(context: &AppContext, rental: u64) -> AppResult<RemoteExec> {
-    crate::services::runtime_backend::require_docker_test_build()?;
     let state = context.load_state().await;
     let key = &state.credentials.vast_api_key;
     if key.trim().is_empty() {
@@ -120,7 +119,6 @@ impl Agent {
         remote: &RemoteExec,
         rental: u64,
     ) -> AppResult<Self> {
-        crate::services::runtime_backend::require_docker_test_build()?;
         if !crate::services::docker_play::is_docker(context, rental).await? {
             return Err(AppError::InvalidInput("Rental backend changed".into()));
         }
@@ -178,6 +176,7 @@ impl Agent {
         }))
         .map_err(|e| AppError::Serialization(e.to_string()))?;
         let timeout = Duration::from_secs(if method == "PrepareDeletion" { 315 } else { 90 });
+        let started = tokio::time::Instant::now();
         let output = tokio::time::timeout(timeout, async {
             let mut child = command
                 .spawn()
@@ -197,11 +196,29 @@ impl Agent {
                 .map_err(|e| AppError::Command(e.to_string()))
         })
         .await
-        .map_err(|_| AppError::Timeout("Docker storage request timed out".into()))??;
+        .map_err(|_| {
+            tracing::error!(
+                instance_id = self.rental,
+                method,
+                timeout_seconds = timeout.as_secs(),
+                "Docker storage SSH request timed out"
+            );
+            AppError::Timeout("Docker storage request timed out".into())
+        })??;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::error!(
+                instance_id = self.rental,
+                method,
+                exit_code = ?output.status.code(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                stdout_bytes = output.stdout.len(),
+                stderr = %stderr.trim(),
+                "Docker storage SSH command failed"
+            );
             return Err(AppError::Command(format!(
                 "Docker storage: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                stderr.trim()
             )));
         }
         let value: Value = serde_json::from_slice(&output.stdout)
@@ -210,6 +227,13 @@ impl Agent {
             return Err(AppError::State("Storage response identity changed".into()));
         }
         if let Some(error) = value["error"].as_str() {
+            tracing::error!(
+                instance_id = self.rental,
+                method,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error,
+                "Docker storage agent returned an error"
+            );
             return Err(AppError::Provisioning(error.to_owned()));
         }
         value

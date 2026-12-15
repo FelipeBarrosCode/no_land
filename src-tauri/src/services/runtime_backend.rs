@@ -6,17 +6,7 @@ use crate::{
 
 use super::{app_context::AppContext, vast_api::VastApiClient};
 
-pub(crate) const DOCKER_PROVISIONING_AVAILABLE: bool = cfg!(debug_assertions);
-
-pub(crate) fn require_docker_test_build() -> AppResult<()> {
-    if DOCKER_PROVISIONING_AVAILABLE {
-        Ok(())
-    } else {
-        Err(AppError::InvalidInput(
-            "This Docker operation is only available in development builds.".into(),
-        ))
-    }
-}
+pub(crate) const DOCKER_PROVISIONING_AVAILABLE: bool = true;
 
 pub fn require_new_rental(backend: ExecutionBackend) -> AppResult<()> {
     match backend {
