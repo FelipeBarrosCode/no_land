@@ -1734,6 +1734,510 @@ fn infer_value_type(value: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+mod destruction_integration_tests {
+    use std::{
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        task::JoinHandle,
+    };
+
+    use crate::{
+        models::app_state::{PersistedAppState, ProvisionedServerState},
+        services::{
+            app_config::AppConfig,
+            app_context::{AppContext, OrchestrationStartRequest},
+            state_store::{JsonStateStore, StateStore},
+        },
+    };
+
+    use super::InstanceLifecycleService;
+
+    struct RecordedRequest {
+        line: String,
+        authorization: Option<String>,
+    }
+
+    struct LocalProvider {
+        base_url: String,
+        request: Option<oneshot::Receiver<RecordedRequest>>,
+        release_response: Option<oneshot::Sender<()>>,
+        task: JoinHandle<()>,
+    }
+
+    impl LocalProvider {
+        async fn start(status: &'static str, body: &'static str, hold_response: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("BE-S01-F001 local provider binds only to loopback");
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let (request_tx, request_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+
+            let task = tokio::spawn(async move {
+                let (mut stream, _) = listener
+                    .accept()
+                    .await
+                    .expect("local provider accepts the expected request");
+                let raw = read_request(&mut stream).await;
+                let mut lines = raw.lines();
+                let line = lines.next().unwrap_or_default().to_string();
+                let authorization = lines.find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                });
+                let _ = request_tx.send(RecordedRequest {
+                    line,
+                    authorization,
+                });
+
+                if hold_response {
+                    let _ = release_rx.await;
+                }
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+
+            Self {
+                base_url,
+                request: Some(request_rx),
+                release_response: hold_response.then_some(release_tx),
+                task,
+            }
+        }
+
+        async fn take_request(&mut self) -> RecordedRequest {
+            self.request
+                .take()
+                .expect("provider request is read once")
+                .await
+                .expect("destroy request reaches the loopback provider")
+        }
+
+        fn release_response(&mut self) {
+            if let Some(release) = self.release_response.take() {
+                let _ = release.send(());
+            }
+        }
+
+        async fn finish(&mut self) {
+            tokio::time::timeout(Duration::from_secs(2), &mut self.task)
+                .await
+                .expect("BE-S01-F001 local provider finishes after its one request")
+                .expect("local provider task does not panic");
+        }
+    }
+
+    impl Drop for LocalProvider {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::with_capacity(2048);
+        loop {
+            let mut chunk = [0_u8; 2048];
+            let count = stream
+                .read(&mut chunk)
+                .await
+                .expect("read loopback HTTP request");
+            assert_ne!(count, 0, "request closes before its headers are complete");
+            bytes.extend_from_slice(&chunk[..count]);
+
+            let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+                continue;
+            };
+            let header = std::str::from_utf8(&bytes[..header_end]).unwrap();
+            let content_length = header
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if bytes.len() >= header_end + 4 + content_length {
+                return String::from_utf8(bytes).unwrap();
+            }
+        }
+    }
+
+    struct LifecycleFixture {
+        _root: tempfile::TempDir,
+        context: AppContext,
+        store: Arc<JsonStateStore>,
+    }
+
+    async fn fixture(base_url: &str, initial_state: PersistedAppState) -> LifecycleFixture {
+        let root = tempfile::tempdir().expect("unique lifecycle test state directory");
+        let state_path: PathBuf = root.path().join("state.json");
+        let mut config = AppConfig::default();
+        config.vast_base_url = base_url.to_string();
+        let store = Arc::new(JsonStateStore::new(state_path, config.state_schema_version));
+        store
+            .save_state(&initial_state)
+            .await
+            .expect("persist synthetic state before the service call");
+        let mut context = AppContext::new(config, store.clone(), initial_state);
+        context.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("construct a proxy-free test HTTP client");
+        LifecycleFixture {
+            _root: root,
+            context,
+            store,
+        }
+    }
+
+    fn rental_state(
+        provider_key: &str,
+        active_instance: u64,
+        rentals: &[u64],
+    ) -> PersistedAppState {
+        let mut state = PersistedAppState::default();
+        state.credentials.vast_api_key = provider_key.to_string();
+        state.instance.instance_id = Some(active_instance);
+        state.instance.status = "running".to_string();
+        state.provisioned_servers = rentals
+            .iter()
+            .copied()
+            .map(ProvisionedServerState::new)
+            .collect();
+        state
+    }
+
+    fn assert_delete_request(request: RecordedRequest, instance_id: u64, key: &str) {
+        assert_eq!(
+            request.line,
+            format!("DELETE /api/v0/instances/{instance_id}/ HTTP/1.1"),
+            "BE-S01-F001 must send one target-specific DELETE"
+        );
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some(format!("Bearer {key}").as_str()),
+            "BE-S01-F001 must use only the synthetic account credential"
+        );
+    }
+
+    async fn assert_persisted_state(
+        fixture: &LifecycleFixture,
+        expected: &PersistedAppState,
+        case_id: &str,
+    ) {
+        let memory = fixture.context.load_state().await;
+        let durable = fixture
+            .store
+            .load_state()
+            .await
+            .expect("read isolated test state from disk");
+        assert_eq!(
+            serde_json::to_value(memory).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+            "{case_id}: in-memory state must match the expected state"
+        );
+        assert_eq!(
+            serde_json::to_value(durable).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+            "{case_id}: durable state must match the expected state"
+        );
+    }
+
+    // BE-S01-F001-T004 — destroying rental 43 must not cancel or wait for provisioning rental 42.
+    #[tokio::test]
+    async fn be_s01_f001_t004_destroy_unrelated_rental_without_cancelling_provisioning() {
+        let mut provider = LocalProvider::start("204 No Content", "", false).await;
+        let state = rental_state("synthetic-account-43", 42, &[42, 43]);
+        let fixture = fixture(&provider.base_url, state).await;
+        *fixture.context.orchestration_guard.lock().await = true;
+        fixture
+            .context
+            .provisioning_instance_id
+            .store(42, Ordering::SeqCst);
+        *fixture.context.pending_start.lock().await =
+            Some(OrchestrationStartRequest::ExistingInstance(43));
+
+        let teardown_ran = Arc::new(AtomicBool::new(false));
+        let teardown_probe = teardown_ran.clone();
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let reservation =
+                InstanceLifecycleService::reserve_destroy(&fixture.context, 43).await?;
+            assert!(
+                !fixture.context.cancel_requested.load(Ordering::SeqCst),
+                "BE-S01-F001-T004: unrelated destruction must not cancel target 42"
+            );
+            assert_eq!(
+                fixture
+                    .context
+                    .provisioning_instance_id
+                    .load(Ordering::SeqCst),
+                42,
+                "BE-S01-F001-T004: active provisioning identity is preserved"
+            );
+            assert!(fixture.context.pending_start.lock().await.is_none());
+            InstanceLifecycleService::destroy_instance(
+                &fixture.context,
+                reservation,
+                "synthetic-account-43",
+                async move {
+                    teardown_probe.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+        })
+        .await
+        .expect("BE-S01-F001-T004: unrelated destroy does not wait for target 42");
+        result.expect("synthetic 204 response confirms destruction");
+
+        let request = provider.take_request().await;
+        assert_delete_request(request, 43, "synthetic-account-43");
+        provider.finish().await;
+        assert!(teardown_ran.load(Ordering::SeqCst));
+        assert!(
+            !fixture.context.cancel_requested.load(Ordering::SeqCst),
+            "BE-S01-F001-T004: cancel_requested remains false"
+        );
+        assert!(
+            *fixture.context.orchestration_guard.lock().await,
+            "BE-S01-F001-T004: provisioning remains active"
+        );
+        assert_eq!(
+            fixture
+                .context
+                .provisioning_instance_id
+                .load(Ordering::SeqCst),
+            42
+        );
+        let resulting_state = fixture.context.load_state().await;
+        assert_eq!(resulting_state.instance.instance_id, Some(42));
+        assert!(resulting_state
+            .provisioned_servers
+            .iter()
+            .any(|rental| rental.instance_id == 42));
+        assert!(!resulting_state
+            .provisioned_servers
+            .iter()
+            .any(|rental| rental.instance_id == 43));
+    }
+
+    async fn provider_failure_preserves_state_and_releases_reservation(
+        status: &'static str,
+        body: &'static str,
+        scenario: &'static str,
+        instance_id: u64,
+    ) {
+        let mut provider = LocalProvider::start(status, body, false).await;
+        let provider_key = format!("synthetic-account-{instance_id}");
+        let initial_state = rental_state(&provider_key, instance_id, &[instance_id]);
+        let fixture = fixture(&provider.base_url, initial_state.clone()).await;
+        let reservation = InstanceLifecycleService::reserve_destroy(&fixture.context, instance_id)
+            .await
+            .expect("reserve synthetic rental before provider failure");
+
+        let teardown_ran = Arc::new(AtomicBool::new(false));
+        let teardown_probe = teardown_ran.clone();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            InstanceLifecycleService::destroy_instance(
+                &fixture.context,
+                reservation,
+                &provider_key,
+                async move {
+                    teardown_probe.store(true, Ordering::SeqCst);
+                },
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("BE-S01-F001-T005 ({scenario}): local provider request timed out")
+        });
+        assert!(
+            result.is_err(),
+            "BE-S01-F001-T005 ({scenario}): provider failure must be returned"
+        );
+        assert!(
+            !teardown_ran.load(Ordering::SeqCst),
+            "BE-S01-F001-T005 ({scenario}): teardown is forbidden before positive provider confirmation"
+        );
+        assert_persisted_state(&fixture, &initial_state, "BE-S01-F001-T005").await;
+
+        let retry = InstanceLifecycleService::reserve_destroy(&fixture.context, instance_id)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("BE-S01-F001-T005 ({scenario}): reservation released for retry: {error}")
+            });
+        drop(retry);
+
+        let request = provider.take_request().await;
+        assert_delete_request(request, instance_id, &provider_key);
+        provider.finish().await;
+    }
+
+    // BE-S01-F001-T005 — a terminal HTTP 200 without success is not confirmation.
+    #[tokio::test]
+    async fn be_s01_f001_t005_false_ack_preserves_state_and_allows_retry() {
+        provider_failure_preserves_state_and_releases_reservation(
+            "200 OK",
+            r#"{"success":false}"#,
+            "HTTP 200 with success=false",
+            4201,
+        )
+        .await;
+    }
+
+    // BE-S01-F001-T005 — an HTTP server error must not trigger local cleanup.
+    #[tokio::test]
+    async fn be_s01_f001_t005_server_error_preserves_state_and_allows_retry() {
+        provider_failure_preserves_state_and_releases_reservation(
+            "503 Service Unavailable",
+            r#"{"error":"synthetic failure"}"#,
+            "HTTP 503",
+            4202,
+        )
+        .await;
+    }
+
+    // BE-S01-F001-T006 — a confirmed DELETE clears only the selected rental, after acknowledgement.
+    #[tokio::test]
+    async fn be_s01_f001_t006_confirmed_delete_cleans_only_the_selected_rental() {
+        let mut provider = LocalProvider::start("204 No Content", "", true).await;
+        let mut initial_state = rental_state("synthetic-account-42", 42, &[42, 43]);
+        initial_state.instance.feedback_session_id = Some("synthetic-session-42".into());
+        initial_state.moonlight.configured = true;
+        initial_state.moonlight.session_state = "streaming".into();
+        initial_state.post_wireguard_setup.current_instance_id = Some(42);
+        let fixture = fixture(&provider.base_url, initial_state.clone()).await;
+        let reservation = InstanceLifecycleService::reserve_destroy(&fixture.context, 42)
+            .await
+            .expect("reserve selected synthetic rental");
+        let teardown_ran = Arc::new(AtomicBool::new(false));
+        let teardown_probe = teardown_ran.clone();
+        let context = fixture.context.clone();
+        let destroy = tokio::spawn(async move {
+            InstanceLifecycleService::destroy_instance(
+                &context,
+                reservation,
+                "synthetic-account-42",
+                async move {
+                    teardown_probe.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+        });
+
+        let request = provider.take_request().await;
+        assert_delete_request(request, 42, "synthetic-account-42");
+        assert!(
+            !teardown_ran.load(Ordering::SeqCst),
+            "BE-S01-F001-T006: teardown waits for provider acknowledgement"
+        );
+        assert_persisted_state(&fixture, &initial_state, "BE-S01-F001-T006-before-ack").await;
+
+        provider.release_response();
+        let result = tokio::time::timeout(Duration::from_secs(3), destroy)
+            .await
+            .expect("BE-S01-F001-T006: held local acknowledgement is bounded")
+            .expect("destroy task does not panic");
+        result.expect("204 No Content positively confirms provider deletion");
+        provider.finish().await;
+        assert!(teardown_ran.load(Ordering::SeqCst));
+
+        let resulting_state = fixture.context.load_state().await;
+        assert_eq!(
+            resulting_state.credentials.vast_api_key,
+            "synthetic-account-42"
+        );
+        assert_eq!(resulting_state.instance.instance_id, None);
+        assert_eq!(resulting_state.instance.feedback_session_id, None);
+        assert!(!resulting_state.moonlight.configured);
+        assert_eq!(resulting_state.moonlight.session_state, "idle");
+        assert_eq!(
+            resulting_state.post_wireguard_setup.current_instance_id,
+            None
+        );
+        assert_eq!(
+            resulting_state
+                .provisioned_servers
+                .iter()
+                .map(|rental| rental.instance_id)
+                .collect::<Vec<_>>(),
+            vec![43],
+            "BE-S01-F001-T006: unrelated rental 43 remains"
+        );
+        let durable_state = fixture.store.load_state().await.unwrap();
+        assert_eq!(durable_state.instance.instance_id, None);
+        assert_eq!(
+            durable_state
+                .provisioned_servers
+                .iter()
+                .map(|rental| rental.instance_id)
+                .collect::<Vec<_>>(),
+            vec![43],
+            "BE-S01-F001-T006: selected-target cleanup is persisted"
+        );
+    }
+
+    // BE-S01-F001-T007 — an account switch while DELETE is pending suppresses stale-account cleanup.
+    #[tokio::test]
+    async fn be_s01_f001_t007_account_switch_during_delete_preserves_new_account_state() {
+        let mut provider = LocalProvider::start("204 No Content", "", true).await;
+        let account_a_state = rental_state("synthetic-account-A", 4207, &[4207]);
+        let fixture = fixture(&provider.base_url, account_a_state).await;
+        let reservation = InstanceLifecycleService::reserve_destroy(&fixture.context, 4207)
+            .await
+            .expect("reserve account A rental");
+        let context = fixture.context.clone();
+        let destroy = tokio::spawn(async move {
+            InstanceLifecycleService::destroy_instance(
+                &context,
+                reservation,
+                "synthetic-account-A",
+                async {},
+            )
+            .await
+        });
+
+        let request = provider.take_request().await;
+        assert_delete_request(request, 4207, "synthetic-account-A");
+
+        let mut account_b_state = rental_state("synthetic-account-B", 99, &[99]);
+        account_b_state.instance.feedback_session_id = Some("synthetic-session-B".into());
+        account_b_state.provisioned_servers[0].feedback_journal_ref =
+            Some("synthetic-journal-B".into());
+        fixture
+            .context
+            .update_state(|state| *state = account_b_state.clone())
+            .await
+            .expect("switch to synthetic account B while provider response is held");
+        assert_persisted_state(&fixture, &account_b_state, "BE-S01-F001-T007-before-ack").await;
+
+        provider.release_response();
+        let result = tokio::time::timeout(Duration::from_secs(3), destroy)
+            .await
+            .expect("BE-S01-F001-T007: held local acknowledgement is bounded")
+            .expect("destroy task does not panic");
+        result.expect("provider confirms DELETE authorized with account A");
+        provider.finish().await;
+        assert_persisted_state(&fixture, &account_b_state, "BE-S01-F001-T007-after-ack").await;
+    }
+}
+
 fn requires_restart(key: &str) -> bool {
     matches!(
         key,

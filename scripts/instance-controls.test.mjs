@@ -153,6 +153,46 @@ test('storage allocation uses the selected card capacity without rounding above 
   assert.equal(storage.isValidStorageAllocation('30', 29), false);
   assert.equal(storage.isValidStorageAllocation('31', 80, 32), false);
   assert.equal(storage.isValidStorageAllocation('32', 80, 32), true);
+
+  // FE-S01-F001-T001 — retain the nearest inclusive bounds and degenerate intervals.
+  for (const [id, input, max, min, expected] of [
+    ['V01', '31', 80, 32, false],
+    ['V02', '32', 80, 32, true],
+    ['V03', '33', 80, 32, true],
+    ['V04', '79', 80, 32, true],
+    ['V05', '80', 80, 32, true],
+    ['V06', '81', 80, 32, false],
+    ['V07', '32', 32, 32, true],
+    ['V08', '31', 31, 32, false],
+    ['V09', '30', 29, 30, false],
+  ]) {
+    assert.equal(
+      storage.isValidStorageAllocation(input, max, min),
+      expected,
+      `FE-S01-F001-T001-${id}: ${input} GB in [${min}, ${max}]`,
+    );
+  }
+
+  // FE-S01-F001-T002 — finite flooring/clamping and non-finite fallback.
+  for (const [id, input, expected] of [
+    ['V01', -Infinity, 0],
+    ['V02', -1, 0],
+    ['V03', 0, 0],
+    ['V04', 1, 1],
+    ['V05', 80.9, 80],
+    ['V06', 9999.9, 9999],
+    ['V07', 10000, 10000],
+    ['V08', 10000.1, 10000],
+    ['V09', 20000, 10000],
+    ['V10', NaN, 0],
+    ['V11', Infinity, 0],
+  ]) {
+    assert.equal(
+      storage.storageAllocationLimit(input),
+      expected,
+      `FE-S01-F001-T002-${id}: capacity ${input}`,
+    );
+  }
 });
 
 test('Docker and KVM share the card and confirmation but only submit to their own backend', async () => {
@@ -322,6 +362,180 @@ test('Docker and KVM share the card and confirmation but only submit to their ow
   resolveRental('82');
   await new Promise(setImmediate);
   assert.ok(find(render(), (node) => node?.props?.children === 'offers.docker.created'));
+});
+
+// FE-S01-F002-T001 — stale 150 GB quote cannot rent after the input changes to 151 GB.
+test('FE-S01-F002-T001 blocks a stale Docker quote while the replacement quote is pending', async () => {
+  const slots = [];
+  let cursor = 0;
+  let quoteResult = { quote: { quoteId: 'quote-150', storageGb: 150, hourlyMicrousd: 185_000,
+    templateHash: 'template', launchMode: 'jupyter' }, loading: false };
+  const quoteRequests = [];
+  const rentCalls = [];
+  const acceptedRentals = [];
+  const offer = {
+    executionBackend: 'docker',
+    candidateKey: 'vast:docker:43:on-demand',
+    gpuName: 'GPU 43',
+    hourlyPrice: 0.185,
+    gpuRamMb: 8192,
+    reliability: 0.98,
+    availableStorageGb: 200,
+    hostLabel: 'Synthetic host',
+    locationLabel: 'Synthetic location',
+    gpuCount: 1,
+    cpuName: 'Synthetic CPU',
+    cpuCores: 8,
+    internetDownMbps: 100,
+    internetUpMbps: 50,
+  };
+  const market = {
+    marketId: 'market',
+    storageGb: 150,
+    minimumStorageGb: 32,
+    totalOffers: 1,
+    coverage: { partitions: [] },
+    offers: [{ offer, hourlyMicrousd: 185_000 }],
+    page: 1,
+    hasNextPage: false,
+    availableCountries: [],
+    provisioningAvailable: true,
+  };
+  function useState(initial) {
+    const index = cursor++;
+    if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
+    return [slots[index], (next) => {
+      slots[index] = typeof next === 'function' ? next(slots[index]) : next;
+    }];
+  }
+  function useRef(initial) {
+    const index = cursor++;
+    if (!(index in slots)) slots[index] = { current: initial };
+    return slots[index];
+  }
+  const { ServerPickerModal } = compile(read('src/features/servers/ServerPickerModal.tsx'), {
+    react: { useState, useRef, useMemo: (run) => run(), useEffect() {} },
+    '../../components/ui/Button': { Button: 'button' },
+    '../../components/ui/Card': { Card: 'article' },
+    '../../components/ui/ModalFrame': { ModalFrame: 'div', ModalBody: 'div' },
+    '../../components/ui/AIPromptHelper': { AIPromptHelper: 'span' },
+    '../../components/ui/Dropdown': { Dropdown: 'dropdown', DropdownOption: 'country-option' },
+    '../../prompts/appPrompts': { APP_PROMPTS: {} },
+    '../../lib/i18n': { translate: (key) => key, translateSource: (text) => text },
+    '../../lib/feedbackModel': { feedbackMachineId: () => null },
+    '../../lib/storageAllocation': storage,
+    '../feedback/MachineFeedback': { MachineFeedback: 'span' },
+    '../feedback/MachineReviewsModal': { MachineReviewsModal: 'div' },
+    '../feedback/FeedbackProgramModal': { FeedbackProgramModal: 'feedback-dialog' },
+    '../feedback/feedbackStore': { useFeedbackStore: (select) => select({ retryReads() {} }) },
+    '../feedback/useFeedbackSummaries': { useFeedbackSummaries: () => ({ summaries: {} }) },
+    './useDockerTestOffers': {
+      useDockerTestOffers: () => ({
+        available: true,
+        loading: false,
+        page: 1,
+        setPage() {},
+        refresh() {},
+        market,
+      }),
+      useDockerStorageQuote: (request) => {
+        quoteRequests.push(request);
+        return request?.storageGb === 150 ? {
+          quote: { quoteId: 'quote-150', storageGb: 150, hourlyMicrousd: 185_000,
+            templateHash: 'template', launchMode: 'jupyter' },
+          loading: false,
+        } : quoteResult;
+      },
+      dockerRentalError: () => 'synthetic error',
+    },
+    '../../lib/tauri': {
+      invokeSafe: (command, payload) => {
+        if (command === 'list_market_country_codes') return Promise.resolve([]);
+        rentCalls.push({ command, payload });
+        return Promise.resolve('rental-81');
+      },
+    },
+  }, { window: { addEventListener() {}, removeEventListener() {} } });
+  const render = () => {
+    cursor = 0;
+    return ServerPickerModal({
+      open: true,
+      onClose() {},
+      offers: [],
+      offersCoverage: null,
+      selectedOfferKey: null,
+      serverPreferences: { dockerTemplateHash: 'template', storageGb: 150, geolocationCountryCode: 'GLOBAL' },
+      storageGb: 150,
+      availableCountries: [],
+      searchingOffers: false,
+      offersPage: 1,
+      offersHasNextPage: false,
+      busy: false,
+      onSearchOffers: async () => {},
+      onNextPage: async () => {},
+      onPreviousPage: async () => {},
+      onManualLocationSave: async () => {},
+      onSelectOffer: async () => {},
+      onDockerTestRent: (request) => {
+        void request.then((id) => acceptedRentals.push(id));
+      },
+      onUpdateServerPreferences: async () => {},
+    });
+  };
+  function find(node, predicate) {
+    if (Array.isArray(node)) return node.map((child) => find(child, predicate)).find(Boolean);
+    return predicate(node) ? node : node?.props && find(node.props.children, predicate);
+  }
+  const button = (tree, label) => find(
+    tree,
+    (node) => node?.type === 'button' && node.props.children === label,
+  ).props;
+  const storageInput = (tree) => find(
+    tree,
+    (node) => node?.type === 'input' && node.props['aria-describedby'] === 'storage-allocation-range',
+  ).props;
+
+  button(render(), 'runtime.docker').onClick();
+  button(render(), 'generated.8187bebd12c29bf6').onClick();
+  const quote150Tree = render();
+  const staleConfirm = button(quote150Tree, 'offers.rental.confirm');
+  assert.equal(staleConfirm.disabled, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(quoteRequests.at(-1))), {
+    marketId: 'market',
+    candidateKey: offer.candidateKey,
+    storageGb: 150,
+  });
+
+  storageInput(quote150Tree).onChange({ target: { value: '151' } });
+  quoteResult = { quote: null, loading: true };
+  const pending151Tree = render();
+  const pendingConfirm = button(pending151Tree, 'offers.rental.confirm');
+  assert.equal(pendingConfirm.disabled, true, 'the changed capacity waits for its replacement quote');
+  assert.deepEqual(JSON.parse(JSON.stringify(quoteRequests.at(-1))), {
+    marketId: 'market',
+    candidateKey: offer.candidateKey,
+    storageGb: 151,
+  });
+
+  staleConfirm.onClick();
+  assert.deepEqual(rentCalls, [], 'the old handler must re-read the input ref before rent');
+
+  quoteResult = {
+    quote: { quoteId: 'quote-151', storageGb: 151, hourlyMicrousd: 186_000,
+      templateHash: 'template', launchMode: 'jupyter' },
+    loading: false,
+  };
+  const currentConfirm = button(render(), 'offers.rental.confirm');
+  assert.equal(currentConfirm.disabled, false);
+  currentConfirm.onClick();
+  assert.equal(rentCalls.length, 1);
+  assert.equal(rentCalls[0].command, 'rent_docker_test_offer');
+  assert.deepEqual(JSON.parse(JSON.stringify(rentCalls[0].payload)), {
+    quoteId: 'quote-151',
+    candidateKey: offer.candidateKey,
+  });
+  await Promise.resolve();
+  assert.deepEqual(acceptedRentals, ['rental-81']);
 });
 
 function terminalHarness(open) {

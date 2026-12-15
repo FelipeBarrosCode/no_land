@@ -53,6 +53,45 @@ pub(super) fn require_kvm_backend(
     }
 }
 
+#[cfg(test)]
+mod admission_tests {
+    use super::require_kvm_backend;
+    use crate::{errors::AppError, models::app_state::ExecutionBackend};
+
+    #[test]
+    fn be_s04_f001_t001_fails_closed_for_docker_and_unconfirmed_backends() {
+        assert!(
+            require_kvm_backend(Some(ExecutionBackend::Kvm), 42, "VM connection switching").is_ok()
+        );
+
+        let docker_error = require_kvm_backend(
+            Some(ExecutionBackend::Docker),
+            42,
+            "VM connection switching",
+        )
+        .expect_err("Docker must not be treated as a KVM rental");
+        let unknown_error = require_kvm_backend(None, 42, "VM connection switching")
+            .expect_err("an unconfirmed backend must not be treated as KVM");
+
+        let docker_message = match docker_error {
+            AppError::InvalidInput(message) => message,
+            other => panic!("Docker admission returned an unexpected error: {other}"),
+        };
+        let unknown_message = match unknown_error {
+            AppError::InvalidInput(message) => message,
+            other => panic!("unknown-backend admission returned an unexpected error: {other}"),
+        };
+        assert!(docker_message.contains("Docker rental 42"));
+        assert!(docker_message.contains("socket-only streaming relay"));
+        assert!(unknown_message.contains("confirmed KVM backend"));
+        assert!(unknown_message.contains("Refresh rental details"));
+        assert_ne!(
+            docker_message, unknown_message,
+            "Docker and unconfirmed-backend failures must remain distinguishable"
+        );
+    }
+}
+
 async fn deactivate_turn_allocations(context: &AppContext) -> Result<(), FrontendError> {
     let active_turn_instances = context
         .load_state()

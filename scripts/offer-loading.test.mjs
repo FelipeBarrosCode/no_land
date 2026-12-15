@@ -125,6 +125,108 @@ for (const [desktop, url] of [
   assert.equal(render().available, false, 'an ordinary browser cannot call the native marketplace');
 });
 
+// FE-S01-F002-T002 — an obsolete quote resolves after the replacement request starts.
+test('FE-S01-F002-T002 does not expose a late quote for the previous request key', async () => {
+  const hooks = [];
+  const timers = new Map();
+  const calls = [];
+  const resolvers = new Map();
+  let cursor = 0;
+  let timerId = 0;
+  function useState(initial) {
+    const index = cursor++;
+    if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial;
+    return [hooks[index], (next) => {
+      hooks[index] = typeof next === 'function' ? next(hooks[index]) : next;
+    }];
+  }
+  const modules = {
+    react: {
+      useState,
+      useEffect: (run, dependencies) => {
+        const index = cursor++;
+        const previous = hooks[index];
+        if (!previous || dependencies.some((value, i) => !Object.is(value, previous.dependencies[i]))) {
+          previous?.cleanup?.();
+          hooks[index] = { dependencies, cleanup: run() };
+        }
+      },
+    },
+    '../../lib/i18n': { translate: (key) => key },
+    '../../lib/tauri': {
+      invokeSafe: (command, payload) => {
+        calls.push({ command, payload });
+        return new Promise((resolve) => resolvers.set(payload.storageGb, resolve));
+      },
+    },
+  };
+  const window = {
+    setTimeout: (fn) => {
+      const id = ++timerId;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => timers.delete(id),
+  };
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(read('src/features/servers/useDockerTestOffers.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, { exports, require: (name) => modules[name], window });
+  const render = (request) => {
+    cursor = 0;
+    return exports.useDockerStorageQuote(request);
+  };
+  const fireTimers = () => {
+    for (const [id, fn] of [...timers]) {
+      timers.delete(id);
+      fn();
+    }
+  };
+  const flushPromises = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  const requestA = { marketId: 'market', candidateKey: 'candidate', storageGb: 150 };
+  const requestB = { marketId: 'market', candidateKey: 'candidate', storageGb: 151 };
+  const quoteA = { quoteId: 'quote-150', storageGb: 150 };
+  const quoteB = { quoteId: 'quote-151', storageGb: 151 };
+
+  assert.deepEqual(JSON.parse(JSON.stringify(render(requestA))), { quote: null, loading: true, error: null });
+  fireTimers();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), {
+    command: 'quote_docker_test_offer',
+    payload: requestA,
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(render(requestB))), { quote: null, loading: true, error: null });
+  fireTimers();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), {
+    command: 'quote_docker_test_offer',
+    payload: requestB,
+  });
+  assert.equal(timers.size, 0);
+
+  resolvers.get(150)(quoteA);
+  await flushPromises();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(render(requestB))),
+    { quote: null, loading: true, error: null },
+    'the previous quote stays hidden while the current request is unresolved',
+  );
+
+  resolvers.get(151)(quoteB);
+  await flushPromises();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(render(requestB))),
+    { quote: quoteB, loading: false, error: null },
+    'only the quote matching the current market/candidate/storage key is exposed',
+  );
+  assert.equal(calls.some(({ command }) => command === 'rent_docker_test_offer'), false);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(render(null))), { quote: null, loading: false, error: null });
+  assert.equal(timers.size, 0, 'effect cleanup leaves no scheduled quote timers');
+});
+
 test('Docker verifies precompiled artifacts before remote setup and never calls the Sunshine builder', () => {
   const source = read('src-tauri/src/services/docker_provisioning.rs');
   const readSunshine = source.indexOf('artifacts::read(artifacts::Kind::Sunshine, architecture)');
