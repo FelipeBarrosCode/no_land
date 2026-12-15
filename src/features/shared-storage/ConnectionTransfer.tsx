@@ -61,7 +61,7 @@ export function ConnectionTransfer({ busy, canCopy, hasFastStore, onImported }: 
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h3 className="font-display text-lg text-neon-cyan">{translateSource("Transfer connections")}</h3>
-          <p className="mt-1 text-sm text-gray-400">{translateSource("Move cloud sign-ins and backup keys between No Land and QuickSave.")}</p>
+          <p className="mt-1 text-sm text-gray-400">{translateSource("Copy cloud sign-ins and backup keys to another computer. Use the same app on both computers or switch between QuickSave and No Land.")}</p>
           {hasFastStore && <p className="text-sm text-gray-400">{translateSource("FastStore requires a separate sign-in.")}</p>}
         </div>
         {!mode && <div className="flex flex-wrap gap-3">
