@@ -36,7 +36,8 @@ pub struct PersistedAppState {
     pub shared_storage: SharedStorageState,
     #[serde(default)]
     pub shared_storage_profiles: Vec<crate::models::application_bundle::ProfileReference>,
-    #[serde(default)]
+    // App-state replies go to webviews. Only the native vault serializes these.
+    #[serde(default, skip_serializing)]
     pub shared_storage_credentials: SharedStorageCredentialState,
     #[serde(default)]
     pub auto_shutdown: AutoShutdownState,
@@ -1178,9 +1179,8 @@ pub struct SharedStorageCredentialState {
     pub profiles: HashMap<String, SharedStorageProfileSecret>,
     #[serde(default)]
     pub oauth_sessions: HashMap<String, SharedStorageOAuthSessionSecret>,
-    /// App-wide repository key shared across all storage providers. It is
-    /// independent of any single provider session, so disconnecting a
-    /// provider never removes the ability to decrypt existing backups.
+    /// Main key for locally created profiles. Token imports use their own
+    /// per-profile keys and never supply or overwrite this value.
     #[serde(default)]
     pub repository_key_hex: String,
 }
@@ -1191,6 +1191,7 @@ pub struct SharedStorageProfileSecret {
     pub credentials: crate::models::application_bundle::StorageCredential,
     #[serde(default)]
     pub provider_fields: HashMap<String, String>,
+    /// Authoritative for token imports, legacy fallback for local profiles.
     pub repository_key_hex: String,
 }
 

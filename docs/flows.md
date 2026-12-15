@@ -140,6 +140,21 @@ Capabilities:
 - dry-run restore planning
 - restore job execution and polling
 
+### Transfer saved connections between computers
+
+In **Settings → Cloud Storage → Transfer connections**, select **Copy token**,
+choose a new passphrase (at least 12 characters) and confirm the native prompt.
+Paste the token in **Import token** on the other computer, in either No Land
+or QuickSave's **Restore** page. Send the passphrase separately. Anyone with
+both can recover all included cloud credentials and backup keys.
+
+The reusable encrypted JWT contains each standalone storage profile, destination,
+credentials and effective repository key. FastStore requires a separate sign-in.
+Existing connections and the local main key stay in place. Imported connections
+use their own keys, including after re-export, and start without destination
+verification. Reimport skips existing profile identities. Verify the destination
+before backing up; expired or rotated credentials may require a new sign-in.
+
 ## 11) Launch library flow
 
 1. The instance-card Play button opens the launch library instead of starting a stream immediately.
