@@ -37,7 +37,8 @@ use std::{
     sync::OnceLock,
     time::Duration,
 };
-use tauri::Manager;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -119,6 +120,94 @@ fn previews() -> &'static Mutex<HashMap<Uuid, Preview>> {
 
 fn storage_error(error: impl std::fmt::Display) -> AppError {
     AppError::State(error.to_string())
+}
+
+const ACTIVITY_CONFLICT: &str =
+    "another PC has active or interrupted Shared Storage work; finish or resolve it before continuing";
+
+pub fn is_activity_conflict(error: &AppError) -> bool {
+    let message = match error {
+        AppError::Provisioning(message) | AppError::State(message) => message,
+        _ => return false,
+    };
+    message.contains(ACTIVITY_CONFLICT)
+}
+
+/// Reconcile one authenticated stale activity only after fresh local/remote
+/// liveness checks and a per-attempt native confirmation. The caller may retry
+/// the rejected operation once after this returns successfully.
+pub async fn reconcile_conflicting_activity(
+    app: &AppHandle,
+    context: &AppContext,
+    remote: &RemoteExec,
+    instance_id: u64,
+) -> AppResult<()> {
+    let (drive, _, _, _) = connect(context).await?;
+    let (activities, pending_deletion) =
+        tokio::try_join!(drive.activities(), drive.has_pending_deletion())
+            .map_err(storage_error)?;
+    if pending_deletion || activities.len() != 1 {
+        return Err(AppError::State(
+            "Automatic lock reconciliation stopped: the repository has pending deletion metadata or multiple activity claims; inspect and resolve them explicitly.".into(),
+        ));
+    }
+
+    let proof = observation(context, remote, instance_id, false).await?;
+    if proof.active_operations != 0
+        || !proof.local_admission_unlocked
+        || proof.all_owned_instance_ids != [instance_id]
+    {
+        return Err(AppError::State(
+            "Automatic lock reconciliation stopped because the remote agent, local admission lock, or complete provider inventory is not idle.".into(),
+        ));
+    }
+    let activity = activities[0].clone();
+    select_recovery_claim(activities, activity.claim_id)?;
+
+    if !confirm_stopped_writers(app).await? {
+        return Err(AppError::Cancelled);
+    }
+
+    // prepare/recover repeat the liveness and authenticated-snapshot checks;
+    // the preview is bound to this exact claim and current account/profile.
+    let preview = prepare(
+        app,
+        context,
+        remote,
+        instance_id,
+        &activity.claim_id.to_string(),
+        None,
+    )
+    .await?;
+    if preview["retained_claim_count"].as_u64() != Some(0) {
+        return Err(AppError::State(
+            "Another Shared Storage claim appeared during reconciliation; no claim was removed. Inspect and resolve activity explicitly.".into(),
+        ));
+    }
+    let preview_id = preview["preview_id"]
+        .as_str()
+        .ok_or_else(|| AppError::State("Lock recovery preview was not created.".into()))?;
+    recover(app, context, remote, instance_id, preview_id, true).await?;
+    Ok(())
+}
+
+async fn confirm_stopped_writers(app: &AppHandle) -> AppResult<bool> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(
+            "A Shared Storage conflict was found. The app verified there are no active remote operations, the remote repository lock is idle, and this is the only rented PC on the account. This cannot detect external clients. Confirm only if all other PCs, clients, and external writers are stopped and their requests have settled. No files or backups will be deleted.",
+        )
+        .title("Reconcile interrupted Shared Storage activity?")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Reconcile lock".into(),
+            "Cancel".into(),
+        ))
+        .show(move |confirmed| {
+            let _ = sender.send(confirmed);
+        });
+    receiver.await.map_err(|_| {
+        AppError::State("Shared Storage reconciliation confirmation was unavailable.".into())
+    })
 }
 
 fn select_recovery_claim(
@@ -257,13 +346,19 @@ async fn observation(
     );
     // NOT get_rented_instances/MCP instances_list: those hide stopped and
     // unregistered PCs and therefore cannot prove that foreign writers stopped.
-    let (instances, health, local_admission_unlocked) =
+    let (instances, (health, local_admission_unlocked)) =
         tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::try_join!(
-                vast.list_instances(),
-                call_agent_raw(remote, "GetHealth", json!({})),
-                repository_admission_idle(remote),
-            )
+            tokio::try_join!(vast.list_instances(), async {
+                if super::docker_upload::selected(context, instance_id).await {
+                    super::docker_upload::recovery_liveness(context, remote, instance_id).await
+                } else {
+                    let (health, unlocked) = tokio::try_join!(
+                        call_agent_raw(remote, "GetHealth", json!({})),
+                        repository_admission_idle(remote),
+                    )?;
+                    Ok::<_, AppError>((health, unlocked))
+                }
+            },)
         })
         .await
         .map_err(|_| {
@@ -529,6 +624,20 @@ pub async fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_reconciliation_only_handles_the_exact_activity_conflict() {
+        let conflict = format!("conflict: {ACTIVITY_CONFLICT}");
+        assert!(is_activity_conflict(&AppError::State(conflict.clone())));
+        assert!(is_activity_conflict(&AppError::Provisioning(conflict)));
+        assert!(!is_activity_conflict(&AppError::State(
+            "repository has unfinished deletion".into()
+        )));
+        assert!(!is_activity_conflict(&AppError::Timeout(
+            ACTIVITY_CONFLICT.into()
+        )));
+    }
+
     fn activity(owner: &str) -> RepositoryActivity {
         RepositoryActivity {
             claim_id: Uuid::new_v4(),

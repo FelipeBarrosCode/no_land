@@ -24,3 +24,7 @@ regexes = [
 commits = [
   "e8bf6ae9b7f3427ba99abc818ac1dd145916f1a4",
 ]
+fingerprints = [
+  "cc405b1b8cb5b40e6bc18337f446015ba2d02624:MArkedown-test-files/BASELINE.md:generic-api-key:64",
+  "cc405b1b8cb5b40e6bc18337f446015ba2d02624:network-agent/src/transport/websocket.rs:generic-api-key:849",
+]

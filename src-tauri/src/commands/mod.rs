@@ -5452,21 +5452,43 @@ pub async fn list_instance_shared_storage_objects(
 
 #[tauri::command]
 pub async fn sync_instance_from_shared_storage_selected(
+    app: AppHandle,
     context: State<'_, AppContext>,
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageSyncSelectionRequest,
 ) -> Result<String, FrontendError> {
-    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+    let result = crate::services::shared_storage::analytics::PERSIST_ANALYTICS
         .scope(
             cfg!(debug_assertions) && payload.persist_analytics,
             InstanceLifecycleService::sync_instance_from_shared_storage_selected(
                 context.inner(),
                 instance_id,
-                payload.selected_paths,
+                payload.selected_paths.clone(),
             ),
         )
-        .await
-        .map_err(Into::into)
+        .await;
+    match result {
+        Err(error)
+            if crate::services::shared_storage::lock_recovery::is_activity_conflict(&error) =>
+        {
+            let remote = shared_storage_remote_for_instance(context.inner(), instance_id).await?;
+            crate::services::shared_storage::lock_recovery::reconcile_conflicting_activity(
+                &app,
+                context.inner(),
+                &remote,
+                instance_id,
+            )
+            .await?;
+            InstanceLifecycleService::sync_instance_from_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            )
+            .await
+            .map_err(Into::into)
+        }
+        other => other.map_err(Into::into),
+    }
 }
 
 #[tauri::command]
@@ -5481,21 +5503,65 @@ pub async fn list_instance_exportable_storage_objects(
 
 #[tauri::command]
 pub async fn save_instance_to_shared_storage_selected(
+    app: AppHandle,
     context: State<'_, AppContext>,
     instance_id: u64,
     payload: crate::models::app_state::SharedStorageBackupSelectionRequest,
 ) -> Result<String, FrontendError> {
-    crate::services::shared_storage::analytics::PERSIST_ANALYTICS
+    let result = crate::services::shared_storage::analytics::PERSIST_ANALYTICS
         .scope(
             cfg!(debug_assertions) && payload.persist_analytics,
             InstanceLifecycleService::save_instance_to_shared_storage_selected(
                 context.inner(),
                 instance_id,
-                payload.selected_paths,
+                payload.selected_paths.clone(),
             ),
         )
+        .await;
+    match result {
+        Err(error)
+            if crate::services::shared_storage::lock_recovery::is_activity_conflict(&error) =>
+        {
+            let remote = shared_storage_remote_for_instance(context.inner(), instance_id).await?;
+            crate::services::shared_storage::lock_recovery::reconcile_conflicting_activity(
+                &app,
+                context.inner(),
+                &remote,
+                instance_id,
+            )
+            .await?;
+            InstanceLifecycleService::save_instance_to_shared_storage_selected(
+                context.inner(),
+                instance_id,
+                payload.selected_paths,
+            )
+            .await
+            .map_err(Into::into)
+        }
+        other => other.map_err(Into::into),
+    }
+}
+
+async fn shared_storage_remote_for_instance(
+    context: &AppContext,
+    instance_id: u64,
+) -> AppResult<crate::services::remote_exec::RemoteExec> {
+    if crate::services::shared_storage::docker_upload::selected(context, instance_id).await {
+        return crate::services::shared_storage::docker_upload::remote(context, instance_id).await;
+    }
+
+    let state = context.load_state().await;
+    let api_key = state.credentials.vast_api_key;
+    if api_key.trim().is_empty() {
+        return Err(AppError::Authentication);
+    }
+    let vast = crate::services::vast_api::VastApiClient::new(
+        context.http_client.clone(),
+        context.config.vast_base_url.clone(),
+        api_key,
+    );
+    crate::services::instance_lifecycle::build_remote_exec_for_instance(context, &vast, instance_id)
         .await
-        .map_err(Into::into)
 }
 
 #[tauri::command]

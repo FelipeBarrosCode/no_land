@@ -106,6 +106,9 @@ impl AgentRpc {
                 }
                 Ok(health)
             }
+            "GetRepositoryAdmissionStatus" => {
+                Ok(json!({"unlocked": crate::repository::admission_idle(agent)?}))
+            }
             "ListApps" => {
                 // Browsing is a small committed-index read, not synchronous
                 // filesystem discovery behind the observer/checkpoint writer.
