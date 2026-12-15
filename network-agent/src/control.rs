@@ -233,6 +233,32 @@ fn error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+    use serde_json::Value;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+    use uuid::Uuid;
+
+    use crate::{link_profile::LinkController, shared_state};
+
+    struct MemoryLinkController;
+
+    impl LinkController for MemoryLinkController {
+        fn get_mtu(&self, _interface_name: &str) -> anyhow::Result<u16> {
+            Ok(1280)
+        }
+
+        fn set_mtu(&self, _interface_name: &str, _mtu: u16) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_root() -> PathBuf {
+        std::env::temp_dir().join(format!("nl-{}", Uuid::new_v4().simple()))
+    }
 
     #[test]
     fn rejects_oversized_malformed_and_unframed_requests() {
@@ -268,5 +294,85 @@ mod tests {
         let request = decode_local_request(body.as_bytes()).unwrap();
         assert_eq!(request.request_id, id);
         assert_eq!(request.method, "get_network_status");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_socket_is_private_and_correlates_unsupported_method_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_root();
+        let socket_path = root.join("c");
+        let manager = TurnManager::new_with_test_link_controller(
+            "42".into(),
+            "test".into(),
+            root.join("network-state.json"),
+            SocketAddr::from(([127, 0, 0, 1], 51820)),
+            shared_state(4, 20),
+            "wg0".into(),
+            Arc::new(MemoryLinkController),
+        )
+        .unwrap();
+        let mut server = tokio::spawn(run(socket_path.clone(), manager));
+
+        let socket_ready = timeout(Duration::from_secs(3), async {
+            loop {
+                if std::fs::symlink_metadata(&socket_path).is_ok() {
+                    break true;
+                }
+                if server.is_finished() {
+                    break false;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("local control socket was not created");
+        if !socket_ready {
+            let result = (&mut server).await;
+            panic!("local control server exited before binding: {result:?}");
+        }
+        let mode = std::fs::metadata(&socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "local control socket must be private");
+
+        let request_id = Uuid::new_v4();
+        let request = format!(
+            "{{\"requestId\":\"{request_id}\",\"method\":\"synthetic_unsupported_method\",\"params\":{{}}}}\n"
+        );
+        let mut client = UnixStream::connect(&socket_path).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut response_bytes = Vec::new();
+        timeout(
+            Duration::from_secs(3),
+            client.read_to_end(&mut response_bytes),
+        )
+        .await
+        .expect("local control response timed out")
+        .unwrap();
+        let response: Value = serde_json::from_slice(
+            response_bytes
+                .strip_suffix(b"\n")
+                .expect("local response is newline-framed"),
+        )
+        .unwrap();
+        assert_eq!(response["requestId"], request_id.to_string());
+        assert!(response["result"].is_null());
+        assert_eq!(
+            response["error"]["code"], "control_operation_failed",
+            "unsupported methods use the established local error mapping",
+        );
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported control method"),);
+
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -42,6 +42,7 @@ const DEFAULT_APPS_TIMEOUT: Duration = Duration::from_secs(1530);
 const ARTIFACT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(330);
 const ARTIFACT_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const ARTIFACT_UPLOAD_ATTEMPTS: usize = 3;
+const DESKTOP_CONFIGURATION_ATTEMPTS: usize = 3;
 const SCRIPT: &str = r#"
 set -f
 export LC_ALL=C
@@ -252,7 +253,8 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
             }
             let edid = STANDARD.encode(edid);
             job.check_authorization().await?;
-            run_scoped_step(
+            run_desktop_configuration_step(
+                job,
                 &remote,
                 &known_hosts,
                 instance_id,
@@ -554,41 +556,81 @@ async fn run_scoped_step(
     deadline: Duration,
 ) -> AppResult<()> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let script = format!(
+    let remote_script = format!(
         r#"
+        nonce="$1"
+        instance_id="$2"
         if {{ [ ! -f /.dockerenv ] && [ ! -f /run/.containerenv ]; }} ||
-           {{ [ -n "${{CONTAINER_ID:-}}" ] && [ "$CONTAINER_ID" != "$2" ]; }}; then
-            printf '{marker} %s invalid_scope\n' "$1"
+           {{ [ -n "${{CONTAINER_ID:-}}" ] && [ "$CONTAINER_ID" != "$instance_id" ]; }}; then
+            printf '{marker} %s invalid_scope\n' "$nonce"
             exit 0
         fi
         # Bind Python setup to the authorized rental, not the report nonce or
         # an optional provider environment variable.
-        export NOLAND_INSTANCE_ID="$2"
+        export NOLAND_INSTANCE_ID="$instance_id"
         {script}
     "#
     );
-    let command = format!(
-        "sh -c '{}' noland-stage {nonce} {instance_id}",
-        script.replace('\'', "'\\''")
-    );
+    let command = format!("sh -s -- {nonce} {instance_id}");
     let mut command = remote.pinned_automation_command(&command, known_hosts)?;
     command
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     tokio::time::timeout(deadline, async {
-        let mut child = command.spawn().map_err(|_| AppError::Command("Could not start managed SSH for the Docker setup stage".into()))?;
+        let started = tokio::time::Instant::now();
+        let mut child = command.spawn().map_err(|error| {
+            tracing::warn!(
+                stage = marker,
+                instance_id,
+                error_kind = ?error.kind(),
+                "Could not spawn SSH process for Docker setup stage"
+            );
+            AppError::Command("Could not start managed SSH for the Docker setup stage".into())
+        })?;
+        let mut stdin = child.stdin.take().ok_or_else(invalid_report)?;
         let stdout = child.stdout.take().ok_or_else(invalid_report)?;
         let stderr = child.stderr.take().ok_or_else(invalid_report)?;
-        let (buffer, diagnostics) = tokio::try_join!(read_ssh_output(stdout), read_ssh_output(stderr))?;
+        let input = remote_script.into_bytes();
+        let transmit = async move {
+            let written = stdin.write_all(&input).await;
+            let closed = stdin.shutdown().await;
+            drop(stdin);
+            Ok::<_, AppError>(written.and(closed))
+        };
+        let (sent, buffer, diagnostics) = tokio::try_join!(
+            transmit,
+            read_ssh_output(stdout),
+            read_ssh_output(stderr)
+        )?;
         let status = child.wait().await.map_err(|_| invalid_report())?;
         let text = std::str::from_utf8(&buffer).map_err(|_| invalid_report())?;
         let prefix = format!("{marker} {nonce} ");
         let mut rows = text.lines().filter_map(|line| line.strip_prefix(&prefix));
         let result = rows.next().filter(|_| rows.next().is_none());
+        if result.is_none() || sent.is_err() {
+            let failure_category = if sent.is_err() {
+                "ssh_stdin_write_failed"
+            } else if status.success() {
+                "missing_or_malformed_scoped_response"
+            } else {
+                ssh_failure_category(&diagnostics)
+            };
+            tracing::warn!(
+                stage = marker,
+                instance_id,
+                exit_code = ?status.code(),
+                failure_category,
+                stdin_write_succeeded = sent.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                stdout_bytes = buffer.len(),
+                stderr_bytes = diagnostics.len(),
+                "Docker remote SSH stage returned no valid scoped response"
+            );
+        }
         if marker == "NOLAND_DEFAULT_APPS_V1" {
             return match result {
-                Some("started") if status.success() => Ok(()),
+                Some("started") if status.success() && sent.is_ok() => Ok(()),
                 Some("invalid_scope") => Err(AppError::Provisioning("The installer could not confirm the container scope. Verify the rental's SSH endpoint before resuming.".into())),
                 Some("namespace_blocked") => Err(AppError::Provisioning("The rental denied a namespace operation needed by Flatpak during installation. Ask the provider about sandbox support; sandbox protections were not disabled. Existing desktop and Sunshine services were retained.".into())),
                 Some("install_failed" | "app_error" | "launcher_missing" | "steam_package_modified") => Err(AppError::Provisioning("Steam installation or launcher verification failed. Check available disk space, Ubuntu repository access, and /opt/noland/runtime/default-apps/last-status.log, then Resume. Existing downloads were retained.".into())),
@@ -618,7 +660,7 @@ async fn run_scoped_step(
             };
         }
         match result {
-            Some("started") if status.success() => Ok(()),
+            Some("started") if status.success() && sent.is_ok() => Ok(()),
             Some("session_not_ready") => Err(AppError::Provisioning("The managed desktop, audio, or Sunshine service failed to start. Bounded service logs are retained under /opt/noland/runtime/control/ on the rental.".into())),
             Some("configuration_changed") => Err(AppError::Provisioning("The installed managed desktop has a different configuration. It was retained without restarting or overwriting the existing session.".into())),
             Some("missing_tools") => Err(AppError::Provisioning("The container desktop dependencies were not installed completely.".into())),
@@ -646,7 +688,64 @@ async fn run_scoped_step(
             None if !status.success() => Err(AppError::Provisioning(ssh_failure_hint(&diagnostics).into())),
             _ => Err(AppError::Provisioning("Docker setup did not return a valid stage result.".into())),
         }
-    }).await.map_err(|_| AppError::Timeout("Docker setup stage timed out".into()))?
+    }).await.map_err(|_| {
+        tracing::warn!(
+            stage = marker,
+            instance_id,
+            timeout_ms = deadline.as_millis() as u64,
+            "Docker remote SSH stage timed out"
+        );
+        AppError::Timeout("Docker setup stage timed out".into())
+    })?
+}
+
+async fn run_desktop_configuration_step(
+    job: &jobs::Run,
+    remote: &RemoteExec,
+    known_hosts: &Path,
+    instance_id: u64,
+    marker: &str,
+    script: &str,
+    deadline: Duration,
+) -> AppResult<()> {
+    for attempt in 1..=DESKTOP_CONFIGURATION_ATTEMPTS {
+        job.check_boundary().await?;
+        tracing::info!(
+            stage = "configureDesktop",
+            instance_id,
+            attempt,
+            "Starting Docker desktop configuration SSH attempt"
+        );
+        match run_scoped_step(remote, known_hosts, instance_id, marker, script, deadline).await {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < DESKTOP_CONFIGURATION_ATTEMPTS
+                    && retryable_desktop_configuration_error(&error) =>
+            {
+                tracing::warn!(
+                    stage = "configureDesktop",
+                    instance_id,
+                    attempt,
+                    "SSH failure configuring the Docker desktop; retrying"
+                );
+                tokio::time::sleep(Duration::from_secs(2 * attempt as u64)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the final desktop configuration attempt returns its result")
+}
+
+fn retryable_desktop_configuration_error(error: &AppError) -> bool {
+    let AppError::Provisioning(message) = error else {
+        return false;
+    };
+    matches!(
+        message.as_str(),
+        "SSH to the rented container did not complete. Check the instance's SSH connection in Vast."
+            | "The Vast SSH endpoint is unreachable or timed out. The managed key could not be tested."
+            | "Vast's SSH endpoint did not complete the handshake. No managed key was authenticated. Check the instance's SSH connection in Vast."
+    )
 }
 
 async fn install_compatibility_runtime(
@@ -1074,6 +1173,37 @@ fn ssh_failure_hint(diagnostics: &[u8]) -> &'static str {
     }
 }
 
+fn ssh_failure_category(diagnostics: &[u8]) -> &'static str {
+    let text = String::from_utf8_lossy(diagnostics).to_ascii_lowercase();
+    if text.trim().is_empty() {
+        "empty_ssh_diagnostics"
+    } else if text.contains("permission denied (publickey") {
+        "public_key_rejected"
+    } else if text.contains("remote host identification has changed")
+        || text.contains("host key verification failed")
+    {
+        "host_key_verification_failed"
+    } else if text.contains("banner exchange") || text.contains("kex_exchange_identification") {
+        "ssh_handshake_failed"
+    } else if text.contains("timed out") {
+        "connection_timed_out"
+    } else if text.contains("connection refused") {
+        "connection_refused"
+    } else if text.contains("could not resolve hostname") {
+        "hostname_resolution_failed"
+    } else if text.contains("connection reset") {
+        "connection_reset"
+    } else if text.contains("connection closed") {
+        "connection_closed"
+    } else if text.contains("broken pipe") {
+        "broken_pipe"
+    } else if text.contains("no route to host") || text.contains("network is unreachable") {
+        "network_unreachable"
+    } else {
+        "unclassified_ssh_failure"
+    }
+}
+
 fn valid_ssh_host(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok()
         || (!host.is_empty()
@@ -1176,6 +1306,61 @@ mod tests {
         ] {
             assert!(!retryable_ssh_transfer(message.as_bytes()));
         }
+    }
+
+    #[test]
+    fn ssh_failure_category_is_normalized_and_never_returns_raw_diagnostics() {
+        for (message, expected) in [
+            ("", "empty_ssh_diagnostics"),
+            ("Permission denied (publickey)", "public_key_rejected"),
+            (
+                "Host key verification failed",
+                "host_key_verification_failed",
+            ),
+            (
+                "kex_exchange_identification: closed",
+                "ssh_handshake_failed",
+            ),
+            ("Connection timed out", "connection_timed_out"),
+            ("Connection refused", "connection_refused"),
+            (
+                "Could not resolve hostname rental",
+                "hostname_resolution_failed",
+            ),
+            ("Connection reset by peer", "connection_reset"),
+            ("Connection closed by remote host", "connection_closed"),
+            ("Broken pipe", "broken_pipe"),
+            ("No route to host", "network_unreachable"),
+            ("provider-specific detail", "unclassified_ssh_failure"),
+        ] {
+            assert_eq!(ssh_failure_category(message.as_bytes()), expected);
+        }
+    }
+
+    #[test]
+    fn desktop_configuration_retries_only_transient_ssh_errors() {
+        for message in [
+            "SSH to the rented container did not complete. Check the instance's SSH connection in Vast.",
+            "The Vast SSH endpoint is unreachable or timed out. The managed key could not be tested.",
+            "Vast's SSH endpoint did not complete the handshake. No managed key was authenticated. Check the instance's SSH connection in Vast.",
+        ] {
+            assert!(retryable_desktop_configuration_error(
+                &AppError::Provisioning(message.into())
+            ));
+        }
+        for message in [
+            "The rental's SSH server rejected the managed public key. Check the public key attached to this instance in Vast.",
+            "The SSH host key could not be verified. Check the current endpoint in Vast before retrying.",
+            "A valid saved display EDID is required for the NVIDIA Xorg desktop. Regenerate it in Settings.",
+        ] {
+            assert!(!retryable_desktop_configuration_error(
+                &AppError::Provisioning(message.into())
+            ));
+        }
+        assert!(!retryable_desktop_configuration_error(&AppError::Timeout(
+            "Docker setup stage timed out".into()
+        )));
+        assert_eq!(DESKTOP_CONFIGURATION_ATTEMPTS, 3);
     }
 
     #[cfg(unix)]

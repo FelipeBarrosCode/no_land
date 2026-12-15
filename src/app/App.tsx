@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { appQuitDialogReady, cancelAppQuit, confirmAppExit as exitApp, takeAppQuitRequest } from "../lib/backend";
+import { appQuitDialogReady, cancelAppQuit, confirmAppExit as exitApp, quitWithoutStoppingRentals, takeAppQuitRequest } from "../lib/backend";
 import { mcpStatus } from "../lib/mcp";
 import { BlockingLoaderOverlay } from "../components/ui/BlockingLoaderOverlay";
 import { HashRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
@@ -480,6 +480,7 @@ function CloseWithInstancesModal({
   deleting,
   error,
   onContinue,
+  onQuitLeaveRunning,
   onQuit,
   onManageInstances,
 }: {
@@ -490,6 +491,7 @@ function CloseWithInstancesModal({
   deleting: boolean;
   error: string | null;
   onContinue: () => void;
+  onQuitLeaveRunning: () => void;
   onQuit: () => void;
   onManageInstances: () => void;
 }) {
@@ -505,13 +507,17 @@ function CloseWithInstancesModal({
       </div>
       <ModalBody className="space-y-4 px-5 py-5">
         <Card className="border border-[#9a6536] bg-[#3a2518]/60 text-[1.1rem] text-[#ffd3a3]">
-          {translateSource("Quitting permanently destroys every rental on the connected Vast.ai account, including stopped rentals and rentals not shown in the current list. No backup will run, and unsaved data will be lost.")}
+          {translate("quit.billingWarning")}
+        </Card>
+        <Card className="border border-red-500/40 bg-red-900/20 text-[1.1rem] text-red-200">
+          {translateSource("“Destroy all rentals and quit” permanently destroys every rental on the connected Vast.ai account, including stopped rentals and rentals not shown in the current list. No backup will run, and unsaved data will be lost.")}
         </Card>
         <p>{activeJobs == null ? translateSource("Agent job status is unavailable. Active work will be interrupted.") : `${translateSource("Active agent jobs:")} ${activeJobs}. ${translateSource("Active work will be interrupted.")}`}</p>
         {deleting && <p role="status">{translateSource("Stopping provisioning, destroying rentals, and checking Vast.ai before quitting…")}</p>}
         {error && <p role="alert" className="border border-red-500/40 bg-red-900/20 p-3 text-red-300">{translateSource(error)}</p>}
         <div className="grid gap-2 sm:grid-cols-2">
           <Button variant="primary" data-mcp-allow="true" onClick={onContinue} disabled={deleting}>{translate("quit.keepOpen")}</Button>
+          <Button variant="secondary" onClick={onQuitLeaveRunning} disabled={deleting}>{translate("quit.leaveRunning")}</Button>
           <Button variant="danger" onClick={onQuit} disabled={deleting}>{translateSource("Destroy all rentals and quit")}</Button>
           <Button variant="ghost" data-mcp-allow="true" onClick={onManageInstances} disabled={deleting}>{translate("quit.manageInstances")}</Button>
         </div>
@@ -830,6 +836,20 @@ export function App() {
     }
   }
 
+  async function quitWithoutStoppingInstances() {
+    if (closeActionRunningRef.current) return;
+    closeActionRunningRef.current = true;
+    setCloseGuardError(null);
+    try {
+      await quitWithoutStoppingRentals();
+    } catch (error) {
+      setCloseGuardError(error instanceof Error ? error.message : String(error));
+      setCloseGuardOpen(true);
+    } finally {
+      closeActionRunningRef.current = false;
+    }
+  }
+
   async function cancelQuit(manageInstances = false) {
     try {
       await cancelAppQuit();
@@ -960,6 +980,7 @@ export function App() {
       deleting={deletingBeforeClose}
       error={closeGuardError}
       onContinue={() => { void cancelQuit(); }}
+      onQuitLeaveRunning={() => { void quitWithoutStoppingInstances(); }}
       onQuit={() => void quitWindow()}
       onManageInstances={manageInstancesFromCloseGuard}
     />

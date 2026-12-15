@@ -89,6 +89,27 @@ impl TurnManager {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_test_link_controller(
+        instance_id: String,
+        agent_version: String,
+        state_path: PathBuf,
+        kernel_wireguard_addr: SocketAddr,
+        probe_sessions: SharedState,
+        wireguard_interface: String,
+        link_controller: Arc<dyn LinkController>,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_link_controller(
+            instance_id,
+            agent_version,
+            state_path,
+            kernel_wireguard_addr,
+            probe_sessions,
+            wireguard_interface,
+            link_controller,
+        )
+    }
+
     fn new_with_link_controller(
         instance_id: String,
         agent_version: String,
@@ -809,6 +830,345 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    // RA-S02-F002-T002 — startup restores the MTU recorded by a pending journal.
+    #[tokio::test]
+    async fn interrupted_connection_profile_restart_restores_previous_mtu_and_clears_pending_state()
+    {
+        let root = test_root();
+        let path = root.join("network-state.json");
+        let link = Arc::new(MemoryLinkController::new(1280));
+        let manager = TurnManager::new_with_test_link_controller(
+            "42".into(),
+            "test".into(),
+            path.clone(),
+            "127.0.0.1:51820".parse().unwrap(),
+            shared_state(4, 20),
+            "wg0".into(),
+            link.clone(),
+        )
+        .unwrap();
+
+        let committed_operation = Uuid::new_v4();
+        let committed_transition = Uuid::new_v4();
+        let committed_profile = direct_profile(committed_transition, 1, 1420);
+        manager
+            .prepare_connection_profile(PrepareConnectionProfileRequest {
+                operation_id: committed_operation,
+                expected_profile_revision: 0,
+                lease_expires_at: (Utc::now() + Duration::minutes(2)).to_rfc3339(),
+                profile: committed_profile.clone(),
+            })
+            .await
+            .unwrap();
+        manager
+            .commit_connection_profile(CommitConnectionProfileRequest {
+                operation_id: committed_operation,
+                transition_id: committed_transition,
+                profile_revision: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(link.get_mtu("wg0").unwrap(), 1420);
+
+        let pending_operation = Uuid::new_v4();
+        let pending_transition = Uuid::new_v4();
+        manager
+            .prepare_connection_profile(PrepareConnectionProfileRequest {
+                operation_id: pending_operation,
+                expected_profile_revision: 1,
+                lease_expires_at: (Utc::now() + Duration::minutes(2)).to_rfc3339(),
+                profile: direct_profile(pending_transition, 2, 1200),
+            })
+            .await
+            .unwrap();
+        assert_eq!(link.get_mtu("wg0").unwrap(), 1200);
+        let state_before_restart = manager.status().await.unwrap().0;
+        assert_eq!(
+            state_before_restart
+                .pending_profile
+                .as_ref()
+                .expect("pending transaction is durably journaled")
+                .previous_mtu,
+            1420,
+        );
+        assert_eq!(
+            state_before_restart.link_state.pending_transition_id,
+            Some(pending_transition),
+        );
+        let host_revision_before_restart = state_before_restart.host_revision;
+        drop(manager);
+
+        let restarted = TurnManager::new_with_test_link_controller(
+            "42".into(),
+            "test-restarted".into(),
+            path.clone(),
+            "127.0.0.1:51820".parse().unwrap(),
+            shared_state(4, 20),
+            "wg0".into(),
+            link.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            link.get_mtu("wg0").unwrap(),
+            1420,
+            "startup restores the journaled MTU before the manager is returned",
+        );
+
+        let persisted: HostNetworkState = serde_json::from_slice(&fs::read(&path).unwrap())
+            .expect("startup recovery persists a valid host-state journal");
+        assert_eq!(persisted.committed_profile, Some(committed_profile));
+        assert_eq!(persisted.committed_operation_id, Some(committed_operation));
+        assert!(persisted.pending_profile.is_none());
+        assert_eq!(persisted.link_state.pending_transition_id, None);
+        assert_eq!(persisted.link_state.observed_mtu, Some(1420));
+        assert_eq!(persisted.link_state.applied_profile_revision, 1);
+        assert_eq!(persisted.host_revision, host_revision_before_restart + 1);
+
+        let (recovered, bridge) = restarted.status().await.unwrap();
+        assert_eq!(recovered.committed_profile, persisted.committed_profile);
+        assert!(recovered.pending_profile.is_none());
+        assert_eq!(recovered.link_state.observed_mtu, Some(1420));
+        assert!(bridge.is_none());
+        drop(restarted);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    async fn committed_profile_manager(
+        root: &Path,
+    ) -> (Arc<TurnManager>, Arc<MemoryLinkController>, PathBuf) {
+        let path = root.join("network-state.json");
+        let link = Arc::new(MemoryLinkController::new(1280));
+        let manager = TurnManager::new_with_link_controller(
+            "42".into(),
+            "test".into(),
+            path.clone(),
+            "127.0.0.1:51820".parse().unwrap(),
+            shared_state(4, 20),
+            "wg0".into(),
+            link.clone(),
+        )
+        .unwrap();
+        let operation_id = Uuid::new_v4();
+        let transition_id = Uuid::new_v4();
+        manager
+            .prepare_connection_profile(PrepareConnectionProfileRequest {
+                operation_id,
+                expected_profile_revision: 0,
+                lease_expires_at: (Utc::now() + Duration::minutes(2)).to_rfc3339(),
+                profile: direct_profile(transition_id, 1, 1280),
+            })
+            .await
+            .unwrap();
+        manager
+            .commit_connection_profile(CommitConnectionProfileRequest {
+                operation_id,
+                transition_id,
+                profile_revision: 1,
+            })
+            .await
+            .unwrap();
+        (manager, link, path)
+    }
+
+    fn next_direct_request(
+        operation_id: Uuid,
+        profile: ConnectionProfile,
+        expected_profile_revision: u64,
+    ) -> PrepareConnectionProfileRequest {
+        PrepareConnectionProfileRequest {
+            operation_id,
+            expected_profile_revision,
+            lease_expires_at: (Utc::now() + Duration::minutes(2)).to_rfc3339(),
+            profile,
+        }
+    }
+
+    async fn assert_profile_rejection_is_side_effect_free(
+        case_id: &str,
+        request: PrepareConnectionProfileRequest,
+    ) {
+        let root = test_root();
+        let (manager, link, path) = committed_profile_manager(&root).await;
+        let before_state = manager.status().await.unwrap().0;
+        let before_bytes = fs::read(&path).unwrap();
+        let before_mtu = link.get_mtu("wg0").unwrap();
+
+        let error = manager
+            .prepare_connection_profile(request)
+            .await
+            .expect_err(&format!("{case_id}: invalid profile request was accepted"));
+        assert!(
+            !error.to_string().is_empty(),
+            "{case_id}: error must be actionable"
+        );
+        assert_eq!(
+            link.get_mtu("wg0").unwrap(),
+            before_mtu,
+            "{case_id}: invalid request mutated host MTU"
+        );
+        let after_state = manager.status().await.unwrap().0;
+        assert_eq!(after_state, before_state, "{case_id}: host state changed");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before_bytes,
+            "{case_id}: persisted host journal changed"
+        );
+        let persisted: HostNetworkState =
+            serde_json::from_slice(&fs::read(&path).unwrap()).expect("journal remains valid JSON");
+        assert_eq!(
+            persisted, before_state,
+            "{case_id}: persisted state differs from the unchanged manager state"
+        );
+        assert!(persisted.pending_profile.is_none(), "{case_id}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // RA-S02-F002-T003 — reject invalid transaction rows before MTU/journal mutation.
+    #[tokio::test]
+    async fn connection_profile_rejections_preserve_mtu_and_atomic_journal() {
+        let mut stale_expected = direct_profile(Uuid::new_v4(), 2, 1200);
+        stale_expected.created_at = Utc::now().to_rfc3339();
+        assert_profile_rejection_is_side_effect_free(
+            "V01",
+            next_direct_request(Uuid::new_v4(), stale_expected, 0),
+        )
+        .await;
+
+        let wrong_revision = direct_profile(Uuid::new_v4(), 3, 1200);
+        assert_profile_rejection_is_side_effect_free(
+            "V02",
+            next_direct_request(Uuid::new_v4(), wrong_revision, 1),
+        )
+        .await;
+
+        let mut wrong_instance = direct_profile(Uuid::new_v4(), 2, 1200);
+        wrong_instance.instance_id = "43".into();
+        assert_profile_rejection_is_side_effect_free(
+            "V03",
+            next_direct_request(Uuid::new_v4(), wrong_instance, 1),
+        )
+        .await;
+
+        let mut unsupported_schema = direct_profile(Uuid::new_v4(), 2, 1200);
+        unsupported_schema.schema_version = u16::MAX;
+        assert_profile_rejection_is_side_effect_free(
+            "V04",
+            next_direct_request(Uuid::new_v4(), unsupported_schema, 1),
+        )
+        .await;
+
+        let mut empty_endpoint = direct_profile(Uuid::new_v4(), 2, 1200);
+        empty_endpoint.endpoint.host = " ".into();
+        assert_profile_rejection_is_side_effect_free(
+            "V05-empty-endpoint",
+            next_direct_request(Uuid::new_v4(), empty_endpoint, 1),
+        )
+        .await;
+        let mut bracketed_endpoint = direct_profile(Uuid::new_v4(), 2, 1200);
+        bracketed_endpoint.endpoint.host = "[2001:db8::1]".into();
+        assert_profile_rejection_is_side_effect_free(
+            "V05-bracketed-endpoint",
+            next_direct_request(Uuid::new_v4(), bracketed_endpoint, 1),
+        )
+        .await;
+        let mut zero_port_endpoint = direct_profile(Uuid::new_v4(), 2, 1200);
+        zero_port_endpoint.endpoint.port = 0;
+        assert_profile_rejection_is_side_effect_free(
+            "V05-zero-port",
+            next_direct_request(Uuid::new_v4(), zero_port_endpoint, 1),
+        )
+        .await;
+
+        for (case_id, mtu) in [("V06-low-mtu", 575), ("V06-high-mtu", 1501)] {
+            let invalid_mtu = direct_profile(Uuid::new_v4(), 2, mtu);
+            assert_profile_rejection_is_side_effect_free(
+                case_id,
+                next_direct_request(Uuid::new_v4(), invalid_mtu, 1),
+            )
+            .await;
+        }
+
+        let mut missing_turn_generation = direct_profile(Uuid::new_v4(), 2, 1200);
+        missing_turn_generation.desired_transport = TransportKind::CloudflareTurn;
+        missing_turn_generation.allocation_generation = None;
+        assert_profile_rejection_is_side_effect_free(
+            "V07",
+            next_direct_request(Uuid::new_v4(), missing_turn_generation, 1),
+        )
+        .await;
+
+        let root = test_root();
+        let (manager, link, path) = committed_profile_manager(&root).await;
+        let operation_a = Uuid::new_v4();
+        let transition_a = Uuid::new_v4();
+        manager
+            .prepare_connection_profile(next_direct_request(
+                operation_a,
+                direct_profile(transition_a, 2, 1200),
+                1,
+            ))
+            .await
+            .unwrap();
+        let pending_before = manager.status().await.unwrap().0;
+        let journal_before = fs::read(&path).unwrap();
+        let mtu_before = link.get_mtu("wg0").unwrap();
+        let operation_b = Uuid::new_v4();
+        let competing = direct_profile(Uuid::new_v4(), 2, 1250);
+        let error = manager
+            .prepare_connection_profile(next_direct_request(operation_b, competing, 1))
+            .await
+            .expect_err("V08: another operation replaced an existing pending profile");
+        assert!(error
+            .to_string()
+            .contains("another connection profile transaction"));
+        assert_eq!(link.get_mtu("wg0").unwrap(), mtu_before, "V08");
+        let pending_after = manager.status().await.unwrap().0;
+        assert_eq!(
+            pending_after, pending_before,
+            "V08: pending journal changed"
+        );
+        assert_eq!(
+            pending_after.pending_profile.as_ref().unwrap().operation_id,
+            operation_a,
+            "V08: original pending operation remains authoritative"
+        );
+        assert_eq!(fs::read(&path).unwrap(), journal_before, "V08");
+        let persisted: HostNetworkState = serde_json::from_slice(&fs::read(&path).unwrap())
+            .expect("V08: pending journal remains valid JSON");
+        assert_eq!(persisted, pending_before, "V08: journal remains unchanged");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn connection_profile_accepts_direct_mtu_bounds() {
+        let root = test_root();
+        let (manager, link, _path) = committed_profile_manager(&root).await;
+        for mtu in [576, 1500] {
+            let operation_id = Uuid::new_v4();
+            let transition_id = Uuid::new_v4();
+            manager
+                .prepare_connection_profile(next_direct_request(
+                    operation_id,
+                    direct_profile(transition_id, 2, mtu),
+                    1,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(link.get_mtu("wg0").unwrap(), mtu);
+            manager
+                .abort_connection_profile(AbortConnectionProfileRequest {
+                    operation_id,
+                    transition_id,
+                    profile_revision: 2,
+                    reason: Some("test boundary cleanup".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(link.get_mtu("wg0").unwrap(), 1280);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn restores_generation_but_not_credentials_or_allocation() {
         let root = test_root();
@@ -836,12 +1196,14 @@ mod tests {
         };
         persist_state(&path, &previous).unwrap();
 
-        let manager = TurnManager::new(
+        let manager = TurnManager::new_with_test_link_controller(
             "42".into(),
             "new".into(),
             path.clone(),
             "127.0.0.1:51820".parse().unwrap(),
             shared_state(4, 20),
+            "wg0".into(),
+            Arc::new(MemoryLinkController::new(1280)),
         )
         .unwrap();
         let (state, bridge) = manager.status().await.unwrap();
@@ -882,12 +1244,14 @@ mod tests {
             pending_profile: None,
         };
         persist_state(&path, &previous).unwrap();
-        let manager = TurnManager::new(
+        let manager = TurnManager::new_with_test_link_controller(
             "42".into(),
             "new".into(),
             path,
             "127.0.0.1:51820".parse().unwrap(),
             shared_state(4, 20),
+            "wg0".into(),
+            Arc::new(MemoryLinkController::new(1280)),
         )
         .unwrap();
         let error = manager

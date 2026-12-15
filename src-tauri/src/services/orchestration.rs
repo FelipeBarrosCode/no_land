@@ -4176,6 +4176,13 @@ async fn emit_transition_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        models::app_state::{ExecutionBackend, PersistedAppState},
+        services::{app_config::AppConfig, state_store::JsonStateStore},
+    };
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     #[test]
     fn transition_checkpoints_do_not_embed_state_snapshots() {
@@ -4214,5 +4221,239 @@ mod tests {
         }
 
         assert!(future_size(mark_server_step_completed) < 1024);
+    }
+
+    fn test_context(root: &TempDir, state: PersistedAppState) -> AppContext {
+        let mut config = AppConfig::default();
+        config.vast_base_url = "http://127.0.0.1:1".into();
+        let store = Arc::new(JsonStateStore::new(
+            root.path().join("app-data").join("state.json"),
+            config.state_schema_version,
+        ));
+        let mut context = AppContext::new(config, store, state);
+        context.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        context
+    }
+
+    #[tokio::test]
+    async fn be_s02_f004_t002_current_stage_finishes_before_cancellation_blocks_next_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let context = test_context(&root, PersistedAppState::default());
+        let stage_context = context.clone();
+        let current_stage_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_for_task = current_stage_finished.clone();
+        let next_stage_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let next_for_task = next_stage_calls.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let task = tokio::spawn(async move {
+            ensure_not_cancelled(&stage_context)?;
+            started_tx.send(()).expect("test is waiting for this stage");
+            release_rx.await.expect("test releases the held stage");
+            finished_for_task.store(true, Ordering::SeqCst);
+            ensure_not_cancelled(&stage_context)?;
+            next_for_task.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, AppError>(())
+        });
+
+        started_rx
+            .await
+            .expect("the current stage reached its barrier");
+        context.cancel_requested.store(true, Ordering::SeqCst);
+        context.cancel_requested.store(true, Ordering::SeqCst);
+        release_tx.send(()).expect("held stage is released");
+        let result = task.await.expect("stage task completes");
+
+        assert!(current_stage_finished.load(Ordering::SeqCst));
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert_eq!(next_stage_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            context.cancel_requested.load(Ordering::SeqCst),
+            "repeated stop requests preserve the cancellation flag"
+        );
+    }
+
+    #[test]
+    fn be_s02_f004_t003_maps_checkpoint_rows_to_exact_resume_states_and_messages() {
+        let cases = [
+            (
+                "V01",
+                ProvisionedServerSteps::default(),
+                OrchestrationState::CreatingInstance,
+                "Starting provisioning from beginning",
+            ),
+            (
+                "V02",
+                ProvisionedServerSteps {
+                    instance_created: true,
+                    ..Default::default()
+                },
+                OrchestrationState::CreatingInstance,
+                "Resuming: Instance created, waiting for ready state",
+            ),
+            (
+                "V03",
+                ProvisionedServerSteps {
+                    instance_ready: true,
+                    ..Default::default()
+                },
+                OrchestrationState::WaitingForInstance,
+                "Resuming: Instance ready, waiting for SSH",
+            ),
+            (
+                "V04",
+                ProvisionedServerSteps {
+                    ssh_connected: true,
+                    ..Default::default()
+                },
+                OrchestrationState::ConnectingSsh,
+                "Resuming: SSH connected, starting remote config",
+            ),
+            (
+                "V05",
+                ProvisionedServerSteps {
+                    nvidia_headless_configured: true,
+                    ..Default::default()
+                },
+                OrchestrationState::ConfiguringNvidiaHeadless,
+                "Resuming: Starting from NVIDIA setup",
+            ),
+            (
+                "V06",
+                ProvisionedServerSteps {
+                    sunshine_configured: true,
+                    ..Default::default()
+                },
+                OrchestrationState::ConfiguringSunshine,
+                "Resuming: Sunshine configured, continue setup",
+            ),
+            (
+                "V07",
+                ProvisionedServerSteps {
+                    wireguard_configured: true,
+                    ..Default::default()
+                },
+                OrchestrationState::ConfiguringWireGuard,
+                "Resuming: WireGuard configured, installing remote microphone receiver",
+            ),
+            (
+                "V08",
+                ProvisionedServerSteps {
+                    awaiting_pair_pin: true,
+                    ..Default::default()
+                },
+                OrchestrationState::AwaitingPairPin,
+                "Resuming: Awaiting pairing PIN",
+            ),
+            (
+                "V09",
+                ProvisionedServerSteps {
+                    pairing_completed: true,
+                    ..Default::default()
+                },
+                OrchestrationState::Ready,
+                "Resuming: Pairing done, pending post-provision setup",
+            ),
+            (
+                "V10",
+                ProvisionedServerSteps {
+                    post_provision_completed: true,
+                    ..Default::default()
+                },
+                OrchestrationState::Ready,
+                "Resuming: Post-provision setup already completed",
+            ),
+        ];
+
+        for (variant, steps, expected_state, expected_message) in cases {
+            let (state, message) = determine_resume_step(&steps);
+            assert_eq!(
+                state, expected_state,
+                "BE-S02-F004-T003-{variant}: resume state"
+            );
+            assert_eq!(
+                message, expected_message,
+                "BE-S02-F004-T003-{variant}: exact resume message"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn be_s02_f004_t003_hydrates_only_the_requested_server_record() {
+        let root = tempfile::tempdir().unwrap();
+        let mut requested = ProvisionedServerState::new(42);
+        requested.execution_backend = Some(ExecutionBackend::Kvm);
+        requested.machine_id = Some("synthetic-machine-42".into());
+        requested.offer_id = Some(420);
+        requested.status = "running-42".into();
+        requested.ssh_host = "host-42.invalid".into();
+        requested.ssh_port = 2242;
+        requested.ssh_command = "ssh synthetic-42".into();
+        requested.wireguard_server_ip = "10.42.0.1".into();
+        requested.wireguard_client_ip = "10.42.0.2".into();
+        requested.wireguard_server_public_key = "server-key-42".into();
+        requested.wireguard_client_public_key = "client-key-42".into();
+        requested.wireguard_config_path = "/synthetic/42.conf".into();
+        requested.moonlight_host_address = "moonlight-42.invalid".into();
+        requested.steps.sunshine_configured = true;
+        requested.steps.moonlight_configured = true;
+        let mut unrelated = ProvisionedServerState::new(43);
+        unrelated.execution_backend = Some(ExecutionBackend::Docker);
+        unrelated.machine_id = Some("synthetic-machine-43".into());
+        unrelated.offer_id = Some(430);
+        unrelated.ssh_host = "host-43.invalid".into();
+        unrelated.wireguard_server_ip = "10.43.0.1".into();
+        unrelated.wireguard_config_path = "/synthetic/43.conf".into();
+
+        let mut initial = PersistedAppState::default();
+        initial.instance.instance_id = Some(999);
+        initial.instance.machine_id = Some("stale-instance".into());
+        initial.provisioned_servers = vec![unrelated.clone(), requested.clone()];
+        let context = test_context(&root, initial.clone());
+        context.state_store.save_state(&initial).await.unwrap();
+
+        assert!(hydrate_state_from_server_record(&context, 42, true)
+            .await
+            .unwrap());
+        let actual = context.load_state().await;
+        assert_eq!(actual.instance.instance_id, Some(42));
+        assert_eq!(
+            actual.instance.execution_backend,
+            Some(ExecutionBackend::Kvm)
+        );
+        assert_eq!(
+            actual.instance.machine_id.as_deref(),
+            Some("synthetic-machine-42")
+        );
+        assert_eq!(actual.instance.offer_id, Some(420));
+        assert_eq!(actual.instance.status, "running-42");
+        assert_eq!(actual.instance.ssh_host, "host-42.invalid");
+        assert_eq!(actual.instance.ssh_port, 2242);
+        assert_eq!(actual.instance.ssh_command, "ssh synthetic-42");
+        assert_eq!(actual.wireguard.server_ip, "10.42.0.1");
+        assert_eq!(actual.wireguard.client_ip, "10.42.0.2");
+        assert_eq!(actual.wireguard.server_public_key, "server-key-42");
+        assert_eq!(actual.wireguard.client_public_key, "client-key-42");
+        assert_eq!(actual.wireguard.config_path, "/synthetic/42.conf");
+        assert!(actual.sunshine.configured);
+        assert!(actual.moonlight.configured);
+        assert_eq!(actual.moonlight.host_address, "moonlight-42.invalid");
+        assert_eq!(actual.provisioned_servers.len(), 2);
+        assert_eq!(actual.provisioned_servers[0].instance_id, 43);
+        assert_eq!(
+            actual.provisioned_servers[0].machine_id.as_deref(),
+            Some("synthetic-machine-43")
+        );
+
+        let reloaded = context.state_store.load_state().await.unwrap();
+        assert_eq!(reloaded.instance.instance_id, Some(42));
+        assert_eq!(reloaded.instance.offer_id, Some(420));
+        assert_eq!(reloaded.wireguard.server_ip, "10.42.0.1");
+        assert_eq!(reloaded.provisioned_servers[0].instance_id, 43);
+        assert_eq!(
+            reloaded.provisioned_servers[0].wireguard_server_ip,
+            "10.43.0.1"
+        );
     }
 }

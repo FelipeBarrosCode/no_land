@@ -4718,6 +4718,69 @@ fn validate_onboarding_payload(payload: &OnboardingPayload) -> Result<(), Fronte
     Ok(())
 }
 
+#[cfg(test)]
+mod onboarding_validation_tests {
+    use super::validate_onboarding_payload;
+    use crate::models::app_state::OnboardingPayload;
+
+    fn valid_payload() -> OnboardingPayload {
+        OnboardingPayload {
+            app_username: "Player_1.test-name".into(),
+            app_password: "Ab9._~!@#%^*+=,:?/-".into(),
+            vast_api_key: "1234567890123456".into(),
+        }
+    }
+
+    // BE-S03-F001-T001 — native payload validator rejects each invalid field independently.
+    #[test]
+    fn be_s03_f001_t001_validates_native_onboarding_payload_boundaries() {
+        let rows = [
+            ("V01", "username", "ab"),
+            ("V02", "username", "-user"),
+            ("V03", "username", "Player One"),
+            ("V04", "password", "short"),
+            ("V05", "password", "-secret"),
+            ("V06", "password", "bad\"secret"),
+            ("V07", "api_key", " 123456789012345 "),
+        ];
+
+        for (case_id, field, invalid_value) in rows {
+            let mut payload = valid_payload();
+            let rejected_secret = match field {
+                "username" => {
+                    payload.app_username = invalid_value.into();
+                    None
+                }
+                "password" => {
+                    payload.app_password = invalid_value.into();
+                    Some(invalid_value)
+                }
+                "api_key" => {
+                    payload.vast_api_key = invalid_value.into();
+                    Some(invalid_value)
+                }
+                _ => unreachable!("all table rows name a known payload field"),
+            };
+
+            let error = validate_onboarding_payload(&payload)
+                .expect_err(&format!("{case_id}: invalid payload was accepted"));
+            assert_eq!(error.code, "invalid_input", "{case_id}");
+            if let Some(secret) = rejected_secret {
+                assert!(
+                    !error.message.contains(secret),
+                    "{case_id}: validation error exposed rejected secret"
+                );
+            }
+        }
+
+        let valid = valid_payload();
+        assert!(
+            validate_onboarding_payload(&valid).is_ok(),
+            "V08: exactly 16 API-key characters and valid platform credentials are accepted"
+        );
+    }
+}
+
 fn resolve_effective_edid_profile(
     mode: EdidMode,
     width: u32,
@@ -7446,4 +7509,286 @@ pub async fn refresh_state_agent_index(
     call_agent_raw(&remote, "RefreshIndex", serde_json::json!({}))
         .await
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod select_offer_tests {
+    use super::select_offer;
+    use crate::{
+        models::{
+            app_state::{
+                ExecutionBackend, LocationState, OfferCandidate, OrchestrationState,
+                PersistedAppState,
+            },
+            vast::VastOffer,
+        },
+        services::{
+            app_config::AppConfig,
+            app_context::AppContext,
+            offer_selector::OfferSelector,
+            state_store::{JsonStateStore, StateStore},
+        },
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use tauri::{test::MockRuntime, App, Manager};
+    use tempfile::TempDir;
+
+    const SENTINEL_ERROR: &str = "preserve this prior error on rejected selection";
+
+    struct Fixture {
+        _root: TempDir,
+        app: App<MockRuntime>,
+        context: AppContext,
+        initial_bytes: Vec<u8>,
+    }
+
+    fn candidate(id: u64, capacity_gb: u32, backend: ExecutionBackend) -> OfferCandidate {
+        let offer = VastOffer::from_value(&json!({
+            "id": id,
+            "machine_id": id + 10_000,
+            "num_gpus": 1,
+            "gpu_name": "Synthetic GPU",
+            "dph_total": 0.25,
+            "disk_space": capacity_gb,
+            "offer_type": "on-demand",
+        }))
+        .expect("synthetic Vast offer parses");
+        OfferSelector {
+            scoring: AppConfig::default().scoring,
+        }
+        .rank_backend_offers(vec![offer], &LocationState::default(), &[], backend)
+        .pop()
+        .expect("synthetic offer ranks")
+    }
+
+    async fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        // An unexpected provider client call can reach only a closed loopback port.
+        config.vast_base_url = "http://127.0.0.1:1".into();
+        let state_path = root.path().join("app-data").join("state.json");
+        let store = Arc::new(JsonStateStore::new(
+            state_path.clone(),
+            config.state_schema_version,
+        ));
+        let mut initial = PersistedAppState::default();
+        initial.credentials.vast_api_key = "synthetic-selection-test-key".into();
+        initial.selected_offer = Some(candidate(777, 100, ExecutionBackend::Kvm));
+        initial.server_preferences.storage_gb = 75;
+        initial.server_preferences.max_hourly_price = 0.42;
+        initial.orchestration_state = OrchestrationState::ServerSelected;
+        initial.last_error = Some(SENTINEL_ERROR.into());
+        store.save_state(&initial).await.unwrap();
+        let initial_bytes = std::fs::read(&state_path).unwrap();
+        let mut context = AppContext::new(config, store, initial);
+        context.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let app = tauri::test::mock_app();
+        assert!(
+            app.manage(context.clone()),
+            "managed test state is registered"
+        );
+        Fixture {
+            _root: root,
+            app,
+            context,
+            initial_bytes,
+        }
+    }
+
+    async fn invoke(
+        fixture: &Fixture,
+        offer_id: Option<u64>,
+        candidate_key: Option<String>,
+        storage_gb: u32,
+    ) -> Result<PersistedAppState, crate::errors::FrontendError> {
+        select_offer(
+            offer_id,
+            candidate_key,
+            storage_gb,
+            fixture.app.state::<AppContext>(),
+        )
+        .await
+    }
+
+    async fn assert_unchanged(fixture: &Fixture) {
+        let state = fixture.context.load_state().await;
+        assert_eq!(
+            state.selected_offer.as_ref().map(|offer| offer.id),
+            Some(777)
+        );
+        assert_eq!(state.server_preferences.storage_gb, 75);
+        assert_eq!(state.server_preferences.max_hourly_price, 0.42);
+        assert_eq!(
+            state.orchestration_state,
+            OrchestrationState::ServerSelected
+        );
+        assert_eq!(state.last_error.as_deref(), Some(SENTINEL_ERROR));
+        assert_eq!(
+            std::fs::read(fixture.context.state_store.path()).unwrap(),
+            fixture.initial_bytes,
+            "rejection leaves persisted state byte-for-byte unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn be_s02_f001_t001_enforces_minimum_and_selected_offer_storage_ceilings() {
+        for (variant, requested_gb, capacity_gb, succeeds) in [
+            ("V01", 29, 80, false),
+            ("V02", 30, 80, true),
+            ("V03", 31, 31, true),
+            ("V04", 30, 29, false),
+            ("V05", 80, 80, true),
+            ("V06", 81, 80, false),
+            ("V07", 10_000, 12_000, true),
+            ("V08", 10_001, 12_000, false),
+        ] {
+            let fixture = fixture().await;
+            let selected = candidate(42, capacity_gb, ExecutionBackend::Kvm);
+            fixture
+                .context
+                .offer_cache
+                .write()
+                .await
+                .push(selected.clone());
+
+            let result = invoke(&fixture, None, Some(selected.candidate_key()), requested_gb).await;
+            assert_eq!(
+                result.is_ok(),
+                succeeds,
+                "BE-S02-F001-T001-{variant}: storage={requested_gb}, capacity={capacity_gb}"
+            );
+            if succeeds {
+                let returned = result.unwrap();
+                let saved = fixture.context.state_store.load_state().await.unwrap();
+                for actual in [&returned, &saved] {
+                    assert_eq!(
+                        actual.selected_offer.as_ref().map(|offer| offer.id),
+                        Some(42)
+                    );
+                    assert_eq!(actual.server_preferences.storage_gb, requested_gb);
+                    assert_eq!(
+                        actual.orchestration_state,
+                        OrchestrationState::ServerSelected
+                    );
+                    assert!(actual.last_error.is_none());
+                }
+            } else {
+                assert_unchanged(&fixture).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn be_s02_f001_t002_requires_one_exact_cached_candidate() {
+        for (variant, key, offer_id, duplicate, succeeds) in [
+            ("V01", "exact", None, false, true),
+            ("V02", "exact", Some(43), false, false),
+            ("V03", "absent", None, false, false),
+            ("V04", "exact", None, true, false),
+        ] {
+            let fixture = fixture().await;
+            let first = candidate(42, 80, ExecutionBackend::Kvm);
+            let second = candidate(43, 80, ExecutionBackend::Kvm);
+            {
+                let mut cache = fixture.context.offer_cache.write().await;
+                cache.push(first.clone());
+                if duplicate {
+                    cache.push(first.clone());
+                } else {
+                    cache.push(second);
+                }
+            }
+            let requested_key = match key {
+                "exact" => first.candidate_key(),
+                _ => "vast:kvm:999:on-demand".into(),
+            };
+
+            let result = invoke(&fixture, offer_id, Some(requested_key), 50).await;
+            assert_eq!(
+                result.is_ok(),
+                succeeds,
+                "BE-S02-F001-T002-{variant}: cache identity decision"
+            );
+            if succeeds {
+                assert_eq!(
+                    result
+                        .unwrap()
+                        .selected_offer
+                        .as_ref()
+                        .map(|offer| offer.id),
+                    Some(42)
+                );
+                assert_eq!(
+                    fixture
+                        .context
+                        .state_store
+                        .load_state()
+                        .await
+                        .unwrap()
+                        .selected_offer
+                        .as_ref()
+                        .map(|offer| offer.id),
+                    Some(42)
+                );
+            } else {
+                assert_unchanged(&fixture).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn be_s02_f001_t003_refuses_docker_from_normal_offer_selection() {
+        let fixture = fixture().await;
+        let docker = candidate(84, 200, ExecutionBackend::Docker);
+        fixture
+            .context
+            .offer_cache
+            .write()
+            .await
+            .push(docker.clone());
+
+        let error = invoke(&fixture, None, Some(docker.candidate_key()), 50)
+            .await
+            .expect_err("Docker is not eligible for normal Play selection");
+        assert_eq!(error.code, "invalid_input");
+        assert!(error
+            .message
+            .contains("Docker cannot use the normal rental"));
+        assert_unchanged(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn be_s02_f001_t004_persists_valid_kvm_selection_before_play() {
+        let fixture = fixture().await;
+        let selected = candidate(42, 80, ExecutionBackend::Kvm);
+        fixture
+            .context
+            .offer_cache
+            .write()
+            .await
+            .push(selected.clone());
+
+        let returned = invoke(&fixture, None, Some(selected.candidate_key()), 50)
+            .await
+            .expect("a valid cached KVM offer is selected");
+        let reloaded = fixture.context.state_store.load_state().await.unwrap();
+        for state in [&returned, &reloaded] {
+            assert_eq!(
+                state.selected_offer.as_ref().map(|offer| offer.id),
+                Some(42)
+            );
+            assert_eq!(state.server_preferences.storage_gb, 50);
+            assert_eq!(
+                state.orchestration_state,
+                OrchestrationState::ServerSelected
+            );
+            assert!(state.last_error.is_none());
+            assert_eq!(
+                state.credentials.vast_api_key,
+                "synthetic-selection-test-key"
+            );
+            assert_eq!(state.server_preferences.max_hourly_price, 0.42);
+        }
+    }
 }

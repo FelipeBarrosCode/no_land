@@ -75,6 +75,10 @@ export async function confirmAppExit(): Promise<void> {
   return invokeSafe<void>("confirm_app_exit");
 }
 
+export async function quitWithoutStoppingRentals(): Promise<void> {
+  return invokeSafe<void>("quit_without_stopping_rentals");
+}
+
 export async function cancelAppQuit(): Promise<void> {
   return invokeSafe<void>("cancel_app_quit");
 }

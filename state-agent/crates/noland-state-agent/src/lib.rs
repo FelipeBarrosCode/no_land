@@ -569,6 +569,14 @@ mod tests {
             .join(format!("{label}-{}", Uuid::new_v4()))
     }
 
+    struct TestRootCleanup(PathBuf);
+
+    impl Drop for TestRootCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn queue_loss_invalidation_keeps_barriers_constant_across_file_counts_and_batches() {
         for files in [0, 1, 128] {
@@ -700,10 +708,14 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // RA-S01-F001-T005 — reopen a fresh agent on the same isolated persisted root before recovery.
     #[test]
     fn recover_preserves_unfinished_operations_as_interrupted() {
         let root = test_root("recover");
-        let agent = StateAgent::boot(AgentConfig::isolated(root.clone())).unwrap();
+        let _cleanup = TestRootCleanup(root.clone());
+        let config = AgentConfig::isolated(root.clone());
+        let instance_id = config.instance_id;
+        let agent = StateAgent::boot(config).unwrap();
         let operation_id = Uuid::new_v4();
         agent
             .db
@@ -737,9 +749,13 @@ mod tests {
             .set_operation_progress(operation_id, Some(&progress))
             .unwrap();
 
-        agent.recover().unwrap();
+        drop(agent);
+        let mut reopened_config = AgentConfig::isolated(root);
+        reopened_config.instance_id = instance_id;
+        let reopened = StateAgent::boot(reopened_config).unwrap();
+        reopened.recover().unwrap();
 
-        let recovered = agent.db.get_operation(operation_id).unwrap().unwrap();
+        let recovered = reopened.db.get_operation(operation_id).unwrap().unwrap();
         assert_eq!(recovered.state, "INTERRUPTED");
         assert_eq!(
             recovered.detail_json["resume"]["mode"],
@@ -749,7 +765,14 @@ mod tests {
             recovered.detail_json["resume"]["retry_available"],
             serde_json::json!(true)
         );
-        let recovered_progress = agent
+        assert!(
+            reopened
+                .db
+                .sync_journal_completed(operation_id, "packs/ab/pack.pack")
+                .unwrap(),
+            "RA-S01-F001-T005: completed upload receipt survives close/reopen"
+        );
+        let recovered_progress = reopened
             .db
             .get_operation_progress(operation_id)
             .unwrap()
@@ -757,7 +780,7 @@ mod tests {
         assert_eq!(recovered_progress.phase, "uploading");
         assert_eq!(recovered_progress.completed_units, 7);
 
-        let _ = std::fs::remove_dir_all(root);
+        drop(reopened);
     }
 
     #[test]

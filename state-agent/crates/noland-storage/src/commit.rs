@@ -1039,6 +1039,7 @@ mod tests {
         fail_upload: AtomicUsize,
         fail_download: AtomicBool,
         fail_latest: AtomicBool,
+        fail_metadata_key: Mutex<Option<RemoteKey>>,
         metadata: Mutex<Vec<RemoteKey>>,
         marker_commit_barrier: Option<tokio::sync::Barrier>,
         deletion_during_catalog_read: Mutex<Option<(RemoteKey, Bytes)>>,
@@ -1057,6 +1058,7 @@ mod tests {
                 fail_upload: usize::MAX.into(),
                 fail_download: false.into(),
                 fail_latest: false.into(),
+                fail_metadata_key: Mutex::new(None),
                 metadata: Mutex::default(),
                 marker_commit_barrier: None,
                 deletion_during_catalog_read: Mutex::default(),
@@ -1134,6 +1136,19 @@ mod tests {
         }
         async fn put_small_versioned(&self, bytes: Bytes, key: &RemoteKey) -> Result<RemoteMeta> {
             self.metadata.lock().unwrap().push(key.clone());
+            let fail_once = {
+                let mut configured = self.fail_metadata_key.lock().unwrap();
+                if configured.as_ref() == Some(key) {
+                    configured.take().is_some()
+                } else {
+                    false
+                }
+            };
+            if fail_once {
+                return Err(StateError::Storage(
+                    "injected ordinary metadata failure".into(),
+                ));
+            }
             if key.as_str() == catalog_latest_key() && self.fail_latest.load(Ordering::SeqCst) {
                 return Err(StateError::Storage("injected pointer failure".into()));
             }
@@ -1600,6 +1615,104 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // RA-S01-F001-T004 — partial ordinary metadata must remain invisible and be retryable.
+    #[tokio::test]
+    async fn ra_s01_f001_t004_incomplete_metadata_publication_stays_invisible_and_retries() {
+        let (root, _, _) = fixture();
+        let _cleanup = RemoveTreeOnDrop(root.clone());
+        let provider = InventoryProvider::new(&root);
+        let master = MasterKey::generate();
+        let manifest = BundleManifest::new(
+            ManifestApp::from(&AppIdentity::new(
+                AppId::desktop("metadata-failure-fixture"),
+                "Metadata Failure Fixture",
+            )),
+            ManifestSource {
+                instance_id: Uuid::new_v4(),
+                image_id: "synthetic-test-image".into(),
+                captured_at: chrono::Utc::now(),
+            },
+            BackupMode::PersonalState,
+        );
+        let index = Vec::<noland_pack::PackIndexEntry>::new();
+        let prefix = bundle_dir(&manifest.app.app_id, manifest.bundle_id);
+        let index_key = RemoteKey::new(format!("{prefix}/index.enc"));
+        let manifest_key = RemoteKey::new(format!("{prefix}/manifest.enc"));
+        let hash_key = RemoteKey::new(format!("{prefix}/manifest.hash"));
+        let marker_key = RemoteKey::new(format!("{prefix}/{COMMITTED_MARKER}"));
+        *provider.fail_metadata_key.lock().unwrap() = Some(hash_key.clone());
+
+        let first_attempt = commit_bundle_with_pack_index_for_operation(
+            &provider,
+            &master,
+            &manifest,
+            &[],
+            Some(&index),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(first_attempt, Err(StateError::Storage(message)) if message == "injected ordinary metadata failure"),
+            "RA-S01-F001-T004: the configured ordinary metadata write fails"
+        );
+        assert_eq!(
+            provider.metadata.lock().unwrap().as_slice(),
+            &[index_key.clone(), manifest_key.clone(), hash_key.clone()],
+            "RA-S01-F001-T004: marker is not attempted after ordinary metadata failure"
+        );
+        assert!(
+            provider.inner.stat(&marker_key).await.unwrap().is_none(),
+            "RA-S01-F001-T004: no COMMITTED marker exists after partial publication"
+        );
+        assert!(matches!(
+            read_committed_manifest(&provider, &master, &manifest.app.app_id, manifest.bundle_id)
+                .await,
+            Err(StateError::IncompleteCommit)
+        ));
+
+        commit_bundle_with_pack_index_for_operation(
+            &provider,
+            &master,
+            &manifest,
+            &[],
+            Some(&index),
+            None,
+            None,
+        )
+        .await
+        .expect("RA-S01-F001-T004: retry publishes the same immutable bundle");
+        assert_eq!(
+            provider.metadata.lock().unwrap().as_slice(),
+            &[
+                index_key.clone(),
+                manifest_key.clone(),
+                hash_key.clone(),
+                index_key.clone(),
+                manifest_key,
+                hash_key,
+                marker_key,
+            ],
+            "RA-S01-F001-T004: retry publishes all ordinary entries before the marker"
+        );
+        let restored =
+            read_committed_manifest(&provider, &master, &manifest.app.app_id, manifest.bundle_id)
+                .await
+                .expect("RA-S01-F001-T004: retried bundle is readable");
+        assert_eq!(
+            serde_json::to_vec(&restored).unwrap(),
+            serde_json::to_vec(&manifest).unwrap()
+        );
+        let restored_index =
+            read_pack_index(&provider, &master, &manifest.app.app_id, manifest.bundle_id)
+                .await
+                .expect("RA-S01-F001-T004: retried pack index is readable");
+        assert_eq!(
+            serde_json::to_vec(&restored_index).unwrap(),
+            serde_json::to_vec(&index).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn operation_inventory_is_reused_and_partial_failure_preserves_only_completed_receipts() {
         let (root, db, operation) = fixture();
@@ -1634,6 +1747,14 @@ mod tests {
         );
         assert!(provider.metadata.lock().unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    struct RemoveTreeOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveTreeOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[tokio::test]

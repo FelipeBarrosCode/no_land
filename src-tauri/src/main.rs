@@ -19,8 +19,8 @@ use services::{
     app_config::AppConfig,
     app_context::AppContext,
     app_exit::{
-        app_quit_dialog_ready, cancel_app_quit, confirm_app_exit, request_app_quit,
-        take_app_quit_request, AppExitState,
+        app_quit_dialog_ready, cancel_app_quit, confirm_app_exit, quit_without_stopping_rentals,
+        request_app_quit, take_app_quit_request, AppExitState,
     },
     mic_passthrough::MicPassthroughService,
     moonlight::detect_client_display_for_provisioning,
@@ -566,6 +566,7 @@ fn main() {
             mcp::mcp_publish_ui,
             mcp::mcp_complete_ui,
             confirm_app_exit,
+            quit_without_stopping_rentals,
             take_app_quit_request,
             cancel_app_quit,
             app_quit_dialog_ready,
