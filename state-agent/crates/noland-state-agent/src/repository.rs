@@ -140,6 +140,23 @@ pub(crate) async fn acquire_restore<'a>(
     acquire_scoped(agent, provider, master, id, RepositoryAccess::RestoreRead).await
 }
 
+/// Read-only probe used by native conflict reconciliation. It must never
+/// create the persistent lock file: absence or an unknown file state is not
+/// proof that the repository is idle.
+pub(crate) fn admission_idle(agent: &StateAgent) -> Result<bool> {
+    let path = agent
+        .config
+        .paths
+        .state_root
+        .join("repository-admission.lock");
+    let file = noland_snapshot::SourcePath::new(&path)?.open_regular()?;
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 async fn acquire_scoped<'a>(
     agent: &'a StateAgent,
     provider: &'a dyn SharedStorageProvider,

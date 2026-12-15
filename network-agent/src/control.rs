@@ -317,8 +317,10 @@ mod tests {
 
         let socket_ready = timeout(Duration::from_secs(3), async {
             loop {
-                if std::fs::symlink_metadata(&socket_path).is_ok() {
-                    break true;
+                if let Ok(metadata) = std::fs::metadata(&socket_path) {
+                    if metadata.permissions().mode() & 0o777 == 0o600 {
+                        break true;
+                    }
                 }
                 if server.is_finished() {
                     break false;

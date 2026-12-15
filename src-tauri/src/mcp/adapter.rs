@@ -709,6 +709,7 @@ impl Backend for DesktopBackend {
             }
             "storage_backup" => pack(
                 commands::save_instance_to_shared_storage_selected(
+                    app.clone(),
                     app.state(),
                     id(&args)?,
                     serde_json::from_value(json!({"selectedPaths":args["object_ids"]}))
@@ -718,6 +719,7 @@ impl Backend for DesktopBackend {
             ),
             "storage_restore" => pack(
                 commands::sync_instance_from_shared_storage_selected(
+                    app.clone(),
                     app.state(),
                     id(&args)?,
                     serde_json::from_value(json!({"selectedPaths":args["object_ids"]}))

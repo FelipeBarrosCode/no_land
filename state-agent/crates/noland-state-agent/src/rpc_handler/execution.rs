@@ -27,7 +27,10 @@ enum Lane {
 impl Lane {
     fn for_request(request: &RpcRequest) -> Self {
         match request.method.as_str() {
-            "GetHealth" | "ListApps" | "ListBackupCandidateIds" => Self::Display,
+            "GetHealth"
+            | "GetRepositoryAdmissionStatus"
+            | "ListApps"
+            | "ListBackupCandidateIds" => Self::Display,
             "GetOperationStatus" | "GetBackupStatus" | "GetRestoreStatus" | "GetSealStatus"
                 if request.params.get("projection").and_then(Value::as_str) == Some("progress") =>
             {

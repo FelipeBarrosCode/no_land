@@ -17,6 +17,16 @@ The desktop app exposes three MCP tools:
    approval and `confirm_no_other_writers=true`. Clear only the selected activity
    object, verify its absence, and retain encrypted recovery receipts.
 
+Manual export/restore also has a narrowly scoped conflict-reconciliation path.
+It runs only for the exact repository activity-conflict error, verifies there
+are no agent operations, the repository OS lock is idle, the target is the sole
+provider instance, and exactly one authenticated activity claim exists. It then
+asks for fresh native confirmation that all other PCs, clients and external
+writers have stopped. On approval it uses the same preview/fence/receipt recovery
+protocol and retries the rejected export/restore once. Any ambiguity, changed
+claim set, other provider, or failed liveness check stops without clearing a
+claim or retrying the transfer.
+
 All three tools require the all-instance grant. The clear tool additionally
 requires control permission and fresh human approval. Neither read tool can
 clear a claim. The clear action never starts **Download games** or deletes game

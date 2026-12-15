@@ -17,7 +17,7 @@ def trusted_json(path):
 
 
 def dispatch(call, request, expected):
-    allowed = {"GetHealth", "RenewStorageSession", "ListApps", "RefreshIndex", "ListRecentOperations",
+    allowed = {"GetHealth", "GetRepositoryAdmissionStatus", "RenewStorageSession", "ListApps", "RefreshIndex", "ListRecentOperations",
                "ListDockerUploadApps", "GetUploadPreparation",
                "StartBackup", "ListCloudCatalog", "StartRestore",
                "GetOperationStatus", "CancelOperation", "RetryOperation",

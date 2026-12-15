@@ -243,6 +243,23 @@ impl Agent {
     }
 }
 
+pub(crate) async fn recovery_liveness(
+    context: &AppContext,
+    remote: &RemoteExec,
+    rental: u64,
+) -> AppResult<(Value, bool)> {
+    let agent = Agent::connect(context, remote, rental).await?;
+    let health = agent.call("GetHealth", json!({})).await?;
+    let admission = agent
+        .call("GetRepositoryAdmissionStatus", json!({}))
+        .await?;
+    let unlocked = admission
+        .get("unlocked")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AppError::State("Invalid repository admission probe response.".into()))?;
+    Ok((health, unlocked))
+}
+
 pub(crate) async fn list(
     context: &AppContext,
     remote: &RemoteExec,
