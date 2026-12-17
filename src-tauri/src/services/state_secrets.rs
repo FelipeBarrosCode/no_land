@@ -667,7 +667,14 @@ mod tests {
         legacy.credentials.app_password = "synthetic-legacy-password".into();
         legacy.credentials.vast_api_key = "synthetic-legacy-vast-key".into();
         legacy.ssh.ssh_password = "synthetic-legacy-ssh-password".into();
-        std::fs::write(&state_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let mut legacy_json = serde_json::to_value(&legacy).unwrap();
+        legacy_json["sharedStorageCredentials"] =
+            serde_json::to_value(&legacy.shared_storage_credentials).unwrap();
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
         let backend = Arc::new(MemorySecrets::default());
         let inner: Arc<dyn StateStore> = Arc::new(JsonStateStore::new(state_path.clone(), 4));
         let store = KeychainBackedStateStore::with_backend(inner.clone(), backend.clone());
@@ -706,6 +713,14 @@ mod tests {
             "synthetic-legacy-vast-key"
         );
         assert_eq!(reloaded.ssh.ssh_password, "synthetic-legacy-ssh-password");
+        assert_eq!(
+            reloaded.shared_storage_credentials.repository_key_hex,
+            "ab".repeat(32)
+        );
+        assert!(reloaded
+            .shared_storage_credentials
+            .profiles
+            .contains_key("profile-1"));
         let json = std::fs::read_to_string(state_path).unwrap();
         assert!(!json.contains("synthetic-legacy-vast-key"));
         assert!(!json.contains("synthetic-legacy-password"));

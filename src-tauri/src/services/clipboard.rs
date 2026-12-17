@@ -99,7 +99,9 @@ pub async fn run_local_clipboard_sync(
 }
 
 fn should_send_text(content: &str, last_sent: Option<&str>) -> bool {
-    !content.is_empty() && last_sent != Some(content)
+    !content.is_empty()
+        && last_sent != Some(content)
+        && !super::shared_storage::connection_token::looks_like_token(content)
 }
 
 const LINUX_SET_CLIPBOARD: &str = r#"
@@ -179,6 +181,31 @@ pub fn write_local_text(content: &str) -> AppResult<()> {
         .map_err(|error| AppError::Command(format!("Could not write local clipboard: {error}")))
 }
 
+pub fn copy_connection_token(token: String) -> Result<(), arboard::Error> {
+    let mut clipboard = Clipboard::new()?;
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::SetExtLinux;
+        // X11 needs a live selection owner until another app replaces the text.
+        static OWNER: Mutex<Option<Clipboard>> = Mutex::new(None);
+        clipboard.set().exclude_from_history().text(token)?;
+        *OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(clipboard);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use arboard::SetExtApple;
+        clipboard.set().exclude_from_history().text(token)?;
+    }
+    #[cfg(windows)]
+    {
+        use arboard::SetExtWindows;
+        clipboard.set().exclude_from_monitoring().text(token)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    return Err(arboard::Error::ClipboardNotSupported);
+    Ok(())
+}
+
 pub fn write_remote_text(remote: &RemoteExec, content: String) -> AppResult<()> {
     validate_text(&content)?;
     let command = match detect_remote_platform(remote)? {
@@ -236,6 +263,10 @@ mod tests {
 
     #[test]
     fn sync_sends_initial_and_changed_text_but_not_duplicates_or_empty_text() {
+        assert!(!should_send_text(
+            "eyJ0eXAiOiJKV1QiLCJhbGciOiJQQkVTMi1IUzUxMitBMjU2S1ci.more",
+            None
+        ));
         assert!(should_send_text("copied", None));
         assert!(should_send_text("new copy", Some("copied")));
         assert!(!should_send_text("copied", Some("copied")));

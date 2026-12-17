@@ -1351,7 +1351,7 @@ fn shell_escape(input: &str) -> String {
     input.replace('\'', "'\"'\"'")
 }
 
-fn infer_provider_from_label(label: &str) -> Option<StorageProvider> {
+pub(super) fn infer_provider_from_label(label: &str) -> Option<StorageProvider> {
     let normalized = label.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "amazon s3" => Some(StorageProvider::AmazonS3),

@@ -183,7 +183,7 @@ impl StateStore for JsonStateStore {
         let mut root_map = self.load_existing_root_map().await?;
 
         let next_value = serde_json::to_value(state)?;
-        let next_map = match next_value {
+        let mut next_map = match next_value {
             Value::Object(map) => map,
             _ => {
                 return Err(AppError::Serialization(
@@ -192,6 +192,12 @@ impl StateStore for JsonStateStore {
             }
         };
 
+        // Keep the legacy slot until the keychain wrapper has safely migrated
+        // it, then explicitly overwrite it with the scrubbed projection.
+        next_map.insert(
+            "sharedStorageCredentials".into(),
+            serde_json::to_value(&state.shared_storage_credentials)?,
+        );
         for (key, value) in next_map {
             root_map.insert(key, value);
         }

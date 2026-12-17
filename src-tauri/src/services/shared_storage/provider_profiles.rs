@@ -46,8 +46,8 @@ impl SharedStorageProfileManager {
             Uuid::new_v4().to_string().replace('-', "")[..12].to_string()
         );
 
-        // One shared repository key covers every provider, so switching or
-        // disconnecting a provider never breaks decryption of existing data.
+        // Locally connected providers share the main key. Token imports are
+        // added separately and keep their source keys.
         let repository_key_hex = ensure_repository_key(context).await?;
 
         let stored = SharedStorageProfileSecret {
@@ -221,7 +221,11 @@ pub(crate) fn repository_key_from_state(
     profile_id: &str,
 ) -> AppResult<[u8; 32]> {
     let credentials = &state.shared_storage_credentials;
-    let key_hex = if !credentials.repository_key_hex.is_empty() {
+    // A transferred profile is bound only to its protected per-profile key.
+    // Existing native/legacy profiles retain their app-wide key precedence.
+    let key_hex = if !super::connection_token::is_portable_id(profile_id)
+        && !credentials.repository_key_hex.is_empty()
+    {
         credentials.repository_key_hex.as_str()
     } else {
         credentials
@@ -248,14 +252,13 @@ fn generate_repository_key() -> [u8; 32] {
     key
 }
 
-/// Returns the single app-wide repository key, creating it on first use.
+/// Returns the main repository key for local connections, creating it on first use.
 ///
-/// The key is shared across all storage providers: it encrypts the repository
-/// contents regardless of which provider session was used to upload them, so
-/// disconnecting a provider must never delete it.
+/// Disconnecting a provider must never delete the main key. Transferred
+/// profiles are excluded from main-key selection, even on a new installation.
 ///
 /// For state files created before the shared slot existed, the first
-/// per-profile key is adopted as the shared key so existing data stays
+/// local per-profile key is adopted as the shared key so existing data stays
 /// decryptable.
 pub(crate) async fn ensure_repository_key(context: &AppContext) -> AppResult<String> {
     let existing_key = {
@@ -270,15 +273,16 @@ pub(crate) async fn ensure_repository_key(context: &AppContext) -> AppResult<Str
         state
             .shared_storage_credentials
             .profiles
-            .values()
-            .find_map(|stored| {
+            .iter()
+            .filter(|(id, _)| !super::connection_token::is_portable_id(id))
+            .find_map(|(_, stored)| {
                 (!stored.repository_key_hex.is_empty()).then(|| stored.repository_key_hex.clone())
             })
     };
 
     let key = existing_key.unwrap_or_else(|| hex::encode(generate_repository_key()));
 
-    context
+    let saved = context
         .update_state(|state| {
             if state
                 .shared_storage_credentials
@@ -290,5 +294,5 @@ pub(crate) async fn ensure_repository_key(context: &AppContext) -> AppResult<Str
         })
         .await?;
 
-    Ok(key)
+    Ok(saved.shared_storage_credentials.repository_key_hex)
 }

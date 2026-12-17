@@ -816,6 +816,10 @@ export async function saveStaticProviderCredentials(
 }
 
 // Use a distinct invoke: an older desktop binary must not fall back to a write-capable probe.
+export async function transferStorageConnections(passphrase: string, token?: string): Promise<number> {
+  return invokeSafe<number>("transfer_storage_connections", { passphrase, token });
+}
+
 export async function checkSharedStorageBucketAccess(profileId: string): Promise<string | null> {
   return invokeSafe<string | null>("check_shared_storage_bucket_access", { profileId });
 }
