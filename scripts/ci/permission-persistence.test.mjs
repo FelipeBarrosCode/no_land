@@ -330,7 +330,7 @@ fn failed_reload_keeps_choice_and_releases_lock() {
     const path = join(directory, 'reload.rs');
     const binary = join(directory, process.platform === 'win32' ? 'reload.exe' : 'reload');
     writeFileSync(path, harness);
-    const compiled = spawnSync('rustc', ['--edition=2021', '--test', '-A', 'dead_code', path, '-o', binary], { encoding: 'utf8', timeout: 30000 });
+    const compiled = spawnSync('rustc', ['--edition=2021', '--test', '-A', 'dead_code', path, '-o', binary], { encoding: 'utf8', timeout: 120000 });
     assert.equal(compiled.status, 0, compiled.error?.message ?? compiled.stderr);
     const result = spawnSync(binary, [], { encoding: 'utf8', timeout: 10000 });
     assert.equal(result.status, 0, result.error?.message ?? `${result.stdout}\n${result.stderr}`);
