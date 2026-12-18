@@ -964,7 +964,7 @@ async fn run_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = sanitize_ssh_user(&context.config.audio_target_user);
+    let target_user = desktop_user_for_instance(&context, instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -2010,7 +2010,7 @@ async fn run_existing_instance_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = sanitize_ssh_user(&context.config.audio_target_user);
+    let target_user = desktop_user_for_instance(&context, instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -3946,6 +3946,18 @@ async fn ensure_server_record(
         .await?;
 
     Ok(())
+}
+
+async fn desktop_user_for_instance(context: &AppContext, instance_id: u64) -> String {
+    let state = context.state.read().await;
+    sanitize_ssh_user(
+        &state
+            .provisioned_servers
+            .iter()
+            .find(|server| server.instance_id == instance_id)
+            .and_then(|server| server.desktop_username.as_deref())
+            .unwrap_or(&context.config.audio_target_user),
+    )
 }
 
 async fn server_step_is_completed(

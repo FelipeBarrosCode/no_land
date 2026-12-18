@@ -3,19 +3,40 @@ use std::time::Duration;
 use crate::errors::{AppError, AppResult};
 
 use super::{
-    app_context::AppContext, platform_credentials::validate_platform_password,
+    app_context::AppContext,
+    platform_credentials::{validate_desktop_username, validate_platform_password},
     remote_exec::RemoteExec,
 };
 
 const SCRIPT: &str = include_str!("../../scripts/set_desktop_password.sh");
+const RENAME_SCRIPT: &str = include_str!("../../scripts/rename_desktop_user.sh");
 
-/// Only initial/incomplete setup opts into automatic application. Older usable
-/// machines and already-applied passwords require the explicit settings action.
+/// Prepare the frozen profile-named account on new machines, then apply the
+/// password only during initial/incomplete setup. Legacy machines have no
+/// frozen identity and retain their existing desktop account.
 pub async fn provision(
     context: &AppContext,
     remote: &RemoteExec,
     instance_id: u64,
 ) -> AppResult<()> {
+    let desktop_username = {
+        let state = context.state.read().await;
+        let server = state
+            .provisioned_servers
+            .iter()
+            .find(|s| s.instance_id == instance_id)
+            .ok_or_else(|| {
+                AppError::InvalidInput("Remote machine is not tracked locally".into())
+            })?;
+        server.desktop_username.clone()
+    };
+    if let Some(target) = desktop_username.as_deref() {
+        let source = &context.config.audio_target_user;
+        validate_desktop_username(target).map_err(AppError::InvalidInput)?;
+        if source != target {
+            rename_desktop_user(remote, source, target).await?;
+        }
+    }
     {
         let state = context.state.read().await;
         let server = state
@@ -51,9 +72,17 @@ pub async fn apply(context: &AppContext, remote: &RemoteExec, instance_id: u64) 
         }
         state.credentials.app_password.clone()
     };
-    let target = &context.config.audio_target_user;
+    let target = {
+        let state = context.state.read().await;
+        state
+            .provisioned_servers
+            .iter()
+            .find(|server| server.instance_id == instance_id)
+            .and_then(|server| server.desktop_username.clone())
+            .unwrap_or_else(|| context.config.audio_target_user.clone())
+    };
     validate_platform_password(&password).map_err(AppError::InvalidInput)?;
-    let command = password_command(target, remote.is_root())?;
+    let command = password_command(&target, remote.is_root())?;
     // Move the secret into SSH stdin; never interpolate it into the command.
     let mut input = password.into_bytes();
     input.splice(..0, format!("{target}:").bytes());
@@ -85,6 +114,30 @@ pub async fn apply(context: &AppContext, remote: &RemoteExec, instance_id: u64) 
             }
         })
         .await?;
+    Ok(())
+}
+
+async fn rename_desktop_user(remote: &RemoteExec, source: &str, target: &str) -> AppResult<()> {
+    validate_desktop_username(source).map_err(AppError::InvalidInput)?;
+    let escaped_script = RENAME_SCRIPT.replace('\'', "'\\''");
+    let escaped_source = source.replace('\'', "'\\''");
+    let escaped_target = target.replace('\'', "'\\''");
+    let prefix = if remote.is_root() {
+        ""
+    } else {
+        "sudo -n -k -- "
+    };
+    let command =
+        format!("{prefix}sh -c '{escaped_script}' sh '{escaped_source}' '{escaped_target}'");
+    let remote = remote.clone();
+    let result = tokio::task::spawn_blocking(move || remote.ssh(&command, Duration::from_secs(45)))
+        .await
+        .map_err(|_| AppError::Command("Remote desktop account task failed".into()))??;
+    if result.status_code != 0 || result.stdout.trim() != "NOLAND_DESKTOP_USER_READY" {
+        return Err(AppError::Provisioning(
+            "Could not prepare the profile-named desktop account on the new machine".into(),
+        ));
+    }
     Ok(())
 }
 
