@@ -35,6 +35,22 @@ provider's invoice remains authoritative.
   so exiting before the next poll does not bill a known stopped VM as running.
 - Ledger entries are kept per instance per month for 12 months.
 
+
+### Example: one evening of play
+
+Suppose an instance runs for two hours at a total running rate of $0.60/hour
+and then stays stopped for 22 hours at $0.02/hour for storage. The estimate
+for those 24 hours is $1.64: $1.20 while running and $0.44 for stopped storage.
+Use the running time shown by the provider, including time spent setting up or
+waiting in the launcher.
+
+The ledger estimates time-based charges. Check separately for any charges
+based on bytes transferred. A two-hour stream averaging 20 Mbps uses about
+18 decimal GB of outbound video before other traffic. Use the provider's
+metered bytes and rates for the actual bill. See this
+[worked example of estimating gaming-stream traffic](https://www.ministryofgaming.com/blog/cloud-gaming-data-usage)
+for the bitrate conversion.
+
 ## Budget
 
 `state.spend.settings`:
