@@ -1305,15 +1305,20 @@ def previous_native_override(name, original):
 
 
 def environment():
-    user = pwd.getpwnam(USER)
+    # This helper runs in a separate interpreter. Use the root-owned account
+    # record, never the caller's USER environment variable.
+    with directory(ROOT) as fd:
+        meta = json.loads(read(fd, 'manifest.json', 0))
+        read(fd, 'Xauthority', 0)
+    username = meta.get('user', 'noland-stream')
+    if not isinstance(username, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', username):
+        raise ValueError('account_changed')
+    user = pwd.getpwnam(username)
     if (user.pw_uid <= 0 or user.pw_gid <= 0 or os.getuid() != user.pw_uid or
             os.geteuid() != user.pw_uid or os.getgid() != user.pw_gid or
             os.getegid() != user.pw_gid or any(g != user.pw_gid for g in os.getgroups()) or
             user.pw_dir != str(HOME) or user.pw_shell not in ('/usr/sbin/nologin', '/sbin/nologin')):
         raise ValueError('account_changed')
-    with directory(ROOT) as fd:
-        meta = json.loads(read(fd, 'manifest.json', 0))
-        read(fd, 'Xauthority', 0)
     if (type(meta.get('uid')) is not int or type(meta.get('gid')) is not int or
             meta['uid'] != user.pw_uid or meta['gid'] != user.pw_gid or
             meta.get('backend') != 'nvidia-xorg-nvfbc' or meta.get('desktop') != 'plasma-x11' or
@@ -1659,7 +1664,6 @@ def interrupted(signum, frame):
 
 
 def main():
-    global USER
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, interrupted)
     os.umask(0o077)
@@ -1743,6 +1747,8 @@ if __name__ == '__main__':
 
 # Only byte-exact known generations may be upgraded; unknown edits fail closed.
 PREVIOUS_MANAGED_APP_RUNTIME_SHA256 = {
+    '5183cbfae83b490b8de7b4bf38614b71bf59247cb84d6efb9b7f6e1b244a47eb',  # undefined USER
+    '9105e9105e016d9179b2b5a7c7aa038328617a40c742314adbc6cb06becb5ace',  # fixed username
     'b6fede4b9cc222433e17cb26cece5bd12a4e13759b6f2ef095bc748ddf32b9b0',
     'ea7375f5d0bb5416da0b11d4aa8fbac5dab2d453224ae880a27da6a01a3d4458',
 }

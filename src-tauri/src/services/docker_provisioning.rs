@@ -423,7 +423,9 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
 
 fn desktop_command(configuration: &str, edid: &str, phase: &str, username: &str) -> String {
     let timeout = if phase == "replace-start" { 215 } else { 100 };
-    format!("timeout --kill-after=3s {timeout}s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' '{username}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
+    // argv[5] is the optional GPU bus ID. Leave it empty for single-GPU
+    // selection so the desktop username reaches argv[6].
+    format!("timeout --kill-after=3s {timeout}s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' '' '{username}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
 }
 
 struct RelayCleanup(Option<super::docker_stream_transport::RelaySession>);
@@ -1272,9 +1274,12 @@ mod tests {
 
     #[test]
     fn desktop_startup_command_uses_the_frozen_profile_username() {
-        let command = desktop_command("Y29uZmln", "ZWRpZA==", "replace-configure", "felipe");
-        assert!(command.contains("'ZWRpZA==' 'felipe' <<'NOLAND_STARTUP_PY'"));
-        assert!(command.contains("USER = 'noland-stream'"));
+        for phase in ["replace-configure", "replace-start"] {
+            let command = desktop_command("Y29uZmln", "ZWRpZA==", phase, "felipe");
+            assert!(command.lines().next().unwrap().ends_with(&format!(
+                "\"$1\" 'Y29uZmln' {phase} 'ZWRpZA==' '' 'felipe' <<'NOLAND_STARTUP_PY'"
+            )));
+        }
     }
 
     #[test]
