@@ -653,8 +653,8 @@ def supervisor_config(root):
     config = config.replace(f'childlogdir={root}/session', f'childlogdir={root}/control')
     config = config.replace('[supervisord]\n', '[supervisord]\nuser=root\n')
     config = config.replace('[program:desktop]\n',
-                            '[program:desktop]\nuser=noland-stream\npriority=20\n'
-                            f'environment=HOME="{root}/session",USER="noland-stream",LOGNAME="noland-stream"\n')
+                            f'[program:desktop]\nuser={USER}\npriority=20\n'
+                            f'environment=HOME="{root}/session",USER="{USER}",LOGNAME="{USER}"\n')
     config = config.replace(f'stdout_logfile={root}/session/desktop.log',
                             f'stdout_logfile={root}/control/desktop.log')
     return config + f'''[program:xorg]
@@ -1020,7 +1020,9 @@ def provision(config, hw, replacement=False, plasma_migration=False):
     if manifest.exists():
         meta = json.loads(read_private(manifest))
         user = pwd.getpwnam(USER)
-        if user.pw_uid == 0 or user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or user.pw_dir != str(ROOT / 'session'):
+        if (meta.get('user', 'noland-stream') != USER or user.pw_uid == 0 or
+                user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or
+                user.pw_dir != str(ROOT / 'session')):
             raise Failure('account_changed')
         installed = read_private(ROOT / 'sunshine.conf')
         if installed.endswith(fixed_config()):
@@ -1097,7 +1099,7 @@ def provision(config, hw, replacement=False, plasma_migration=False):
     display = free_display()
     set_authority(display, user.pw_gid)
     install_xorg(hw, user.pw_gid)
-    meta = {'uid': user.pw_uid, 'gid': user.pw_gid, 'display': display,
+    meta = {'user': USER, 'uid': user.pw_uid, 'gid': user.pw_gid, 'display': display,
             'token': secrets.token_hex(32), 'digest': digest,
             'backend': 'nvidia-xorg-nvfbc', 'desktop': 'plasma-x11',
             'audio_backend': 'pipewire', 'gpu_bus_id': hw['gpu_bus_id']}
@@ -1303,7 +1305,7 @@ def previous_native_override(name, original):
 
 
 def environment():
-    user = pwd.getpwnam('noland-stream')
+    user = pwd.getpwnam(USER)
     if (user.pw_uid <= 0 or user.pw_gid <= 0 or os.getuid() != user.pw_uid or
             os.geteuid() != user.pw_uid or os.getgid() != user.pw_gid or
             os.getegid() != user.pw_gid or any(g != user.pw_gid for g in os.getgroups()) or
@@ -1657,6 +1659,7 @@ def interrupted(signum, frame):
 
 
 def main():
+    global USER
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, interrupted)
     os.umask(0o077)
@@ -2562,7 +2565,7 @@ def control_run(action, instance_id, mode):
 def control_main():
     import signal
     import socket
-    global command
+    global command, USER
     command = control_command
     # Bound the complete operation as well as subprocess output and socket waits.
     socket.setdefaulttimeout(5)
@@ -2572,6 +2575,10 @@ def control_main():
     signal.alarm(100)
     nonce, result, observation = 'invalid', 'invalid_arguments', None
     try:
+        metadata = json.loads(read_private(ROOT / 'manifest.json'))
+        USER = metadata.get('user', 'noland-stream')
+        if not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', USER):
+            raise Failure('invalid_username')
         if len(sys.argv) != 6 or not re.fullmatch(r'[a-f0-9]{32}', sys.argv[2]):
             raise Failure('invalid_arguments')
         nonce = sys.argv[2]
@@ -2599,13 +2606,18 @@ def control_main():
 
 
 def main():
+    global USER
     nonce = sys.argv[1] if len(sys.argv) > 1 else 'invalid'
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', nonce):
         nonce, result = 'invalid', 'invalid_nonce'
     else:
         try:
-            if len(sys.argv) > 6:
+            if len(sys.argv) > 7:
                 raise Failure('invalid_arguments')
+            requested_user = sys.argv[6] if len(sys.argv) > 6 else USER
+            if not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', requested_user):
+                raise Failure('invalid_username')
+            USER = requested_user
             phase = sys.argv[3] if len(sys.argv) > 3 else 'start'
             if phase not in ('configure', 'start', 'replace-configure', 'replace-start',
                              'migrate-plasma-configure', 'migrate-plasma-start'):

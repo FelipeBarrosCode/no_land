@@ -468,17 +468,27 @@ ping_timeout = 30000
                     patch.object(startup, 'start', return_value='started') as start, \
                     patch('builtins.print') as output:
                 self.assertEqual(startup.main(), 0)
-                start.assert_called_once_with(startup.shared_config(config if extra else ''), phase)
+                start.assert_called_once_with(
+                    startup.shared_config(config if extra else ''), phase, '', ''
+                )
                 output.assert_called_once_with('NOLAND_SUNSHINE_STARTUP_V1 nonce started', flush=True)
 
     def test_invalid_phase_and_extra_arguments_fail_without_dispatch(self):
-        for extra in (['', 'invalid'], ['', 'configure', 'extra']):
+        for extra in (['', 'invalid'], ['', 'configure', '', '', 'user', 'extra']):
             with self.subTest(extra=extra), \
                     patch.object(startup.sys, 'argv', ['-', 'nonce'] + extra), \
                     patch.object(startup, 'start') as start, patch('builtins.print') as output:
                 self.assertEqual(startup.main(), 1)
                 start.assert_not_called()
                 output.assert_called_once_with('NOLAND_SUNSHINE_STARTUP_V1 nonce invalid_arguments', flush=True)
+        with patch.object(
+                startup.sys, 'argv',
+                ['-', 'nonce', '', 'configure', '', '', 'profile_user']), \
+                patch.object(startup, 'start', return_value='started') as start, \
+                patch('builtins.print'):
+            self.assertEqual(startup.main(), 0)
+            self.assertEqual(startup.USER, 'profile_user')
+            start.assert_called_once_with(startup.shared_config(''), 'configure', '', '')
         with patch.object(startup, 'secure_root') as secure:
             with self.assertRaisesRegex(startup.Failure, 'invalid_arguments'):
                 startup.start('', 'invalid')
