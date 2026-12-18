@@ -4501,6 +4501,37 @@ pub async fn moonlight_complete_instance_pairing(
             ),
         ));
     }
+    let setup_count = state_snapshot
+        .provisioned_servers
+        .iter()
+        .find(|s| s.instance_id == effective_instance_id)
+        .map_or(0, |s| s.setup_steps.len());
+    if setup_count > 0 {
+        context
+            .emit_progress(
+                &app,
+                crate::models::events::ProvisioningEvent::info(
+                    OrchestrationState::MoonlightSunshinePaired,
+                    "Custom Setup",
+                    Some(format!("Checking {setup_count} saved setup steps.")),
+                ),
+            )
+            .await;
+    }
+    let setup_result =
+        crate::services::custom_setup::automatic(context.inner(), effective_instance_id).await;
+    if let Err(message) = &setup_result {
+        context
+            .emit_progress(
+                &app,
+                crate::models::events::ProvisioningEvent::info(
+                    OrchestrationState::MoonlightSunshinePaired,
+                    "Custom Setup needs attention",
+                    Some(message.clone()),
+                ),
+            )
+            .await;
+    }
     context
         .update_state(|state| {
             if let Some(server) = state
@@ -4568,8 +4599,16 @@ pub async fn moonlight_complete_instance_pairing(
 
     let ready_event = crate::models::events::ProvisioningEvent::info(
         OrchestrationState::Ready,
-        "Setup complete",
-        Some("Your secure streaming connection is ready.".to_string()),
+        if setup_result.is_err() {
+            "Ready with warnings"
+        } else {
+            "Setup complete"
+        },
+        Some(
+            setup_result
+                .err()
+                .unwrap_or_else(|| "Your secure streaming connection is ready.".to_string()),
+        ),
     );
     context.emit_progress(&app, ready_event).await;
 

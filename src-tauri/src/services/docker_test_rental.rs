@@ -160,6 +160,7 @@ impl CachedQuote {
 
     fn launch_intent(&self) -> ProviderLaunchIntent {
         ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: ExecutionBackend::Docker,
             template_hash: self.template.hash.clone(),
             storage_gb: self.storage_gb,

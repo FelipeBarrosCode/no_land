@@ -69,6 +69,7 @@ pub(crate) enum ProvisionStage {
     StartSunshine,
     StartRelay,
     PairMoonlight,
+    CustomSetup,
     Complete,
     InstallDefaultApps,
     InstallSharedStorage,
@@ -389,6 +390,33 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     }
     paired?;
     stopped?;
+    if snapshot
+        .provisioned_servers
+        .iter()
+        .any(|s| s.instance_id == instance_id && !s.setup_steps.is_empty())
+    {
+        job.stage(ProvisionStage::CustomSetup, async {
+            // The allocation recorded before wait_for_rental can still have a pending SSH endpoint.
+            context
+                .update_state(|state| {
+                    if let Some(server) = state
+                        .provisioned_servers
+                        .iter_mut()
+                        .find(|s| s.instance_id == instance_id)
+                    {
+                        server.ssh_host.clone_from(&instance.ssh_host);
+                        server.ssh_port = instance.ssh_port;
+                    }
+                })
+                .await?;
+            if let Err(message) = super::custom_setup::automatic(context, instance_id).await {
+                job.update(|snapshot| snapshot.custom_setup_warning = Some(message))
+                    .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
     // Pairing/control access is not evidence of decoded video or delivered input.
     Ok(())
 }

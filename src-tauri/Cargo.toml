@@ -22,6 +22,7 @@ sha2 = "0.10.9"
 tauri-build = { version = "2.0.0", features = [] }
 
 [dependencies]
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 noland-runtime-contracts = { path = "../runtime-contracts" }
 noland-mcp = { path = "crates/noland-mcp" }
 noland-network-contracts = { path = "../network-contracts" }

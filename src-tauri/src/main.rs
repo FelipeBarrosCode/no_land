@@ -555,6 +555,7 @@ fn main() {
             commands::request_stream_window_close(window.app_handle().clone());
         })
         .invoke_handler(tauri::generate_handler![
+            services::custom_setup::custom_setup,
             mcp::mcp_status,
             mcp::mcp_configure,
             mcp::mcp_disable,

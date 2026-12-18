@@ -23,7 +23,7 @@ export function dockerStartupState(instance: RentedInstanceSummary | undefined) 
 
 const stages: DockerProvisionStage[] = [
   "verifyRental", "waitForSsh", "selectRentalArtifacts", "prepareContainer", "installCompatibilityRuntime", "prepareNvidia", "uploadSunshine", "installSunshine", "uploadRelay", "installRelay",
-  "configureDesktop", "installSharedStorage", "startSunshine", "installAppRuntime", "installDefaultApps", "startRelay", "pairMoonlight", "complete",
+  "configureDesktop", "installSharedStorage", "startSunshine", "installAppRuntime", "installDefaultApps", "startRelay", "pairMoonlight", "customSetup", "complete",
 ];
 const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "selectRentalArtifacts" | "uploadSunshine" | "uploadRelay">, string> = {
   verifyRental: "provisioning.docker.probing",
@@ -39,6 +39,7 @@ const stageLabels: Record<Exclude<DockerProvisionStage, "waitForSsh" | "selectRe
   installDefaultApps: "provisioning.docker.installDefaultApps",
   startRelay: "provisioning.docker.startRelay",
   pairMoonlight: "provisioning.docker.pairMoonlight",
+  customSetup: "settings.customSetup",
   complete: "provisioning.docker.complete",
 };
 function stageLabel(stage: DockerProvisionStage) {
@@ -91,6 +92,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
   const resuming = stopped || job?.status === "failed" || defaultAppsUnverified || compatibilityRuntimeUnverified;
   const completed = new Set(job?.completedStages ?? []);
   const applicableStages = stages.filter((stage) =>
+    (stage !== "customSetup" || job?.stage === stage || completed.has(stage)) &&
     (!isArm || (stage !== "installAppRuntime" && stage !== "installDefaultApps")) &&
     (stage !== "selectRentalArtifacts" || job?.status !== "succeeded" || !!job.rentalArchitecture));
   const progress = Math.round((applicableStages.filter((stage) => completed.has(stage)).length / applicableStages.length) * 100);
@@ -133,6 +135,7 @@ export function DockerProvisioningStatus({ ownedInstanceId, checkViaSsh }: { own
     <section className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
       <Card className="pixel-frame space-y-3" aria-busy={allocating || active || requesting}>
         <h2 className="font-display text-sm text-neon-cyan">{translate("runtime.docker")}</h2>
+        {job?.customSetupWarning && <p role="status" className="text-amber-300">{job.customSetupWarning}</p>}
         {loading && <div className="flex items-center gap-3" role="status">
           <span aria-hidden="true" className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-neon-cyan border-t-transparent" />
           <span>{loadingLabel}</span>

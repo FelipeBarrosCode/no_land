@@ -112,6 +112,7 @@ pub fn rental_fingerprint(offer: &OfferCandidate, state: &PersistedAppState) -> 
     noland_mcp::policy::fingerprint(&serde_json::json!({
         "offer":offer,"storageGb":state.server_preferences.storage_gb,"template":state.server_preferences.template_hash,
         "account":noland_mcp::policy::fingerprint(&state.credentials.vast_api_key),
+        "customSetupRevision":state.custom_setup.revision,
     }).to_string())
 }
 

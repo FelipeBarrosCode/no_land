@@ -13,6 +13,8 @@ pub const STATE_SCHEMA_VERSION: u32 = 6;
 #[serde(rename_all = "camelCase")]
 pub struct PersistedAppState {
     #[serde(default)]
+    pub custom_setup: crate::services::custom_setup::Queue,
+    #[serde(default)]
     pub mcp: noland_mcp::policy::Config,
     pub version: u32,
     pub onboarding_completed: bool,
@@ -70,6 +72,7 @@ impl Default for PersistedAppState {
             ssh: SshState::default(),
             location: LocationState::default(),
             server_preferences: ServerPreferences::default(),
+            custom_setup: Default::default(),
             selected_offer: None,
             pending_provider_creation: None,
             instance: InstanceState::default(),
@@ -381,6 +384,8 @@ pub struct ProviderCreationAttempt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderLaunchIntent {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_steps: Vec<crate::services::custom_setup::Step>,
     pub execution_backend: ExecutionBackend,
     pub template_hash: String,
     pub storage_gb: u32,
@@ -797,6 +802,8 @@ pub struct RemoteDisplayState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionedServerState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_steps: Vec<crate::services::custom_setup::Step>,
     pub instance_id: u64,
     #[serde(default)]
     pub execution_backend: Option<ExecutionBackend>,
@@ -892,6 +899,7 @@ impl ProvisionedServerState {
             instance_id,
             execution_backend: None,
             desktop_username: None,
+            setup_steps: vec![],
             machine_id: None,
             feedback_session_id: None,
             feedback_journal_ref: None,
@@ -1465,6 +1473,7 @@ mod tests {
     #[test]
     fn desktop_username_identity_fields_default_for_legacy_state() {
         let intent = ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: ExecutionBackend::Kvm,
             template_hash: "fixture".into(),
             storage_gb: 32,

@@ -36,6 +36,7 @@ impl ProviderCreationService {
     ) -> AppResult<ProviderCreationAttempt> {
         runtime_backend::require_new_rental(offer.execution_backend)?;
         let intent = ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: offer.execution_backend,
             template_hash: template_hash.to_owned(),
             storage_gb,
@@ -81,6 +82,7 @@ impl ProviderCreationService {
             ));
         }
         let execution_backend = launch_intent.execution_backend;
+        launch_intent.setup_steps = snapshot.custom_setup.for_backend(execution_backend);
         let feedback_context = context.clone();
         let feedback_offer = offer.clone();
         let feedback_session_id = native_task(async move {
@@ -111,6 +113,7 @@ impl ProviderCreationService {
         let saved = context
             .update_state(|state| {
                 if state.pending_provider_creation.is_none()
+                    && state.custom_setup == snapshot.custom_setup
                     && state.credentials.vast_api_key == provider_key
                     && settings_match(
                         &state.server_preferences,
@@ -246,7 +249,19 @@ impl ProviderCreationService {
                     .as_ref()
                     .is_some_and(|attempt| attempt.confirmed_instance_id == Some(instance))
                 {
-                    state.pending_provider_creation = None;
+                    if let Some(intent) = state
+                        .pending_provider_creation
+                        .take()
+                        .and_then(|a| a.launch_intent)
+                    {
+                        if let Some(server) = state
+                            .provisioned_servers
+                            .iter_mut()
+                            .find(|s| s.instance_id == instance)
+                        {
+                            server.setup_steps = intent.setup_steps;
+                        }
+                    }
                 }
             })
             .await?;
@@ -306,6 +321,9 @@ impl ProviderCreationService {
                     });
                 let record = &mut state.provisioned_servers[index];
                 record.execution_backend = Some(ExecutionBackend::Docker);
+                if let Some(intent) = &attempt.launch_intent {
+                    record.setup_steps.clone_from(&intent.setup_steps);
+                }
                 if desktop_username.is_some() {
                     record.desktop_username = desktop_username.clone();
                 }
@@ -451,6 +469,9 @@ impl ProviderCreationService {
                 let server = &mut state.provisioned_servers[index];
                 server.execution_backend =
                     runtime_backend::effective_backend(&recovered, server.execution_backend);
+                if let Some(intent) = &attempt.launch_intent {
+                    server.setup_steps.clone_from(&intent.setup_steps);
+                }
                 if desktop_username.is_some() {
                     server.desktop_username = desktop_username.clone();
                 }
@@ -849,6 +870,7 @@ mod tests {
         preferences: &crate::models::app_state::ServerPreferences,
     ) -> ProviderLaunchIntent {
         ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: ExecutionBackend::Kvm,
             template_hash: preferences.template_hash.clone(),
             storage_gb: preferences.storage_gb,
@@ -873,6 +895,44 @@ mod tests {
         .await
         .expect("synthetic KVM attempt is durably prepared");
         (offer, attempt)
+    }
+
+    #[tokio::test]
+    async fn custom_setup_survives_kvm_confirmation_and_later_queue_edits() {
+        let fixture = fixture(vec![]).await;
+        let context = &fixture.context;
+        let queue = crate::services::custom_setup::dispatch(
+            context,
+            "create",
+            serde_json::json!({
+                "revision":0,"step":{"name":"Original","description":"","kvm":true,"docker":false,
+                "enabled":true,"script":"echo before","interpreter":"bash","root":false,
+                "timeout":30,"retries":0,"stopOnError":false}
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, attempt) = prepare_kvm_attempt(&fixture).await;
+        ProviderCreationService::accepted(context, &attempt, 42).await;
+        context
+            .update_state(|state| {
+                state.custom_setup = Default::default();
+                state
+                    .provisioned_servers
+                    .push(ProvisionedServerState::new(42));
+            })
+            .await
+            .unwrap();
+        ProviderCreationService::complete(context, 42)
+            .await
+            .unwrap();
+        let state = context.state_store.load_state().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&state.provisioned_servers[0].setup_steps).unwrap(),
+            queue["steps"]
+        );
+        assert!(state.pending_provider_creation.is_none());
     }
 
     #[tokio::test]
@@ -960,6 +1020,7 @@ mod tests {
     fn only_docker_can_use_quoted_storage_and_every_saved_preference_is_bound() {
         let saved = ServerPreferences::default();
         let mut intent = ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: ExecutionBackend::Docker,
             template_hash: saved.docker_template_hash.clone(),
             storage_gb: 175,
@@ -1020,6 +1081,7 @@ mod tests {
         state.instance.instance_id = Some(7);
         state.instance.execution_backend = Some(ExecutionBackend::Kvm);
         let intent = ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: ExecutionBackend::Docker,
             template_hash: state.server_preferences.docker_template_hash.clone(),
             storage_gb: state.server_preferences.storage_gb,
@@ -1186,6 +1248,7 @@ mod tests {
         let preferences = fixture.context.load_state().await.server_preferences;
         let quoted_preferences = preferences.clone();
         let intent = ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: ExecutionBackend::Docker,
             template_hash: preferences.docker_template_hash.clone(),
             storage_gb: 175,

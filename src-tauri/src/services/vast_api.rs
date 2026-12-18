@@ -1691,6 +1691,7 @@ mod offer_search_tests {
 
     fn intent(backend: ExecutionBackend) -> ProviderLaunchIntent {
         ProviderLaunchIntent {
+            setup_steps: vec![],
             execution_backend: backend,
             template_hash: "08f28529944b227aeb7e1370be6609f5".into(),
             storage_gb: 32,
