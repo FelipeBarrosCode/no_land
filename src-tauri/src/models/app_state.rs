@@ -386,6 +386,8 @@ pub struct ProviderLaunchIntent {
     pub storage_gb: u32,
     pub candidate_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_test: Option<DockerTestLaunch>,
 }
 
@@ -403,6 +405,8 @@ pub struct InstanceState {
     pub instance_id: Option<u64>,
     #[serde(default)]
     pub execution_backend: Option<ExecutionBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_username: Option<String>,
     #[serde(default)]
     pub machine_id: Option<String>,
     #[serde(default)]
@@ -429,6 +433,7 @@ impl Default for InstanceState {
         Self {
             instance_id: None,
             execution_backend: None,
+            desktop_username: None,
             machine_id: None,
             feedback_session_id: None,
             feedback_journal_ref: None,
@@ -795,6 +800,8 @@ pub struct ProvisionedServerState {
     pub instance_id: u64,
     #[serde(default)]
     pub execution_backend: Option<ExecutionBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_username: Option<String>,
     #[serde(default)]
     pub machine_id: Option<String>,
     #[serde(default)]
@@ -884,6 +891,7 @@ impl ProvisionedServerState {
         Self {
             instance_id,
             execution_backend: None,
+            desktop_username: None,
             machine_id: None,
             feedback_session_id: None,
             feedback_journal_ref: None,
@@ -1411,7 +1419,8 @@ pub struct MicSessionResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoShutdownSettings, AutoShutdownState, MicQualityProfile, PersistedAppState,
+        AutoShutdownSettings, AutoShutdownState, ExecutionBackend, MicQualityProfile,
+        PersistedAppState, ProviderLaunchIntent, ProvisionedServerState,
         SharedStorageBackupSelectionRequest,
     };
 
@@ -1451,6 +1460,45 @@ mod tests {
         let state: PersistedAppState = serde_json::from_value(value).unwrap();
 
         assert_eq!(state.auto_shutdown, AutoShutdownState::default());
+    }
+
+    #[test]
+    fn desktop_username_identity_fields_default_for_legacy_state() {
+        let intent = ProviderLaunchIntent {
+            execution_backend: ExecutionBackend::Kvm,
+            template_hash: "fixture".into(),
+            storage_gb: 32,
+            candidate_key: "fixture".into(),
+            desktop_username: None,
+            docker_test: None,
+        };
+        let mut intent_json = serde_json::to_value(intent).unwrap();
+        intent_json
+            .as_object_mut()
+            .unwrap()
+            .remove("desktopUsername");
+        let intent: ProviderLaunchIntent = serde_json::from_value(intent_json).unwrap();
+        assert_eq!(intent.desktop_username, None);
+
+        let mut server_json = serde_json::to_value(ProvisionedServerState::new(42)).unwrap();
+        server_json
+            .as_object_mut()
+            .unwrap()
+            .remove("desktopUsername");
+        let server: ProvisionedServerState = serde_json::from_value(server_json).unwrap();
+        assert_eq!(server.desktop_username, None);
+
+        let mut app_state_json = serde_json::to_value(PersistedAppState::default()).unwrap();
+        app_state_json
+            .as_object_mut()
+            .unwrap()
+            .get_mut("instance")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("desktopUsername");
+        let state: PersistedAppState = serde_json::from_value(app_state_json).unwrap();
+        assert_eq!(state.instance.desktop_username, None);
     }
 
     #[test]

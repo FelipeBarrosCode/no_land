@@ -1695,6 +1695,7 @@ mod offer_search_tests {
             template_hash: "08f28529944b227aeb7e1370be6609f5".into(),
             storage_gb: 32,
             candidate_key: "fixture".into(),
+            desktop_username: None,
             docker_test: (backend == ExecutionBackend::Docker).then(|| {
                 crate::models::app_state::DockerTestLaunch {
                     launch_mode: "jupyter".into(),

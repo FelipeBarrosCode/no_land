@@ -164,6 +164,7 @@ impl CachedQuote {
             template_hash: self.template.hash.clone(),
             storage_gb: self.storage_gb,
             candidate_key: self.approved.offer.candidate_key(),
+            desktop_username: None,
             docker_test: Some(DockerTestLaunch {
                 launch_mode: self.template.launch_mode.clone(),
                 template_config_hash: self.template.config_hash.clone(),

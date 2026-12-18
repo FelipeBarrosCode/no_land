@@ -16,6 +16,7 @@ use crate::{
         },
         vast::VastInstance,
     },
+    services::platform_credentials::validate_desktop_username,
 };
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
@@ -39,6 +40,7 @@ impl ProviderCreationService {
             template_hash: template_hash.to_owned(),
             storage_gb,
             candidate_key: offer.candidate_key(),
+            desktop_username: None,
             docker_test: None,
         };
         Self::prepare_intent(context, offer, provider_key, intent, None).await
@@ -48,13 +50,25 @@ impl ProviderCreationService {
         context: &AppContext,
         offer: &OfferCandidate,
         provider_key: &str,
-        launch_intent: ProviderLaunchIntent,
+        mut launch_intent: ProviderLaunchIntent,
         quoted_preferences: Option<&ServerPreferences>,
     ) -> AppResult<ProviderCreationAttempt> {
         let snapshot = context.load_state().await;
         if snapshot.credentials.vast_api_key != provider_key {
             return Err(AppError::Cancelled);
         }
+        validate_desktop_username(&snapshot.credentials.app_username)
+            .map_err(AppError::InvalidInput)?;
+        if launch_intent
+            .desktop_username
+            .as_ref()
+            .is_some_and(|username| username != &snapshot.credentials.app_username)
+        {
+            return Err(AppError::InvalidInput(
+                "The desktop username changed before creating the rental. Review the username and try again; no paid request was sent.".into(),
+            ));
+        }
+        launch_intent.desktop_username = Some(snapshot.credentials.app_username.clone());
         if snapshot.pending_provider_creation.is_some() {
             return Err(ambiguous());
         }
@@ -258,6 +272,10 @@ impl ProviderCreationService {
         if instance.execution_backend() != Some(ExecutionBackend::Docker) {
             return Ok(());
         }
+        let desktop_username = attempt
+            .launch_intent
+            .as_ref()
+            .and_then(|intent| intent.desktop_username.clone());
         let mut recorded = false;
         context
             .update_state(|state| {
@@ -288,6 +306,9 @@ impl ProviderCreationService {
                     });
                 let record = &mut state.provisioned_servers[index];
                 record.execution_backend = Some(ExecutionBackend::Docker);
+                if desktop_username.is_some() {
+                    record.desktop_username = desktop_username.clone();
+                }
                 record.offer_id = Some(attempt.offer_id);
                 record.machine_id = instance
                     .machine_id
@@ -399,6 +420,10 @@ impl ProviderCreationService {
         if instance.machine_id.is_none() {
             instance.machine_id = attempt.machine_id.clone();
         }
+        let desktop_username = attempt
+            .launch_intent
+            .as_ref()
+            .and_then(|intent| intent.desktop_username.clone());
         let recovered = instance.clone();
         context
             .update_state(|state| {
@@ -406,6 +431,7 @@ impl ProviderCreationService {
                 state.instance = Default::default();
                 state.instance.instance_id = Some(recovered.id);
                 state.instance.execution_backend = recovered.execution_backend();
+                state.instance.desktop_username = desktop_username.clone();
                 state.instance.machine_id = recovered.machine_id.clone();
                 state.instance.offer_id = Some(attempt.offer_id);
                 state.instance.status = recovered.status.clone();
@@ -425,6 +451,9 @@ impl ProviderCreationService {
                 let server = &mut state.provisioned_servers[index];
                 server.execution_backend =
                     runtime_backend::effective_backend(&recovered, server.execution_backend);
+                if desktop_username.is_some() {
+                    server.desktop_username = desktop_username.clone();
+                }
                 server.machine_id = recovered.machine_id.clone();
                 server.offer_id = Some(attempt.offer_id);
                 server.status = recovered.status.clone();
@@ -766,6 +795,7 @@ mod tests {
         let store = Arc::new(JsonStateStore::new(state_path, config.state_schema_version));
         let mut state = crate::models::app_state::PersistedAppState::default();
         state.credentials.vast_api_key = FIXTURE_KEY.into();
+        state.credentials.app_username = "synthetic-player".into();
         state.server_preferences.storage_gb = 50;
         state.server_preferences.template_hash = "synthetic-kvm-template".into();
         let mut context = AppContext::new(config, store, state);
@@ -823,6 +853,7 @@ mod tests {
             template_hash: preferences.template_hash.clone(),
             storage_gb: preferences.storage_gb,
             candidate_key: offer.candidate_key(),
+            desktop_username: None,
             docker_test: None,
         }
     }
@@ -842,6 +873,68 @@ mod tests {
         .await
         .expect("synthetic KVM attempt is durably prepared");
         (offer, attempt)
+    }
+
+    #[tokio::test]
+    async fn desktop_username_is_frozen_in_the_paid_creation_intent() {
+        let fixture = fixture(Vec::new()).await;
+        let (_offer, attempt) = prepare_kvm_attempt(&fixture).await;
+
+        assert_eq!(
+            attempt
+                .launch_intent
+                .as_ref()
+                .and_then(|intent| intent.desktop_username.as_deref()),
+            Some("synthetic-player")
+        );
+
+        fixture
+            .context
+            .update_state(|state| state.credentials.app_username = "changed-player".into())
+            .await
+            .unwrap();
+        let persisted = fixture.context.state_store.load_state().await.unwrap();
+        assert_eq!(
+            persisted
+                .pending_provider_creation
+                .as_ref()
+                .and_then(|attempt| attempt.launch_intent.as_ref())
+                .and_then(|intent| intent.desktop_username.as_deref()),
+            Some("synthetic-player"),
+            "a profile edit must not change the username bound to an already-approved rental"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_desktop_username_blocks_rental_intent_before_provider_request() {
+        let fixture = fixture(Vec::new()).await;
+        fixture
+            .context
+            .update_state(|state| state.credentials.app_username = "Player.Name".into())
+            .await
+            .unwrap();
+        let offer = offer(ExecutionBackend::Kvm);
+        let preferences = fixture.context.load_state().await.server_preferences;
+
+        let result = ProviderCreationService::prepare_intent(
+            &fixture.context,
+            &offer,
+            FIXTURE_KEY,
+            kvm_intent(&offer, &preferences),
+            None,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(fixture.provider.requests().is_empty());
+        assert!(fixture
+            .context
+            .state_store
+            .load_state()
+            .await
+            .unwrap()
+            .pending_provider_creation
+            .is_none());
     }
 
     fn list_reply(instances: serde_json::Value) -> ScriptedReply {
@@ -871,6 +964,7 @@ mod tests {
             template_hash: saved.docker_template_hash.clone(),
             storage_gb: 175,
             candidate_key: "vast:docker:23:on-demand".into(),
+            desktop_username: None,
             docker_test: Some(crate::models::app_state::DockerTestLaunch {
                 launch_mode: "jupyter".into(),
                 template_config_hash: "fixture".into(),
@@ -930,6 +1024,7 @@ mod tests {
             template_hash: state.server_preferences.docker_template_hash.clone(),
             storage_gb: state.server_preferences.storage_gb,
             candidate_key: "vast:docker:23:on-demand".into(),
+            desktop_username: Some("synthetic-player".into()),
             docker_test: Some(DockerTestLaunch {
                 launch_mode: "jupyter".into(),
                 template_config_hash: "fixture".into(),
@@ -978,6 +1073,7 @@ mod tests {
         assert_eq!(record.instance_id, 9);
         assert_eq!(record.offer_id, Some(23));
         assert_eq!(record.execution_backend, Some(ExecutionBackend::Docker));
+        assert_eq!(record.desktop_username.as_deref(), Some("synthetic-player"));
         assert!(record.steps.instance_created && !record.steps.pairing_completed);
         tokio::fs::remove_file(path).await.unwrap();
     }
@@ -1094,6 +1190,7 @@ mod tests {
             template_hash: preferences.docker_template_hash.clone(),
             storage_gb: 175,
             candidate_key: offer.candidate_key(),
+            desktop_username: None,
             docker_test: Some(crate::models::app_state::DockerTestLaunch {
                 launch_mode: "jupyter".into(),
                 template_config_hash: "synthetic-template-config".into(),
@@ -1333,6 +1430,10 @@ mod tests {
                     saved.instance.execution_backend,
                     Some(ExecutionBackend::Kvm)
                 );
+                assert_eq!(
+                    saved.instance.desktop_username.as_deref(),
+                    Some("synthetic-player")
+                );
                 assert_eq!(saved.instance.machine_id.as_deref(), Some("71"));
                 assert_eq!(saved.instance.offer_id, Some(81));
                 assert!(saved.pending_provider_creation.is_none());
@@ -1343,6 +1444,7 @@ mod tests {
                     .expect("recovery creates the matching provisioned-server record");
                 assert_eq!(server.offer_id, Some(81));
                 assert_eq!(server.execution_backend, Some(ExecutionBackend::Kvm));
+                assert_eq!(server.desktop_username.as_deref(), Some("synthetic-player"));
                 assert!(server.steps.instance_created);
             } else {
                 assert!(
