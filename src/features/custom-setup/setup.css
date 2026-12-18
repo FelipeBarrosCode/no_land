@@ -1,0 +1,131 @@
+.custom-setup {
+  color: #d9ebff;
+  background: #10152a;
+  border: 1px solid #354564;
+  padding: 1.25rem;
+  font-size: 1.07rem;
+  overflow-wrap: anywhere;
+}
+.custom-setup .cs-row {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.cs-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-width: 0;
+}
+.custom-setup :is(h3, strong) {
+  color: #a7f8ff;
+  margin-right: auto;
+  font-weight: 700;
+}
+.custom-setup small,
+.custom-setup time {
+  color: #98b4d2;
+}
+.custom-setup label {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.98rem;
+  color: #b7d1ea;
+}
+.custom-setup .cs-toggle {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  cursor: pointer;
+}
+.custom-setup
+  :is(input:not([type="checkbox"], [type="file"]), select, button, .cs-file) {
+  padding: 0.4rem 0.75rem;
+  border: 1px solid #435373;
+  background: #101831;
+  color: #d9ebff;
+  border-radius: 4px;
+  min-width: 0;
+}
+.custom-setup input[type="number"] {
+  max-width: 7rem;
+}
+.custom-setup input[type="checkbox"] {
+  accent-color: #69e7ee;
+  width: 1rem;
+  height: 1rem;
+}
+.custom-setup :is(button, summary, .cs-file) {
+  cursor: pointer;
+}
+.custom-setup .cs-file {
+  position: relative;
+  overflow: hidden;
+}
+.cs-file input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.custom-setup
+  :is(
+    button:hover,
+    button[aria-pressed="true"],
+    .cs-file:focus-within,
+    .cs-file:hover
+  ) {
+  background: #1c304a;
+  border-color: #62edff;
+  color: #82f6ff;
+}
+.custom-setup button.cs-primary {
+  color: #09132b;
+  background: #7ef2ff;
+}
+.custom-setup button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.custom-setup .cs-box {
+  background: #0a1123;
+  padding: 1rem;
+  border: 1px solid #30435d;
+  border-radius: 6px;
+}
+.custom-setup details[open] > summary {
+  margin-bottom: 0.85rem;
+}
+.cs-terminal {
+  background: #050915;
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 310px;
+  padding: 0.85rem;
+  font: 13px/1.6 monospace;
+  overflow-wrap: anywhere;
+}
+.cs-terminal time {
+  font-size: 11px;
+}
+.custom-setup .cs-error,
+.custom-setup [role="alert"] {
+  color: #ff9caf;
+}
+.custom-setup .cs-good {
+  color: #99f995;
+}
+.custom-setup .cs-warn {
+  color: #ffcb87;
+}
+.cs-live {
+  position: fixed;
+  bottom: 1rem;
+  right: 1rem;
+  z-index: 135;
+  max-width: min(740px, 95vw);
+  max-height: 80vh;
+  overflow: auto;
+  box-shadow: 0 10px 38px #000b;
+}

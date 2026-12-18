@@ -653,6 +653,15 @@ impl AgentRpc {
                     },
                     "bundle_id": bundle_id,
                 });
+                if let Some(choice) = request.params.get("steam_library_fingerprint") {
+                    let digest = choice
+                        .as_str()
+                        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(|| {
+                            StateError::Invalid("invalid Steam library fingerprint".into())
+                        })?;
+                    detail["steam_library_fingerprint"] = json!(digest);
+                }
                 let (operation_id, binding) = match submission::resolve(
                     &agent.db,
                     &request.params,

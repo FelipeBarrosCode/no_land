@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import subprocess
 import sys
 import time
@@ -18,7 +19,9 @@ def main():
     root = Path('/opt/noland/runtime')
     manifest = json.loads((root / 'manifest.json').read_text())
     assert str(manifest['instance_id']) == expected
-    user = pwd.getpwnam('noland-stream')
+    name = manifest.get('user', 'noland-stream')
+    assert isinstance(name, str) and re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', name)
+    user = pwd.getpwnam(name)
     descriptor = json.loads((root / 'runtime-session.json').read_text())
     assert user.pw_uid == descriptor['uid'] and descriptor['display'] == manifest['display']
     home = Path(user.pw_dir)

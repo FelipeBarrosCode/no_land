@@ -1731,7 +1731,7 @@ fn remote_for_server(
         && server.ssh_port != 0)
         .then(|| RemoteExec {
             ssh_user: if state.ssh.ssh_username.trim().is_empty() {
-                context.config.audio_target_user.clone()
+                context.config.ssh_user.clone()
             } else {
                 state.ssh.ssh_username.clone()
             },

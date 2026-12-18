@@ -653,8 +653,8 @@ def supervisor_config(root):
     config = config.replace(f'childlogdir={root}/session', f'childlogdir={root}/control')
     config = config.replace('[supervisord]\n', '[supervisord]\nuser=root\n')
     config = config.replace('[program:desktop]\n',
-                            '[program:desktop]\nuser=noland-stream\npriority=20\n'
-                            f'environment=HOME="{root}/session",USER="noland-stream",LOGNAME="noland-stream"\n')
+                            f'[program:desktop]\nuser={USER}\npriority=20\n'
+                            f'environment=HOME="{root}/session",USER="{USER}",LOGNAME="{USER}"\n')
     config = config.replace(f'stdout_logfile={root}/session/desktop.log',
                             f'stdout_logfile={root}/control/desktop.log')
     return config + f'''[program:xorg]
@@ -1020,7 +1020,9 @@ def provision(config, hw, replacement=False, plasma_migration=False):
     if manifest.exists():
         meta = json.loads(read_private(manifest))
         user = pwd.getpwnam(USER)
-        if user.pw_uid == 0 or user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or user.pw_dir != str(ROOT / 'session'):
+        if (meta.get('user', 'noland-stream') != USER or user.pw_uid == 0 or
+                user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or
+                user.pw_dir != str(ROOT / 'session')):
             raise Failure('account_changed')
         installed = read_private(ROOT / 'sunshine.conf')
         if installed.endswith(fixed_config()):
@@ -1097,7 +1099,7 @@ def provision(config, hw, replacement=False, plasma_migration=False):
     display = free_display()
     set_authority(display, user.pw_gid)
     install_xorg(hw, user.pw_gid)
-    meta = {'uid': user.pw_uid, 'gid': user.pw_gid, 'display': display,
+    meta = {'user': USER, 'uid': user.pw_uid, 'gid': user.pw_gid, 'display': display,
             'token': secrets.token_hex(32), 'digest': digest,
             'backend': 'nvidia-xorg-nvfbc', 'desktop': 'plasma-x11',
             'audio_backend': 'pipewire', 'gpu_bus_id': hw['gpu_bus_id']}
@@ -1303,15 +1305,20 @@ def previous_native_override(name, original):
 
 
 def environment():
-    user = pwd.getpwnam('noland-stream')
+    # This helper runs in a separate interpreter. Use the root-owned account
+    # record, never the caller's USER environment variable.
+    with directory(ROOT) as fd:
+        meta = json.loads(read(fd, 'manifest.json', 0))
+        read(fd, 'Xauthority', 0)
+    username = meta.get('user', 'noland-stream')
+    if not isinstance(username, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', username):
+        raise ValueError('account_changed')
+    user = pwd.getpwnam(username)
     if (user.pw_uid <= 0 or user.pw_gid <= 0 or os.getuid() != user.pw_uid or
             os.geteuid() != user.pw_uid or os.getgid() != user.pw_gid or
             os.getegid() != user.pw_gid or any(g != user.pw_gid for g in os.getgroups()) or
             user.pw_dir != str(HOME) or user.pw_shell not in ('/usr/sbin/nologin', '/sbin/nologin')):
         raise ValueError('account_changed')
-    with directory(ROOT) as fd:
-        meta = json.loads(read(fd, 'manifest.json', 0))
-        read(fd, 'Xauthority', 0)
     if (type(meta.get('uid')) is not int or type(meta.get('gid')) is not int or
             meta['uid'] != user.pw_uid or meta['gid'] != user.pw_gid or
             meta.get('backend') != 'nvidia-xorg-nvfbc' or meta.get('desktop') != 'plasma-x11' or
@@ -1740,6 +1747,8 @@ if __name__ == '__main__':
 
 # Only byte-exact known generations may be upgraded; unknown edits fail closed.
 PREVIOUS_MANAGED_APP_RUNTIME_SHA256 = {
+    '5183cbfae83b490b8de7b4bf38614b71bf59247cb84d6efb9b7f6e1b244a47eb',  # undefined USER
+    '9105e9105e016d9179b2b5a7c7aa038328617a40c742314adbc6cb06becb5ace',  # fixed username
     'b6fede4b9cc222433e17cb26cece5bd12a4e13759b6f2ef095bc748ddf32b9b0',
     'ea7375f5d0bb5416da0b11d4aa8fbac5dab2d453224ae880a27da6a01a3d4458',
 }
@@ -2562,7 +2571,7 @@ def control_run(action, instance_id, mode):
 def control_main():
     import signal
     import socket
-    global command
+    global command, USER
     command = control_command
     # Bound the complete operation as well as subprocess output and socket waits.
     socket.setdefaulttimeout(5)
@@ -2572,6 +2581,10 @@ def control_main():
     signal.alarm(100)
     nonce, result, observation = 'invalid', 'invalid_arguments', None
     try:
+        metadata = json.loads(read_private(ROOT / 'manifest.json'))
+        USER = metadata.get('user', 'noland-stream')
+        if not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', USER):
+            raise Failure('invalid_username')
         if len(sys.argv) != 6 or not re.fullmatch(r'[a-f0-9]{32}', sys.argv[2]):
             raise Failure('invalid_arguments')
         nonce = sys.argv[2]
@@ -2599,13 +2612,18 @@ def control_main():
 
 
 def main():
+    global USER
     nonce = sys.argv[1] if len(sys.argv) > 1 else 'invalid'
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', nonce):
         nonce, result = 'invalid', 'invalid_nonce'
     else:
         try:
-            if len(sys.argv) > 6:
+            if len(sys.argv) > 7:
                 raise Failure('invalid_arguments')
+            requested_user = sys.argv[6] if len(sys.argv) > 6 else USER
+            if not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', requested_user):
+                raise Failure('invalid_username')
+            USER = requested_user
             phase = sys.argv[3] if len(sys.argv) > 3 else 'start'
             if phase not in ('configure', 'start', 'replace-configure', 'replace-start',
                              'migrate-plasma-configure', 'migrate-plasma-start'):

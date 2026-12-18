@@ -770,19 +770,6 @@ async fn run_orchestration(
         initial_state.server_preferences.storage_gb
     );
 
-    let (env_user, env_pass) = {
-        let state = context.state.read().await;
-        (
-            state.credentials.app_username.clone(),
-            state.credentials.app_password.clone(),
-        )
-    };
-
-    let env_vars = serde_json::json!({
-        "-e USER": env_user,
-        "-e PASS": env_pass
-    });
-
     use super::provider_creation::ProviderCreationService;
     let creation = ProviderCreationService::prepare(
         &context,
@@ -792,6 +779,16 @@ async fn run_orchestration(
         initial_state.server_preferences.storage_gb,
     )
     .await?;
+    let env_user = creation
+        .launch_intent
+        .as_ref()
+        .and_then(|intent| intent.desktop_username.clone())
+        .ok_or_else(|| AppError::State("Approved rental has no desktop username".into()))?;
+    let env_pass = context.state.read().await.credentials.app_password.clone();
+    let env_vars = serde_json::json!({
+        "-e USER": env_user,
+        "-e PASS": env_pass
+    });
     let mut instance = ProviderCreationService::submit(&context, &creation, env_vars).await?;
     if instance.machine_id.is_none() {
         instance.machine_id = offer.machine_id.clone();
@@ -812,10 +809,15 @@ async fn run_orchestration(
     )
     .await;
 
+    let desktop_username = creation
+        .launch_intent
+        .as_ref()
+        .and_then(|intent| intent.desktop_username.clone());
     context
         .update_state(|state| {
             state.instance.instance_id = Some(instance.id);
             state.instance.execution_backend = instance.execution_backend();
+            state.instance.desktop_username = desktop_username.clone();
             state.instance.machine_id = instance.machine_id.clone();
             state.instance.feedback_session_id = None;
             state.instance.feedback_journal_ref = None;
@@ -962,7 +964,7 @@ async fn run_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = sanitize_ssh_user(&context.config.audio_target_user);
+    let target_user = context.desktop_username_for_instance(instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -1256,7 +1258,10 @@ async fn run_orchestration(
         }
         ensure_not_cancelled(&context)?;
 
-        let audio_latency = AudioLatencyService::from_config(&context.config);
+        let audio_latency = AudioLatencyService::from_config(
+            &context.config,
+            context.desktop_username_for_instance(instance.id).await,
+        );
         if server_step_is_completed(
             &context,
             instance.id,
@@ -1280,7 +1285,7 @@ async fn run_orchestration(
                 "Applying low-latency PipeWire/WirePlumber audio profile",
                 Some(format!(
                     "target_user={} profile={}",
-                    context.config.audio_target_user, context.config.audio_profile
+                    target_user, context.config.audio_profile
                 )),
                 false,
             )
@@ -2008,7 +2013,7 @@ async fn run_existing_instance_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = sanitize_ssh_user(&context.config.audio_target_user);
+    let target_user = context.desktop_username_for_instance(instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -2294,7 +2299,10 @@ async fn run_existing_instance_orchestration(
         }
         ensure_not_cancelled(&context)?;
 
-        let audio_latency = AudioLatencyService::from_config(&context.config);
+        let audio_latency = AudioLatencyService::from_config(
+            &context.config,
+            context.desktop_username_for_instance(instance.id).await,
+        );
         if server_step_is_completed(
             &context,
             instance.id,
@@ -2318,7 +2326,7 @@ async fn run_existing_instance_orchestration(
                 "Applying low-latency PipeWire/WirePlumber audio profile",
                 Some(format!(
                     "target_user={} profile={}",
-                    context.config.audio_target_user, context.config.audio_profile
+                    target_user, context.config.audio_profile
                 )),
                 false,
             )
@@ -3748,6 +3756,7 @@ async fn hydrate_state_from_server_record(
     context
         .update_state(move |state| {
             state.instance.instance_id = Some(instance_id);
+            state.instance.desktop_username = record.desktop_username.clone();
             if include_instance_metadata {
                 state.instance.offer_id = offer_id;
                 state.instance.execution_backend = record.execution_backend;
@@ -3879,10 +3888,11 @@ async fn ensure_server_record(
     let status = status.to_string();
 
     // Get ssh_command from current instance state
-    let (ssh_command, hourly_price, compute_hourly_price, storage_hourly_price) = {
+    let (ssh_command, desktop_username, hourly_price, compute_hourly_price, storage_hourly_price) = {
         let snapshot = context.state.read().await;
         (
             snapshot.instance.ssh_command.clone(),
+            snapshot.instance.desktop_username.clone(),
             snapshot.instance.hourly_price,
             snapshot.instance.compute_hourly_price,
             snapshot.instance.storage_hourly_price,
@@ -3906,6 +3916,9 @@ async fn ensure_server_record(
             record.offer_id = offer_id.or(record.offer_id);
             if app_state.instance.instance_id == Some(instance_id) {
                 record.execution_backend = app_state.instance.execution_backend;
+                if desktop_username.is_some() {
+                    record.desktop_username = desktop_username.clone();
+                }
                 if app_state.instance.machine_id.is_some() {
                     record.machine_id = app_state.instance.machine_id.clone();
                 }

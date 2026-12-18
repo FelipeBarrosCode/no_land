@@ -1169,7 +1169,17 @@ async fn run_backup_inner(
                 mode,
             );
             next.parent_bundle_id = Some(parent_manifest.bundle_id);
-            next.files = normalize_parent_files(parent_manifest.files, &roots)?;
+            // Resolve a restored parent's foreign library IDs in the same
+            // application scope as download. Reclassify against local IDs only.
+            next.files = if (path_reconciliation::steam_id(&parent_manifest).is_some()
+                || parent_manifest.environment.get("wine_profile_v1").is_some())
+                && agent.config.docker_session.is_none()
+            {
+                let placement = crate::restore::prepare_restore_roots(agent, &parent_manifest)?;
+                normalize_mapped_parent(parent_manifest.files, &placement, &roots)?
+            } else {
+                normalize_parent_files(parent_manifest.files, &roots)?
+            };
             (next, parent_index)
         }
         None => (
@@ -1186,6 +1196,15 @@ async fn run_backup_inner(
         ),
     };
     manifest.environment["regenerable_caches"] = serde_json::json!(cache_policy.as_str());
+    if matches!(
+        app_id.as_str().split_once(':'),
+        Some(("wine" | "bottles", _))
+    ) {
+        // Identify the current user's entry in an existing prefix without
+        // transporting the host HOME or treating other profiles as aliases.
+        manifest.environment["wine_profile_v1"] =
+            serde_json::json!(noland_cas::blake3_hex(agent.config.user.as_bytes()));
+    }
     if mode == BackupMode::CompleteApplication {
         manifest.environment["capture_scope_version"] = serde_json::json!(1);
     }
@@ -2792,10 +2811,24 @@ fn normalize_parent_files(
     files: Vec<ManifestFile>,
     roots: &LogicalRootMap,
 ) -> Result<Vec<ManifestFile>> {
+    normalize_mapped_parent(files, roots, roots)
+}
+
+fn normalize_mapped_parent(
+    files: Vec<ManifestFile>,
+    placement: &LogicalRootMap,
+    roots: &LogicalRootMap,
+) -> Result<Vec<ManifestFile>> {
     let mut normalized = BTreeMap::<PathBuf, ManifestFile>::new();
     let mut unresolved = Vec::new();
     for mut file in files {
-        let Some(destination) = manifest_source_path(&file, roots) else {
+        if let std::borrow::Cow::Owned(relative) = placement
+            .restore_rules
+            .apply(&file.logical_root, &file.relative_path)?
+        {
+            file.relative_path = relative;
+        }
+        let Some(destination) = manifest_source_path(&file, placement) else {
             unresolved.push(file);
             continue;
         };

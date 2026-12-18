@@ -15,6 +15,7 @@ import { SocialLinks } from "../components/ui/SocialLinks";
 import { FeedbackStatusMonitor } from "../features/feedback/FeedbackProgramEntry";
 import { StreamWindowScreen } from "../features/moonlight/StreamWindowScreen";
 import { McpApprovals } from "../features/settings/McpApprovals";
+import { SetupActivity } from "../features/custom-setup/History";
 import { useMcpUiBridge } from "../lib/useMcpUiBridge";
 import { useAppStore } from "../store/appStore";
 import appLogo from "../public/noland.png";
@@ -1075,6 +1076,7 @@ export function App() {
       )}
 
       <CloudStorageActivity />
+      <SetupActivity />
 
       <FeedbackStatusMonitor />
       <McpApprovals />

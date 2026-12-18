@@ -959,7 +959,7 @@ impl InstanceLifecycleService {
             api_key,
         );
         let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
 
         SharedStorageManager::seal_before_stop(context, &remote, instance_id, &target_user).await?;
 
@@ -1141,7 +1141,7 @@ impl InstanceLifecycleService {
             api_key,
         );
         let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
         SharedStorageManager::trigger_backup(
             context,
             &remote,
@@ -1240,7 +1240,7 @@ impl InstanceLifecycleService {
         );
 
         let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
         let result = SharedStorageManager::restore_selected_paths(
             context,
             &remote,
@@ -1323,7 +1323,7 @@ impl InstanceLifecycleService {
         );
 
         let remote = build_remote_exec_for_instance(context, &vast, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
         SharedStorageManager::backup_selected_paths(
             context,
             &remote,
@@ -1448,7 +1448,7 @@ impl InstanceLifecycleService {
             context,
             &remote,
             instance_id,
-            &context.config.audio_target_user,
+            &context.desktop_username_for_instance(instance_id).await,
             target,
             selected_paths,
             plan_id,
@@ -1471,7 +1471,7 @@ pub async fn build_remote_exec_for_instance(
     }
 
     let ssh_user = if state.ssh.ssh_username.trim().is_empty() {
-        context.config.audio_target_user.clone()
+        context.config.ssh_user.clone()
     } else {
         state.ssh.ssh_username.clone()
     };

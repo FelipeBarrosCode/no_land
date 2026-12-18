@@ -14,6 +14,7 @@ import { SharedStorageSettingsV2 } from "../shared-storage/SharedStorageSettings
 import { AutoShutdownSettings } from "./AutoShutdownSettings";
 import { NotificationSettings } from "./NotificationSettings";
 import { McpSettings } from "./McpSettings";
+import { CustomSetup } from "../custom-setup/CustomSetup";
 import { RemoteDesktopPasswordSettings } from "./RemoteDesktopPasswordSettings";
 import { DockerSunshineSettings } from "./DockerSunshineSettings";
 import { LOCALE_OPTIONS, translateSource, useLocalization, type LocalePreference, translate } from "../../lib/i18n";
@@ -58,6 +59,7 @@ type SettingsSection =
   | "budget"
   | "notifications"
   | "mcp"
+  | "custom-setup"
   | "language";
 type ClientForm = {
   bitrate: string;
@@ -288,7 +290,7 @@ export function SettingsScreen({
       ? "storage"
       : searchParams.get("section") === "budget"
         ? "budget"
-        : searchParams.get("section") === "mcp" ? "mcp" : "profile",
+        : searchParams.get("section") === "custom-setup" ? "custom-setup" : searchParams.get("section") === "mcp" ? "mcp" : "profile",
   );
   const [apiKey, setApiKey] = useState(appState.credentials.vastApiKey);
   const [platformUsername, setPlatformUsername] = useState(
@@ -1704,6 +1706,7 @@ export function SettingsScreen({
   );
 
   const panel =
+    section === "custom-setup" ? <CustomSetup servers={appState.provisionedServers} initial={Number(searchParams.get("instance"))||undefined} /> :
     section === "mcp" ? <McpSettings /> : section === "profile"
       ? profilePanel
       : section === "server"
@@ -1802,6 +1805,7 @@ export function SettingsScreen({
               >
                 {t("settings.language")}
               </Button>
+              <Button variant={section === "custom-setup" ? "secondary" : "ghost"} onClick={() => setSection("custom-setup")}>{t("settings.customSetup")}</Button>
               <Button variant={section === "mcp" ? "secondary" : "ghost"} onClick={() => setSection("mcp")}>{t("mcp.label")}</Button>
             </div>
           </Card>

@@ -104,6 +104,9 @@ mod tests {
             pulse_socket: Some("/opt/noland/runtime/session/run/pulse/native".into()),
         };
         assert!(descriptor.validate().is_ok());
+        descriptor.user = "felipe_player".into();
+        assert!(descriptor.validate().is_ok());
+        descriptor.user = "noland-stream".into();
         descriptor.x_socket = "/tmp/.X11-unix/X0".into();
         assert!(descriptor.validate().is_err());
         descriptor.x_socket = "/tmp/.X11-unix/X190".into();

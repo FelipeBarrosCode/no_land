@@ -1415,7 +1415,11 @@ async fn sunshine_ssh_remote(context: &AppContext) -> AppResult<(RemoteExec, Str
             state.instance.ssh_port,
             ssh_user,
             state.ssh.ssh_password.clone(),
-            context.config.audio_target_user.clone(),
+            state
+                .instance
+                .desktop_username
+                .clone()
+                .unwrap_or_else(|| context.config.audio_target_user.clone()),
         )
     };
 

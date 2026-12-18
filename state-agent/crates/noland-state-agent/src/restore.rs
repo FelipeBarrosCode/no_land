@@ -11,6 +11,7 @@ use noland_restore::{
     restore_pipelined, DownloadJournal, PipelineOptions, RestorePlan, RestorePrerequisite,
     RestoreTarget,
 };
+use noland_state_core::path_reconciliation::{self as paths, Anchors, Evidence, PathKnowledge};
 use noland_state_core::*;
 use noland_storage::{write_guarded_ephemeral_session, RcloneStorage, SharedStorageProvider};
 
@@ -66,9 +67,9 @@ fn persist_restore_operation(
     operation_id: uuid::Uuid,
     state: RestoreState,
     metrics: &OperationMetrics,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let Some(mut op) = agent.db.get_operation(operation_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     op.state = state.as_str().into();
     op.updated_at = chrono::Utc::now();
@@ -87,7 +88,9 @@ fn persist_restore_operation(
     }
     agent.db.set_operation_metrics(operation_id, metrics)?;
     agent.db.upsert_operation(&op)?;
-    Ok(())
+    Ok(op.detail_json["steam_library_fingerprint"]
+        .as_str()
+        .map(str::to_owned))
 }
 
 pub async fn run_restore_with_session(
@@ -297,7 +300,7 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                     "prepare_metadata_ms": metrics.manifest_duration_ms,
                 },
             });
-            persist_restore_operation(
+            let library_choice = persist_restore_operation(
                 agent,
                 operation_id,
                 RestoreState::CheckingPrerequisites,
@@ -313,7 +316,7 @@ async fn run_restore_inner<P: SharedStorageProvider>(
             )?;
 
             let restore_result = async {
-                let roots = prepare_restore_roots(agent, &plan.manifest)?;
+                let roots = prepare_with_library(agent, &plan.manifest, library_choice.as_deref())?;
                 let local_plan = plan.clone().with_prerequisites(steam_restore_prerequisites(&plan.manifest, &roots, mode));
                 let manifest_app = &plan.manifest.app;
                 agent.db.upsert_app(&AppIdentity {
@@ -622,14 +625,7 @@ fn steam_restore_prerequisites(
     if mode != RestoreMode::CompleteApplication {
         return Vec::new();
     }
-    let Some(steam_app_id) = bundle.app.steam_app_id.or_else(|| {
-        bundle
-            .app
-            .app_id
-            .as_str()
-            .strip_prefix("steam:")
-            .and_then(|value| value.parse::<u32>().ok())
-    }) else {
+    let Some(steam_app_id) = paths::steam_id(bundle) else {
         return Vec::new();
     };
     let Some((target_dir, install_dir)) = steam_install_location_from_manifest(bundle, roots)
@@ -648,7 +644,46 @@ fn steam_restore_prerequisites(
     }]
 }
 
-fn prepare_restore_roots(agent: &StateAgent, bundle: &BundleManifest) -> Result<LogicalRootMap> {
+pub(crate) fn prepare_restore_roots(
+    agent: &StateAgent,
+    bundle: &BundleManifest,
+) -> Result<LogicalRootMap> {
+    prepare_with_library(agent, bundle, None)
+}
+
+fn library_fingerprint(path: &Path) -> String {
+    blake3::hash(path.as_os_str().as_encoded_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn library_conflict(roots: &LogicalRootMap) -> StateError {
+    let choices = roots
+        .steam_libraries
+        .iter()
+        .take(16)
+        .map(|(id, path)| format!("{id}={}", library_fingerprint(path)))
+        .collect::<Vec<_>>();
+    StateError::Conflict(format!(
+        "Choose a Steam library using steam_library_fingerprint: {}",
+        choices.join(", ")
+    ))
+}
+
+fn prepare_with_library(
+    agent: &StateAgent,
+    bundle: &BundleManifest,
+    choice: Option<&str>,
+) -> Result<LogicalRootMap> {
+    if choice.is_some()
+        && (agent.config.docker_session.is_some()
+            || paths::steam_id(bundle).is_none()
+            || crate::hosted::is_hosted(&bundle.app.app_id))
+    {
+        return Err(StateError::Invalid(
+            "Steam library selection not applicable".into(),
+        ));
+    }
     if crate::hosted::is_hosted(&bundle.app.app_id) {
         return crate::hosted::restore_roots(agent, bundle);
     }
@@ -656,58 +691,268 @@ fn prepare_restore_roots(agent: &StateAgent, bundle: &BundleManifest) -> Result<
         return crate::docker_upload::restore_roots(agent, bundle);
     }
     let mut roots = agent.roots.lock().clone();
-    let Some(preferred_steamapps) = preferred_steamapps_dir(&roots) else {
-        return Ok(roots);
-    };
-
-    for library_id in bundle.files.iter().filter_map(|file| {
-        let LogicalRoot::SteamLibrary { id } = file.logical_root_parsed()? else {
-            return None;
+    let mut knowledge = PathKnowledge::default();
+    let selected = choice
+        .map(|digest| {
+            roots
+                .steam_libraries
+                .values()
+                .find(|path| library_fingerprint(path) == digest)
+                .cloned()
+                .ok_or_else(|| {
+                    StateError::Conflict("selected Steam library no longer registered".into())
+                })
+        })
+        .transpose()?;
+    if let Some(path) = &selected {
+        knowledge.observe("library", path.clone(), Evidence::Confirmed)?;
+    }
+    let app = paths::steam_id(bundle);
+    if bundle.app.app_id.as_str().starts_with("steam:") && app.is_none() {
+        return Err(StateError::Integrity(
+            "inconsistent Steam application identity".into(),
+        ));
+    }
+    let profile = bundle.environment["wine_profile_v1"].as_str();
+    let mut wine_users = std::collections::BTreeSet::new();
+    // A source library number isn't a machine-independent ID. Prefer the
+    // current installation, even if another disk reused the original number.
+    if let (Some(id), Some(scan)) = (app, agent.steam.lock().as_ref()) {
+        for game in scan.apps.iter().filter(|game| game.app_id == id) {
+            let library = roots
+                .steam_libraries
+                .get(&game.library_id)
+                .ok_or_else(|| StateError::Conflict("Steam discovery changed".into()))?;
+            if selected.as_ref().is_some_and(|path| path != library) {
+                continue;
+            }
+            let leaf = game
+                .install_dir
+                .strip_prefix(library.join("common"))
+                .map_err(|_| StateError::UnsafePath("Steam installation outside common".into()))?;
+            if leaf.components().count() != 1 || leaf.file_name().is_none() {
+                return Err(StateError::UnsafePath("invalid Steam installation".into()));
+            }
+            knowledge.observe("install", game.install_dir.clone(), Evidence::Observed)?;
+            knowledge.observe("library", library.clone(), Evidence::Observed)?;
+            if let Some(prefix) = &game.prefix {
+                knowledge.observe("prefix", prefix.clone(), Evidence::Observed)?;
+            }
+        }
+    }
+    let observed = knowledge
+        .resolve("library")
+        .map_err(|_| library_conflict(&roots))?;
+    let installed = knowledge.resolve("install")?;
+    let preferred = observed
+        .map(Path::to_owned)
+        .or_else(|| preferred_steamapps_dir(&roots));
+    let mut libraries = std::collections::BTreeSet::new();
+    let mut install_name = None;
+    let mut renamed = std::collections::BTreeSet::new();
+    let ambiguous = observed.is_none()
+        && roots
+            .steam_libraries
+            .values()
+            .any(|p| Some(p) != preferred.as_ref());
+    // Fold into the original library pass. Only parse each distinct token
+    // once, including deletion-only roots. Never publish aliases globally.
+    for (token, relative) in bundle
+        .files
+        .iter()
+        .map(|f| (&f.logical_root, &f.relative_path))
+        .chain(
+            bundle
+                .tombstones
+                .iter()
+                .map(|f| (&f.logical_root, &f.relative_path)),
+        )
+    {
+        if ambiguous && token.starts_with("$PROTON_PREFIX:") {
+            return Err(library_conflict(&roots));
+        }
+        if let Some(source) = profile
+            .filter(|_| token.starts_with("$WINE_PREFIX:") || token.starts_with("$BOTTLES_PREFIX:"))
+        {
+            let Some(user) = relative
+                .strip_prefix("drive_c/users/")
+                .and_then(|p| p.split('/').next())
+            else {
+                continue;
+            };
+            if wine_users.insert((token, user)) {
+                if wine_users.len() > 128 {
+                    return Err(StateError::Invalid("too many Wine profiles".into()));
+                }
+                if user != agent.config.user && noland_cas::blake3_hex(user.as_bytes()) == source {
+                    let binding = match LogicalRoot::parse(token) {
+                        Some(LogicalRoot::WinePrefix { id }) => AppId::launcher("wine", &id),
+                        Some(LogicalRoot::BottlesPrefix { id }) => AppId::launcher("bottles", &id),
+                        _ => unreachable!(),
+                    };
+                    if binding != bundle.app.app_id || agent.config.user.contains('/') {
+                        return Err(StateError::Conflict("unverified Wine profile".into()));
+                    }
+                    roots.restore_rules.insert(
+                        token,
+                        &format!("drive_c/users/{user}"),
+                        &format!("drive_c/users/{}", agent.config.user),
+                        true,
+                    )?;
+                }
+            }
+            continue;
+        }
+        let Some(id) = token.strip_prefix("$STEAM_LIBRARY:") else {
+            continue;
         };
-        Some(id)
-    }) {
-        roots
-            .steam_libraries
-            .entry(library_id)
-            .or_insert_with(|| preferred_steamapps.clone());
+        if libraries.insert(id) {
+            if libraries.len() > 128 || id.is_empty() || id.len() > 512 {
+                return Err(StateError::Invalid("invalid Steam library scope".into()));
+            }
+            if let Some(path) = observed {
+                roots.steam_libraries.insert(id.into(), path.to_owned());
+            } else {
+                if ambiguous {
+                    return Err(library_conflict(&roots));
+                }
+                if let Some(path) = &preferred {
+                    roots.steam_libraries.insert(id.into(), path.clone());
+                }
+            }
+        }
+        if let (Some(path), Some(tail)) = (installed, relative.strip_prefix("common/")) {
+            let name = tail.split('/').next().unwrap_or_default();
+            if install_name.is_some_and(|old| old != name) {
+                return Err(StateError::Conflict(
+                    "multiple installation directories".into(),
+                ));
+            }
+            if renamed.insert(token) {
+                install_name = Some(name);
+                let current = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| StateError::UnsafePath("invalid install name".into()))?;
+                if current != name {
+                    roots.restore_rules.insert(
+                        token,
+                        &format!("common/{name}"),
+                        &format!("common/{current}"),
+                        true,
+                    )?;
+                }
+            }
+        }
     }
-
-    let steam_app_id = bundle.app.steam_app_id.or_else(|| {
-        bundle
-            .app
-            .app_id
-            .as_str()
-            .strip_prefix("steam:")
-            .and_then(|value| value.parse::<u32>().ok())
-    });
-    if let Some(steam_app_id) = steam_app_id {
-        roots
-            .proton_prefixes
-            .entry(steam_app_id)
-            .or_insert_with(|| {
-                preferred_steamapps
-                    .join("compatdata")
-                    .join(steam_app_id.to_string())
-                    .join("pfx")
-            });
+    if let Some(id) = app {
+        if let Some(path) = installed {
+            roots
+                .app_install_roots
+                .insert(bundle.app.app_id.to_string(), path.to_owned());
+        }
+        if let Some(prefix) = knowledge.resolve("prefix")? {
+            roots.proton_prefixes.insert(id, prefix.to_owned());
+        } else if let Some(library) = preferred {
+            let predicted = library.join("compatdata").join(id.to_string()).join("pfx");
+            if observed.is_some() {
+                roots.proton_prefixes.insert(id, predicted);
+            } else {
+                roots.proton_prefixes.entry(id).or_insert(predicted);
+            }
+        }
     }
-
-    let mut live_roots = agent.roots.lock();
-    for (id, path) in &roots.steam_libraries {
-        live_roots
-            .steam_libraries
-            .entry(id.clone())
-            .or_insert_with(|| path.clone());
-    }
-    for (id, path) in &roots.proton_prefixes {
-        live_roots
-            .proton_prefixes
-            .entry(*id)
-            .or_insert_with(|| path.clone());
-    }
-    drop(live_roots);
+    reconcile_portable_roots(bundle, &mut roots, ambiguous)?;
 
     Ok(roots)
+}
+
+fn reconcile_portable_roots(
+    bundle: &BundleManifest,
+    roots: &mut LogicalRootMap,
+    ambiguous: bool,
+) -> Result<()> {
+    let mut rows = paths::portable_paths(bundle)?;
+    let learned = bundle.environment.get("confirmed_paths_v1");
+    if rows.is_empty() && learned.is_none() {
+        return Ok(());
+    }
+    let Some(id) = paths::steam_id(bundle) else {
+        return Ok(());
+    };
+    let native = Anchors::session(roots);
+    let frame = &bundle.environment["quicksave_native_root_layouts"];
+    if frame["version"] != 1
+        || frame["app_id"] != bundle.app.app_id.as_str()
+        || frame["software_instance_id"].as_str().is_none()
+        || frame["software_instance_id"]
+            != bundle.environment["quicksave_native"]["software_instance_id"]
+    {
+        return Err(StateError::Integrity("unbound portable root frame".into()));
+    }
+    let layouts = frame["roots"]
+        .as_array()
+        .filter(|v| v.len() <= 64)
+        .ok_or_else(|| StateError::Integrity("invalid portable layout".into()))?;
+    for layout in layouts {
+        if layout["source_kind"] != "directory"
+            || !matches!(layout["role"].as_str(), Some("save" | "config" | "data"))
+        {
+            continue;
+        }
+        let Some(token) = layout["logical_root"].as_str() else {
+            continue;
+        };
+        let Some(root_id) = layout["root_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        else {
+            continue;
+        };
+        let source: paths::PortablePath = if let Some(fact) = learned.and_then(|v| v.get(token)) {
+            serde_json::from_value(fact.clone())?
+        } else if let Some(path) = rows.remove(token) {
+            path
+        } else {
+            continue;
+        };
+        let Some(LogicalRoot::NolandCustomRoot { id: key }) = LogicalRoot::parse(token) else {
+            continue;
+        };
+        // A foreign path hint must never authorize a write to arbitrary HOME
+        // or an unrelated program. Accept only app-scoped native save rules
+        // or a Windows personal-data location inside this game's prefix.
+        if key != paths::native_key(bundle.app.app_id.as_str(), root_id)
+            || roots.custom_roots.contains_key(&key)
+        {
+            continue;
+        }
+        let native_target = native.translate(Some(id), &source).filter(|path| match id {
+            413150 => roots
+                .xdg_config_home
+                .as_ref()
+                .is_some_and(|base| path.starts_with(base.join("StardewValley/Saves"))),
+            105600 => roots
+                .xdg_data_home
+                .as_ref()
+                .is_some_and(|base| path.starts_with(base.join("Terraria"))),
+            _ => false,
+        });
+        if native_target.is_none() && ambiguous {
+            return Err(library_conflict(roots));
+        }
+        let target = native_target
+            .or_else(|| {
+                let mut windows = Anchors::default();
+                windows.proton(roots.proton_prefixes.get(&id)?);
+                windows.translate(None, &source)
+            })
+            .ok_or_else(|| {
+                StateError::Conflict("no compatible save mapping for target runtime".into())
+            })?;
+        roots.custom_roots.insert(key, target);
+    }
+    Ok(())
 }
 
 fn preferred_steamapps_dir(roots: &LogicalRootMap) -> Option<PathBuf> {
@@ -727,7 +972,11 @@ fn steam_install_location_from_manifest(
         let Some(LogicalRoot::SteamLibrary { id }) = file.logical_root_parsed() else {
             return None;
         };
-        let install_dir = steam_install_dir_from_path(Path::new(&file.relative_path))?;
+        let relative = roots
+            .restore_rules
+            .apply(&file.logical_root, &file.relative_path)
+            .ok()?;
+        let install_dir = steam_install_dir_from_path(Path::new(relative.as_ref()))?;
         Some((roots.steam_libraries.get(&id)?.clone(), install_dir))
     });
     if logical_location.is_some() {
@@ -735,20 +984,10 @@ fn steam_install_location_from_manifest(
     }
 
     let install_dir = bundle
-        .files
-        .iter()
-        .find_map(|file| {
-            file.source_path_hint
-                .as_deref()
-                .and_then(|path| steam_install_dir_from_path(Path::new(path)))
-        })
-        .or_else(|| {
-            bundle
-                .app
-                .canonical_executable
-                .as_deref()
-                .and_then(steam_install_dir_from_path)
-        })?;
+        .app
+        .canonical_executable
+        .as_deref()
+        .and_then(steam_install_dir_from_path)?;
     Some((preferred_steamapps_dir(roots)?, install_dir))
 }
 
@@ -870,6 +1109,137 @@ mod tests {
     }
 
     #[test]
+    fn installation_identity_beats_reused_drive_id_and_duplicate_installs_block() {
+        use noland_discovery::{SteamApp, SteamDiscovery};
+        let home = crate::index_test_support::root("reconcile-steam");
+        let agent = StateAgent::boot(AgentConfig::isolated(home.clone())).unwrap();
+        let mut bundle = steam_bundle("Display");
+        let token = "$STEAM_LIBRARY:0";
+        bundle
+            .tombstones
+            .push(noland_state_core::ManifestTombstone {
+                logical_root: token.into(),
+                relative_path: "common/Old/slot".into(),
+                reason: "deleted".into(),
+            });
+        let mut libraries = vec![];
+        let mut apps = vec![];
+        for id in ["0", "1"] {
+            let path = home.join(id).join("steamapps");
+            agent
+                .roots
+                .lock()
+                .steam_libraries
+                .insert(id.into(), path.clone());
+            libraries.push((id.to_owned(), path.clone()));
+            apps.push(SteamApp {
+                app_id: 3241660,
+                name: "Display".into(),
+                install_dir: path.join("common/New"),
+                library_id: id.into(),
+                prefix: None,
+            });
+        }
+        assert!(prepare_restore_roots(&agent, &bundle).is_err());
+        let duplicate = apps.remove(0);
+        *agent.steam.lock() = Some(SteamDiscovery {
+            root: home.clone(),
+            libraries,
+            apps,
+        });
+        let mapped = prepare_restore_roots(&agent, &bundle).unwrap();
+        assert_eq!(mapped.steam_libraries["0"], home.join("1/steamapps"));
+        assert_eq!(
+            mapped
+                .restore_rules
+                .apply(token, "common/Old/slot")
+                .unwrap(),
+            "common/New/slot"
+        );
+        assert_eq!(
+            agent.roots.lock().steam_libraries["0"],
+            home.join("0/steamapps")
+        );
+        agent.steam.lock().as_mut().unwrap().apps.push(duplicate);
+        assert!(prepare_restore_roots(&agent, &bundle).is_err());
+        let choice = super::library_fingerprint(&home.join("1/steamapps"));
+        let chosen = super::prepare_with_library(&agent, &bundle, Some(&choice)).unwrap();
+        assert_eq!(chosen.steam_libraries["0"], home.join("1/steamapps"));
+        agent.roots.lock().steam_libraries.remove("1");
+        assert!(super::prepare_with_library(&agent, &bundle, Some(&choice)).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn authenticated_desktop_save_uses_native_anchor_and_rejects_foreign_scope() {
+        let home = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut roots = LogicalRootMap::from_home(&home);
+        let mut bundle = steam_bundle("Game");
+        bundle.app.app_id = AppId::steam(413150);
+        let key = super::paths::native_key(bundle.app.app_id.as_str(), "saves");
+        let token = format!("$NOLAND_CUSTOM_ROOT:{key}");
+        bundle.environment = serde_json::json!({
+            "quicksave_native":{"software_instance_id":"profile"},
+            "quicksave_native_root_layouts":{"app_id":"steam:413150","software_instance_id":"profile","version":1,
+                "roots":[{"source_kind":"directory","root_id":"saves","role":"save","logical_root":token}]},
+            "path_knowledge_v1":{&token:{"anchor":"roaming","suffix":"StardewValley/Saves"}},
+            "confirmed_paths_v1":{&token:{"anchor":"roaming","suffix":"StardewValley/Saves/Farm_123"}}
+        });
+        super::reconcile_portable_roots(&bundle, &mut roots, true).unwrap();
+        assert_eq!(
+            roots.custom_roots[&key],
+            home.join(".config/StardewValley/Saves/Farm_123")
+        );
+        assert!(!home.exists());
+        roots.custom_roots.clear();
+        bundle.environment["confirmed_paths_v1"][&token]["suffix"] = serde_json::json!("../escape");
+        assert!(super::reconcile_portable_roots(&bundle, &mut roots, false).is_err());
+        bundle.environment["quicksave_native"]["software_instance_id"] =
+            serde_json::json!("different");
+        assert!(super::reconcile_portable_roots(&bundle, &mut roots, false).is_err());
+    }
+
+    #[test]
+    fn wine_only_remaps_the_authenticated_current_profile() {
+        let home = crate::index_test_support::root("reconcile-wine");
+        let agent = StateAgent::boot(AgentConfig::isolated(home.clone())).unwrap();
+        let mut bundle = steam_bundle("Display");
+        bundle.app.app_id = AppId::launcher("wine", "default");
+        let token = "$WINE_PREFIX:default";
+        bundle.environment["wine_profile_v1"] = serde_json::json!(noland_cas::blake3_hex(b"old"));
+        agent
+            .roots
+            .lock()
+            .wine_prefixes
+            .insert("default".into(), home.join(".wine"));
+        for user in ["old", "another"] {
+            bundle
+                .tombstones
+                .push(noland_state_core::ManifestTombstone {
+                    logical_root: token.into(),
+                    relative_path: format!("drive_c/users/{user}/save"),
+                    reason: "deleted".into(),
+                });
+        }
+        let mapped = prepare_restore_roots(&agent, &bundle).unwrap();
+        assert_eq!(
+            mapped
+                .restore_rules
+                .apply(token, "drive_c/users/old/save")
+                .unwrap(),
+            "drive_c/users/gamer/save"
+        );
+        assert_eq!(
+            mapped
+                .restore_rules
+                .apply(token, "drive_c/users/another/save")
+                .unwrap(),
+            "drive_c/users/another/save"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn steam_install_dir_comes_from_install_path_not_display_name() {
         assert_eq!(
             steam_install_dir_from_path(Path::new(
@@ -890,7 +1260,6 @@ mod tests {
         use noland_state_core::*;
         use noland_storage::{
             commit_bundle_with_index, read_committed_manifest, read_pack_index, LocalStorage,
-            SharedStorageProvider,
         };
         let root = std::fs::canonicalize(std::env::current_dir().unwrap())
             .unwrap()

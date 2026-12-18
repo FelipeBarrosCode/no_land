@@ -151,7 +151,10 @@ def validate_runtime(stack, noland, instance_id):
         raise Failure('account_changed')
     meta = read_json(root, 'manifest.json')
     try:
-        user = pwd.getpwnam('noland-stream')
+        username = meta.get('user', 'noland-stream')
+        if not isinstance(username, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', username):
+            raise Failure('account_changed')
+        user = pwd.getpwnam(username)
     except KeyError:
         raise Failure('account_changed')
     if (user.pw_uid <= 0 or user.pw_gid <= 0 or
