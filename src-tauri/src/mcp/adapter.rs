@@ -16,7 +16,7 @@ use noland_mcp::{
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub struct DesktopBackend {
     pub app: AppHandle,
@@ -290,13 +290,21 @@ impl Backend for DesktopBackend {
                 .await
             }
             name if name.starts_with("custom_setup_") => {
-                crate::services::custom_setup::dispatch(
+                let action = &name["custom_setup_".len()..];
+                let result = crate::services::custom_setup::dispatch(
                     &self.context,
-                    &name["custom_setup_".len()..],
+                    action,
                     Value::Object(args),
                     Some(&e),
                 )
-                .await
+                .await?;
+                if matches!(
+                    action,
+                    "create" | "update" | "delete" | "configure" | "reorder"
+                ) {
+                    let _ = self.app.emit("custom-setup:changed", &result["revision"]);
+                }
+                Ok(result)
             }
             "app_context" => Ok(self.context(&e).await),
             "app_health" => pack(commands::system_health_check(app.clone(), app.state()).await),

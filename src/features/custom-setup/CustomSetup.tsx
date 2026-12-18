@@ -1,4 +1,5 @@
 import { translate } from "../../lib/i18n";
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { oneDark } from "@codemirror/theme-one-dark";
@@ -66,6 +67,40 @@ export function CustomSetup({
   useEffect(() => {
     void load();
   }, []);
+  const editing = !!draft;
+  useEffect(() => {
+    // Keep the original revision while editing so concurrent changes conflict on save.
+    if (editing || busy || !queue) return;
+    let disposed = false;
+    const refresh = async () => {
+      try {
+        const latest = await setup<Queue>("list");
+        if (!disposed && latest.revision > queue.revision) {
+          setQueue(latest);
+          setNotice("");
+        }
+      } catch (e) {
+        if (!disposed) setError(String(e));
+      }
+    };
+    const subscription = listen<number>(
+      "custom-setup:changed",
+      ({ payload }) => {
+        if (payload > queue.revision) void refresh();
+      },
+    )
+      .then((unlisten) => {
+        if (!disposed) void refresh();
+        return unlisten;
+      })
+      .catch(() => undefined);
+    window.addEventListener("focus", refresh);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", refresh);
+      void subscription.then((unlisten) => unlisten?.());
+    };
+  }, [editing, busy, queue]);
   if (!queue)
     return (
       <div className="custom-setup">
