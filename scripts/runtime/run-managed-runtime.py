@@ -390,7 +390,10 @@ def main():
     descriptor_path = root / 'runtime-session.json'
     descriptor = (trusted_json(descriptor_path)
                   if not library or descriptor_path.is_file() else None)
-    user = pwd.getpwnam('noland-stream')
+    name = manifest.get('user', 'noland-stream')
+    if not isinstance(name, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', name):
+        raise RuntimeError('Managed desktop username is invalid')
+    user = pwd.getpwnam(name)
     if (user.pw_uid <= 0 or user.pw_gid <= 0 or user.pw_dir != str(root / 'session')
             or (library and (manifest.get('uid') != user.pw_uid or
                              manifest.get('gid') != user.pw_gid or

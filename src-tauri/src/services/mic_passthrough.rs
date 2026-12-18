@@ -287,7 +287,7 @@ impl MicPassthroughService {
         // endpoint before local capture starts. A host failure remains isolated
         // from Moonlight/Sunshine and simply fails this microphone operation.
         let remote = build_remote_exec_for_instance(context, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
         let peer_ip = state.wireguard.client_ip.clone();
         let endpoint = match Self::call_vm_agent_start_session(
             &remote,
@@ -465,7 +465,7 @@ impl MicPassthroughService {
             // Close allocated host ports, but never remove the persistent
             // PipeWire source. Failure remains isolated from game streaming.
             if let Ok(remote) = build_remote_exec_for_instance(context, instance_id).await {
-                let target_user = context.config.audio_target_user.clone();
+                let target_user = context.desktop_username_for_instance(instance_id).await;
                 if let Err(error) =
                     Self::call_vm_agent_stop_session(&remote, &target_user, &session.session_id)
                         .await
@@ -625,7 +625,7 @@ impl MicPassthroughService {
     /// Recreate the Cloud Mic device on the VM.
     pub async fn recreate_device(context: &AppContext, instance_id: u64) -> AppResult<()> {
         let remote = build_remote_exec_for_instance(context, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
 
         Self::recreate_or_install_remote_device(&remote, &target_user, instance_id).await?;
         info!(
@@ -753,7 +753,7 @@ impl MicPassthroughService {
         }
 
         let remote = build_remote_exec_for_instance(context, instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
 
         // Try to get VM agent status
         match Self::call_vm_agent_status(&remote, &target_user).await {
@@ -1211,7 +1211,7 @@ async fn build_remote_exec_for_instance(
     }
 
     let ssh_user = if state.ssh.ssh_username.trim().is_empty() {
-        context.config.audio_target_user.clone()
+        context.config.ssh_user.clone()
     } else {
         state.ssh.ssh_username.clone()
     };

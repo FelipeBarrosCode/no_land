@@ -13,7 +13,7 @@ proot=/opt/noland/tools/proot-next/proot
 proot_audit=/opt/noland/tools/proot-next/proot-audit
 
 python3 - "$instance" "$runtime" <<'PY'
-import json,os,pwd,stat,sys
+import json,os,pwd,re,stat,sys
 from pathlib import Path
 instance,root=sys.argv[1],Path(sys.argv[2])
 for path in [Path('/opt'),Path('/opt/noland'),root,root/'control']:
@@ -21,7 +21,9 @@ for path in [Path('/opt'),Path('/opt/noland'),root,root/'control']:
  assert stat.S_ISDIR(m.st_mode) and m.st_uid==0 and not m.st_mode&0o022
 m=json.loads((root/'manifest.json').read_text())
 assert str(m['instance_id'])==instance and m['display'].startswith(':')
-u=pwd.getpwnam('noland-stream')
+name=m.get('user','noland-stream')
+assert isinstance(name,str) and re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}',name)
+u=pwd.getpwnam(name)
 assert u.pw_uid==m['uid'] and u.pw_gid==m['gid'] and u.pw_dir==str(root/'session')
 fd=os.open(root/'control/runtime-install.log',os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
 try:
@@ -176,7 +178,7 @@ p=Path(sys.argv[1])/'streaming-images/vast-docker/startup-sunshine-x11.py'
 spec=importlib.util.spec_from_file_location('startup',p)
 m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 meta=json.loads(m.read_private(m.ROOT/'manifest.json'))
-m.ensure_runtime_session_descriptor(pwd.getpwnam('noland-stream'),meta)
+m.ensure_runtime_session_descriptor(pwd.getpwnam(meta.get('user','noland-stream')),meta)
 PY
 if [[ "$build_companion" = true ]]; then
 for dir in /opt/noland/tools /opt/noland/tools/proot-next; do
@@ -198,11 +200,12 @@ mv /usr/local/bin/noland-runtime.new /usr/local/bin/noland-runtime
 printf '%s\n' "$source_sha" > "$runtime/companion-source.sha256"
 sha256sum /usr/local/bin/noland-runtime | cut -d' ' -f1 > "$runtime/companion-binary.sha256"
 fi
-runuser -u noland-stream -- env -i \
+desktop_user=$(python3 -c "import json; print(json.load(open('$runtime/manifest.json')).get('user','noland-stream'))")
+runuser -u "$desktop_user" -- env -i \
   PATH=/usr/local/bin:/usr/bin:/bin HOME="$runtime/session" \
   XDG_CONFIG_HOME="$runtime/session/config" XDG_DATA_HOME="$runtime/session/data" \
   /usr/local/bin/noland-runtime create-shortcut
-runuser -u noland-stream -- env -i \
+runuser -u "$desktop_user" -- env -i \
   PATH=/usr/local/bin:/usr/bin:/bin HOME="$runtime/session" \
   XDG_CONFIG_HOME="$runtime/session/config" XDG_DATA_HOME="$runtime/session/data" \
   /usr/local/bin/noland-runtime doctor --json > "$work/doctor.json"

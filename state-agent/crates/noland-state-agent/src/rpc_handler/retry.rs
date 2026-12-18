@@ -8,6 +8,7 @@ use crate::operation_manager::RetryDescriptor;
 const MATCHING_FIELDS: &[&str] = &[
     "app_id",
     "bundle_id",
+    "steam_library_fingerprint",
     "mode",
     "performance_mode",
     "regenerable_caches",

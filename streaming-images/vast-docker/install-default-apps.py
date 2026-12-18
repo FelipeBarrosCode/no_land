@@ -184,7 +184,10 @@ def validate():
         # Published by startup's embedded literal, never imported/executed as root.
         read_at(root, 'managed-app-runtime.py', 0)
         read_at(root, 'Xauthority', 0)
-        user = pwd.getpwnam('noland-stream')
+        username = meta.get('user', 'noland-stream')
+        if not isinstance(username, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', username):
+            raise Failure('account_changed')
+        user = pwd.getpwnam(username)
         if (user.pw_uid <= 0 or user.pw_gid <= 0 or
                 type(meta.get('uid')) is not int or type(meta.get('gid')) is not int or
                 user.pw_uid != meta['uid'] or user.pw_gid != meta['gid'] or

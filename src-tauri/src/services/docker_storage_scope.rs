@@ -168,7 +168,7 @@ impl PlannedScope {
             .and_then(|number| number.parse::<u16>().ok());
         if session.identity.instance_id == 0
             || session.identity.session_generation == 0
-            || session.user != "noland-stream"
+            || !valid_desktop_user(session.user)
             || session.uid == 0
             || session.gid == 0
             || session.paths != CURRENT_SESSION_PATHS
@@ -289,6 +289,17 @@ impl PlannedScope {
         }
         Err(ScopeError::OutsideScope)
     }
+}
+
+fn valid_desktop_user(user: &str) -> bool {
+    let bytes = user.as_bytes();
+    (3..=32).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || *byte == b'_')
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(byte))
 }
 
 fn validate_mapping(root: &RootMapping) -> Result<(), ScopeError> {
@@ -507,6 +518,19 @@ mod tests {
         assert_eq!(
             plan.session_paths().cache,
             "/opt/noland/runtime/session/cache"
+        );
+    }
+
+    #[test]
+    fn profile_named_accounts_are_valid_session_identities() {
+        let mut descriptor = session();
+        descriptor.user = "felipe_player";
+        assert!(PlannedScope::new(descriptor, &[], &[]).is_ok());
+        let mut descriptor = session();
+        descriptor.user = "Root";
+        assert_eq!(
+            PlannedScope::new(descriptor, &[], &[]).unwrap_err(),
+            ScopeError::InvalidSession
         );
     }
 

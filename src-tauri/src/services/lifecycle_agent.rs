@@ -144,8 +144,9 @@ impl LifecycleAgentProvisioner {
             context.config.vast_base_url.clone(),
         )?;
 
-        ensure_state_agent(remote, &context.config.audio_target_user).await?;
-        ensure_installed_locked(remote, &context.config.audio_target_user).await?;
+        let desktop_username = context.desktop_username_for_instance(instance_id).await;
+        ensure_state_agent(remote, &desktop_username).await?;
+        ensure_installed_locked(remote, &desktop_username).await?;
 
         let staging = LocalStagingDir::create("noland-lifecycle-config")?;
         let config_bytes = serde_json::to_vec_pretty(&config).map_err(|error| {

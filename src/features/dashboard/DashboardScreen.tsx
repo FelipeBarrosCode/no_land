@@ -809,6 +809,7 @@ export function DashboardScreen({
                     </div>
                   )}
                   <InstancePerformanceToggle instance={instance} />
+                  <Button variant="ghost" onClick={()=>navigate(`/settings?section=custom-setup&instance=${instance.instanceId}`)}>{translate("settings.setupHistory")}</Button>
                   <div className="mt-3">
                     <InstanceCardActions
                       instance={instance}

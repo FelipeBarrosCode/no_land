@@ -79,6 +79,8 @@ pub(crate) struct Snapshot {
     pub started_at: Option<String>,
     pub updated_at: String,
     pub error: Option<JobError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_setup_warning: Option<String>,
     pub persistence_error: bool,
 }
 
@@ -96,6 +98,7 @@ impl Snapshot {
             started_at: None,
             updated_at: now(),
             error: None,
+            custom_setup_warning: None,
             persistence_error: false,
         }
     }
@@ -205,6 +208,7 @@ pub(crate) async fn command(
             require_operation(&snapshot, operation_id.as_deref())?;
             if job.active.load(Ordering::SeqCst) && snapshot.status.active() {
                 job.stop.store(true, Ordering::SeqCst);
+                crate::services::custom_setup::cancel_active(id);
                 snapshot.status = Status::StopRequested;
                 snapshot.revision += 1;
                 snapshot.updated_at = now();

@@ -116,7 +116,10 @@ def install(instance, source, digest):
     root = Path("/opt/noland/runtime")
     manifest = json.loads(trusted_file(root / "manifest.json").read_text())
     session = json.loads(trusted_file(root / "runtime-session.json").read_text())
-    user = pwd.getpwnam("noland-stream")
+    name = manifest.get("user", "noland-stream")
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{2,31}", name):
+        raise RuntimeError("Managed Docker username is invalid")
+    user = pwd.getpwnam(name)
     if (str(manifest["instance_id"]) != instance or session["version"] != 1
             or session["engine"] != "proot" or session["uid"] != user.pw_uid
             or session["gid"] != user.pw_gid or session["home"] != user.pw_dir
@@ -159,7 +162,7 @@ def install(instance, source, digest):
     previous = trusted_file(conf).read_text() if conf.exists() else None
     if previous:
         if ("command=/usr/local/bin/noland-state-agent\n" not in previous
-                or "user=noland-stream\n" not in previous):
+                or f"user={user.pw_name}\n" not in previous):
             raise RuntimeError("Existing storage service requires manual review")
         match = re.search(r'NOLAND_INSTANCE_ID="([^"]+)"', previous)
         identity = str(uuid.UUID(match[1])) if match else str(uuid.uuid4())
@@ -179,7 +182,7 @@ def install(instance, source, digest):
         raise RuntimeError("Invalid storage environment")
     text = """[program:noland-state-agent]
 command=/usr/local/bin/noland-state-agent
-user=noland-stream
+user=""" + user.pw_name + """
 directory=/opt/noland/runtime/session
 autostart=true
 autorestart=unexpected

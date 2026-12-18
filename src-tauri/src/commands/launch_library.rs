@@ -112,7 +112,7 @@ async fn read_instance_launch_library(
     } else {
         crate::services::runtime_backend::require_streaming_backend(context, instance_id).await?;
         check()?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
         let launch_pc_available = launch_pc_available(context, instance_id).await;
         check()?;
         let load = async {
@@ -463,8 +463,8 @@ async fn run_launch(
     let remote = super::build_remote_exec_for_instance(context, instance_id)
         .await
         .map_err(|error| error.to_string())?;
-    let target_user = &context.config.audio_target_user;
-    let (catalog, _, entries) = load_launch_entries(context, &remote, target_user, instance_id)
+    let target_user = context.desktop_username_for_instance(instance_id).await;
+    let (catalog, _, entries) = load_launch_entries(context, &remote, &target_user, instance_id)
         .await
         .map_err(|error| error.to_string())?;
     let mut entry = find_entry(entries, &app_id, catalog)?;
@@ -472,7 +472,7 @@ async fn run_launch(
     // If the desktop was restarted, a restore may still be finalizing on the
     // state-agent. A newly published executable alone isn't sufficient.
     let interrupted = interrupted_app_restore(&remote, &app_id).await?;
-    check_launch_target(&remote, target_user, &mut entry).await;
+    check_launch_target(&remote, &target_user, &mut entry).await;
     check_scope()?;
     let display_name = entry.item.display_name.clone();
     match entry.item.target_state {
@@ -494,7 +494,7 @@ async fn run_launch(
     check_scope()?;
     start_library_stream(app, context, moonlight, job, action).await?;
     check_scope()?;
-    launch_remote_software(&remote, target_user, &entry)
+    launch_remote_software(&remote, &target_user, &entry)
         .await
         .map_err(|error| error.to_string())
 }
@@ -620,8 +620,8 @@ async fn run_library_restore(
     let remote = super::build_remote_exec_for_instance(context, instance_id)
         .await
         .map_err(|error| error.to_string())?;
-    let target_user = &context.config.audio_target_user;
-    let (catalog, _, entries) = load_launch_entries(context, &remote, target_user, instance_id)
+    let target_user = context.desktop_username_for_instance(instance_id).await;
+    let (catalog, _, entries) = load_launch_entries(context, &remote, &target_user, instance_id)
         .await
         .map_err(|error| error.to_string())?;
     let mut entry = find_entry(entries, &app_id, catalog)?;
@@ -630,7 +630,7 @@ async fn run_library_restore(
     }
     let overlay_id = entry.personal_state_overlay_bundle_id.clone();
     let interrupted = interrupted_app_restore(&remote, &app_id).await?;
-    check_launch_target(&remote, target_user, &mut entry).await;
+    check_launch_target(&remote, &target_user, &mut entry).await;
     if entry.item.target_state == LaunchTargetState::Unknown {
         return Err("The rental could not verify whether this app is installed. Try again.".into());
     }
@@ -646,7 +646,7 @@ async fn run_library_restore(
             context,
             &remote,
             instance_id,
-            target_user,
+            &target_user,
             &app_id,
             bundle_id,
             "complete_application",
@@ -669,7 +669,7 @@ async fn run_library_restore(
             context,
             &remote,
             instance_id,
-            target_user,
+            &target_user,
             &app_id,
             &overlay_id,
             "personal_state",
@@ -686,7 +686,7 @@ async fn run_library_restore(
     )
     .await;
     require_restore_scope(context, scope).await?;
-    let (_, _, refreshed) = load_launch_entries(context, &remote, target_user, instance_id)
+    let (_, _, refreshed) = load_launch_entries(context, &remote, &target_user, instance_id)
         .await
         .map_err(|error| error.to_string())?;
     if let Some(refreshed) = refreshed
@@ -695,7 +695,7 @@ async fn run_library_restore(
     {
         entry = refreshed;
     }
-    check_launch_target(&remote, target_user, &mut entry).await;
+    check_launch_target(&remote, &target_user, &mut entry).await;
     if entry.item.target_state != LaunchTargetState::Verified {
         return Err("The backup was restored, but the app has no verified launcher on this rental. Open Launch PC to inspect it.".into());
     }

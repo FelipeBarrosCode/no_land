@@ -28,6 +28,21 @@ class LauncherSourceTests(unittest.TestCase):
         (self.system / 'safe.desktop').write_text(
             '[Desktop Entry]\nType=Application\nName=Safe app\nExec=/usr/bin/safe-app\n')
 
+    def test_standalone_helper_resolves_manifest_account_and_rejects_wrong_uid(self):
+        for manifest, expected in [(b'{"user":"cloud-user"}', 'cloud-user'),
+                                   (b'{}', 'noland-stream'), (b'{"user":"bad/name"}', None)]:
+            lookup = Mock(return_value=SimpleNamespace(pw_uid=4242, pw_gid=4242))
+            with self.subTest(manifest=manifest), patch.dict(
+                    self.helper, directory=lambda path: contextlib.nullcontext(1),
+                    read=Mock(side_effect=[manifest, b'cookie']),
+                    pwd=SimpleNamespace(getpwnam=lookup), os=SimpleNamespace(getuid=lambda: 4243)):
+                with self.assertRaisesRegex(ValueError, 'account_changed'):
+                    self.helper['environment']()
+                if expected:
+                    lookup.assert_called_once_with(expected)
+                else:
+                    lookup.assert_not_called()
+
     def run_refresh(self, rejected, personal_failure=None):
         visited = []
         real_read = self.helper['read']
@@ -152,6 +167,8 @@ class LauncherSourceTests(unittest.TestCase):
 
     def test_previous_generations_upgrade_and_unknown_edits_are_preserved(self):
         previous = {
+            'undefined USER': '5183cbfae83b490b8de7b4bf38614b71bf59247cb84d6efb9b7f6e1b244a47eb',
+            'fixed username': '9105e9105e016d9179b2b5a7c7aa038328617a40c742314adbc6cb06becb5ace',
             'previous generation': 'b6fede4b9cc222433e17cb26cece5bd12a4e13759b6f2ef095bc748ddf32b9b0',
             'last release': 'ea7375f5d0bb5416da0b11d4aa8fbac5dab2d453224ae880a27da6a01a3d4458',
         }

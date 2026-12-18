@@ -563,7 +563,11 @@ impl<'a> RestoreTransaction<'a> {
             for &index in &self.published_entries {
                 let file = &self.plan.manifest.files[index];
                 let root = &self.resolved_roots[&file.logical_root];
-                let destination = join_validated(root, &file.relative_path)?;
+                let relative = self
+                    .roots
+                    .restore_rules
+                    .apply(&file.logical_root, &file.relative_path)?;
+                let destination = join_validated(root, &relative)?;
                 let canonical = destination.to_string_lossy().into_owned();
                 associations.push(RestoredPathAssociationInput {
                     canonical_path: canonical.clone(),
@@ -579,7 +583,7 @@ impl<'a> RestoreTransaction<'a> {
                     .unwrap_or(LogicalPath::new(
                         file.logical_root_parsed()
                             .ok_or_else(|| StateError::UnsafePath(file.logical_root.clone()))?,
-                        &file.relative_path,
+                        relative.as_ref(),
                     ));
                 states.push(FileStateRecord {
                     app_id: self.plan.manifest.app.app_id.clone(),
@@ -750,7 +754,11 @@ impl<'a> RestoreTransaction<'a> {
                     root
                 }
             };
-            let destination = join_validated(&root, &file.relative_path)?;
+            let relative = self
+                .roots
+                .restore_rules
+                .apply(&file.logical_root, &file.relative_path)?;
+            let destination = join_validated(&root, &relative)?;
             if !destinations.insert(destination.clone()) {
                 return Err(StateError::Invalid(format!(
                     "multiple manifest entries resolve to {}",
@@ -773,6 +781,9 @@ impl<'a> RestoreTransaction<'a> {
                         .as_deref()
                         .ok_or_else(|| StateError::Invalid("symlink missing target".into()))?;
                     validate_symlink_target_within_root(&file.relative_path, target)?;
+                    if relative != file.relative_path {
+                        validate_symlink_target_within_root(&relative, target)?;
+                    }
                     fs::read_link(&destination)
                         .map(|existing| existing == Path::new(target))
                         .unwrap_or(false)
@@ -818,8 +829,19 @@ impl<'a> RestoreTransaction<'a> {
                 let Some(root) = self.roots.resolve(&logical) else {
                     continue;
                 };
-                let root = canonicalize_root_if_present(root)?;
-                let destination = join_validated(&root, &tombstone.relative_path)?;
+                let root = if matches!(logical, LogicalRoot::NolandCustomRoot { .. }) {
+                    for ancestor in root.ancestors() {
+                        validate_directory_component(ancestor)?;
+                    }
+                    root
+                } else {
+                    canonicalize_root_if_present(root)?
+                };
+                let relative = self
+                    .roots
+                    .restore_rules
+                    .apply(&tombstone.logical_root, &tombstone.relative_path)?;
+                let destination = join_validated(&root, &relative)?;
                 validate_parent_chain(&root, &destination)?;
                 if !destinations.insert(destination.clone()) {
                     return Err(StateError::Invalid(format!(

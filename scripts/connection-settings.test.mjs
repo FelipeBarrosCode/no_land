@@ -177,6 +177,7 @@ function createModuleLoader({ appState, invoke, now, document, window }) {
       || specifier.endsWith('/AutoShutdownSettings')
       || specifier.endsWith('/NotificationSettings')
       || specifier.endsWith('/McpSettings')
+      || specifier.endsWith('/CustomSetup')
       || specifier.endsWith('/RemoteDesktopPasswordSettings')
       || specifier.endsWith('/DockerSunshineSettings')
       || specifier.endsWith('/BudgetSettings')) {

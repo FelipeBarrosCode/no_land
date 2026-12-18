@@ -190,7 +190,9 @@ fn scope_binding(
         "machineId": server.and_then(|server| server.machine_id.as_deref())
             .or_else(|| current.and_then(|instance| instance.machine_id.as_deref())),
         "provider": context.config.vast_base_url,
-        "targetUser": context.config.audio_target_user,
+        "targetUser": server
+            .and_then(|server| server.desktop_username.as_deref())
+            .unwrap_or(&context.config.audio_target_user),
     }));
     (scope, revision)
 }
@@ -431,12 +433,10 @@ async fn load_frozen(
             Ok(catalog_to_entries(&catalog))
         }
         BrowseTarget::RemotePc => {
-            SharedStorageManager::list_agent_apps(
-                context,
-                &remote,
-                &context.config.audio_target_user,
-            )
-            .await
+            let desktop_username = context
+                .desktop_username_for_instance(frozen.instance_id)
+                .await;
+            SharedStorageManager::list_agent_apps(context, &remote, &desktop_username).await
         }
     };
     tracing::info!(
@@ -522,7 +522,7 @@ async fn resolve_frozen_remote(
         ssh_host: host,
         ssh_port: instance.ssh_port,
         ssh_user: if frozen.ssh.ssh_username.trim().is_empty() {
-            context.config.audio_target_user.clone()
+            context.config.ssh_user.clone()
         } else {
             frozen.ssh.ssh_username.clone()
         },

@@ -34,6 +34,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import ssl
 import sys
 import time
@@ -43,12 +44,15 @@ def main():
     request = json.load(sys.stdin)
     root = Path('/opt/noland/runtime')
     state = root / 'session'
-    user = pwd.getpwnam('noland-stream')
+    meta = json.loads((root / 'manifest.json').read_text())
+    username = meta.get('user', 'noland-stream')
+    if not isinstance(username, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{2,31}', username):
+        raise RuntimeError()
+    user = pwd.getpwnam(username)
     if user.pw_uid == 0 or user.pw_dir != str(state):
         raise RuntimeError()
     if not (Path('/.dockerenv').is_file() or Path('/run/.containerenv').is_file()):
         raise RuntimeError()
-    meta = json.loads((root / 'manifest.json').read_text())
     if meta['uid'] != user.pw_uid or meta['gid'] != user.pw_gid:
         raise RuntimeError()
     config = {}
