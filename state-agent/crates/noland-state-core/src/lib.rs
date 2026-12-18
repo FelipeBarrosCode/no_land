@@ -14,6 +14,7 @@ pub mod logical_path;
 pub mod manifest;
 pub mod metrics;
 pub mod operations;
+pub mod path_reconciliation;
 pub mod paths;
 pub mod persistence;
 pub mod policy;
