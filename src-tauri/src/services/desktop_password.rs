@@ -28,6 +28,12 @@ pub async fn provision(
             .ok_or_else(|| {
                 AppError::InvalidInput("Remote machine is not tracked locally".into())
             })?;
+        if server.steps.desktop_password_configured
+            || server.steps.sunshine_configured
+            || server.steps.post_provision_completed
+        {
+            return Ok(());
+        }
         server.desktop_username.clone()
     };
     if let Some(target) = desktop_username.as_deref() {
@@ -35,22 +41,6 @@ pub async fn provision(
         validate_desktop_username(target).map_err(AppError::InvalidInput)?;
         if source != target {
             rename_desktop_user(remote, source, target).await?;
-        }
-    }
-    {
-        let state = context.state.read().await;
-        let server = state
-            .provisioned_servers
-            .iter()
-            .find(|s| s.instance_id == instance_id)
-            .ok_or_else(|| {
-                AppError::InvalidInput("Remote machine is not tracked locally".into())
-            })?;
-        if server.steps.desktop_password_configured
-            || server.steps.sunshine_configured
-            || server.steps.post_provision_completed
-        {
-            return Ok(());
         }
     }
     apply(context, remote, instance_id).await
@@ -130,15 +120,48 @@ async fn rename_desktop_user(remote: &RemoteExec, source: &str, target: &str) ->
     let command =
         format!("{prefix}sh -c '{escaped_script}' sh '{escaped_source}' '{escaped_target}'");
     let remote = remote.clone();
-    let result = tokio::task::spawn_blocking(move || remote.ssh(&command, Duration::from_secs(45)))
+    let result = tokio::task::spawn_blocking(move || remote.ssh(&command, Duration::from_secs(90)))
         .await
         .map_err(|_| AppError::Command("Remote desktop account task failed".into()))??;
     if result.status_code != 0 || result.stdout.trim() != "NOLAND_DESKTOP_USER_READY" {
         return Err(AppError::Provisioning(
-            "Could not prepare the profile-named desktop account on the new machine".into(),
+            rename_desktop_user_error(result.status_code, &result.stdout).into(),
         ));
     }
     Ok(())
+}
+
+fn rename_desktop_user_error(status_code: i32, stdout: &str) -> &'static str {
+    let reason = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("NOLAND_DESKTOP_USER_ERROR "));
+    match (status_code, reason) {
+        (41, _) | (_, Some("privileged_account")) => {
+            "The template desktop account is missing or privileged; root accounts cannot be renamed"
+        }
+        (42, _) | (_, Some("source_account_missing")) => {
+            "The template desktop account was not found on the new machine"
+        }
+        (43, _) | (_, Some("target_account_conflict")) => {
+            "The profile username already belongs to a different account on the new machine"
+        }
+        (44, _) | (_, Some("invalid_home" | "target_home_conflict")) => {
+            "The profile-named desktop home conflicts with an existing path"
+        }
+        (45, _) | (_, Some("account_rename_failed")) => {
+            "Linux could not rename the template desktop account after its session stopped"
+        }
+        (46, _) | (_, Some("primary_group_lookup_failed")) => {
+            "Could not resolve the desktop account's primary group during rename"
+        }
+        (47, _) | (_, Some("primary_group_rename_failed")) => {
+            "Linux could not rename the desktop account's primary group"
+        }
+        (48, _) | (_, Some("desktop_session_still_active")) => {
+            "The template desktop session did not stop, so the account was left unchanged; retry after the session exits"
+        }
+        _ => "Could not prepare the profile-named desktop account on the new machine; the account was left unchanged",
+    }
 }
 
 fn password_command(target: &str, root_ssh: bool) -> AppResult<String> {
@@ -165,6 +188,25 @@ fn password_command(target: &str, root_ssh: bool) -> AppResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_account_failures_report_safe_actionable_reasons() {
+        assert!(rename_desktop_user_error(
+            48,
+            "NOLAND_DESKTOP_USER_ERROR desktop_session_still_active"
+        )
+        .contains("session did not stop"));
+        assert!(
+            rename_desktop_user_error(45, "NOLAND_DESKTOP_USER_ERROR account_rename_failed")
+                .contains("after its session stopped")
+        );
+        assert!(
+            rename_desktop_user_error(43, "NOLAND_DESKTOP_USER_ERROR target_account_conflict")
+                .contains("different account")
+        );
+        assert!(rename_desktop_user_error(1, "untrusted remote output")
+            .contains("account was left unchanged"));
+    }
 
     #[test]
     fn rejects_root_and_command_injection_targets() {
