@@ -23,9 +23,9 @@ pub struct AudioSetupResult {
 }
 
 impl AudioLatencyService {
-    pub fn from_config(config: &AppConfig) -> Self {
+    pub fn from_config(config: &AppConfig, target_user: impl Into<String>) -> Self {
         Self {
-            target_user: config.audio_target_user.clone(),
+            target_user: target_user.into(),
             profile: normalize_profile(&config.audio_profile),
             force_sink_override: config.audio_force_sink_override,
             sink_override: config.audio_sink_override.clone(),

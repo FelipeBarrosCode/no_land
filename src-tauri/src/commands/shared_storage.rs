@@ -162,7 +162,12 @@ pub async fn test_shared_storage_connection(
             )));
         }
     };
-    let target_user = context.config.audio_target_user.clone();
+    let active_instance_id = context.state.read().await.instance.instance_id;
+    let target_user = if let Some(instance_id) = active_instance_id {
+        context.desktop_username_for_instance(instance_id).await
+    } else {
+        context.config.audio_target_user.clone()
+    };
 
     SharedStorageManager::test_profile_connection(
         context.inner(),

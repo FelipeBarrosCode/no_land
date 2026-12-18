@@ -964,7 +964,7 @@ async fn run_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = desktop_user_for_instance(&context, instance.id).await;
+    let target_user = context.desktop_username_for_instance(instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -1258,7 +1258,10 @@ async fn run_orchestration(
         }
         ensure_not_cancelled(&context)?;
 
-        let audio_latency = AudioLatencyService::from_config(&context.config);
+        let audio_latency = AudioLatencyService::from_config(
+            &context.config,
+            context.desktop_username_for_instance(instance.id).await,
+        );
         if server_step_is_completed(
             &context,
             instance.id,
@@ -1282,7 +1285,7 @@ async fn run_orchestration(
                 "Applying low-latency PipeWire/WirePlumber audio profile",
                 Some(format!(
                     "target_user={} profile={}",
-                    context.config.audio_target_user, context.config.audio_profile
+                    target_user, context.config.audio_profile
                 )),
                 false,
             )
@@ -2010,7 +2013,7 @@ async fn run_existing_instance_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = desktop_user_for_instance(&context, instance.id).await;
+    let target_user = context.desktop_username_for_instance(instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -2296,7 +2299,10 @@ async fn run_existing_instance_orchestration(
         }
         ensure_not_cancelled(&context)?;
 
-        let audio_latency = AudioLatencyService::from_config(&context.config);
+        let audio_latency = AudioLatencyService::from_config(
+            &context.config,
+            context.desktop_username_for_instance(instance.id).await,
+        );
         if server_step_is_completed(
             &context,
             instance.id,
@@ -2320,7 +2326,7 @@ async fn run_existing_instance_orchestration(
                 "Applying low-latency PipeWire/WirePlumber audio profile",
                 Some(format!(
                     "target_user={} profile={}",
-                    context.config.audio_target_user, context.config.audio_profile
+                    target_user, context.config.audio_profile
                 )),
                 false,
             )
@@ -3946,18 +3952,6 @@ async fn ensure_server_record(
         .await?;
 
     Ok(())
-}
-
-async fn desktop_user_for_instance(context: &AppContext, instance_id: u64) -> String {
-    let state = context.state.read().await;
-    sanitize_ssh_user(
-        &state
-            .provisioned_servers
-            .iter()
-            .find(|server| server.instance_id == instance_id)
-            .and_then(|server| server.desktop_username.as_deref())
-            .unwrap_or(&context.config.audio_target_user),
-    )
 }
 
 async fn server_step_is_completed(

@@ -476,24 +476,28 @@ impl Backend for DesktopBackend {
             | "runtime_doctor"
             | "runtime_register_app"
             | "runtime_launch_app" => {
-                let remote = commands::build_remote_exec_for_instance(&self.context, id(&args)?)
+                let instance_id = id(&args)?;
+                let remote = commands::build_remote_exec_for_instance(&self.context, instance_id)
                     .await
                     .map_err(|e| e.to_string())?;
-                let user = &self.context.config.audio_target_user;
+                let user = self
+                    .context
+                    .desktop_username_for_instance(instance_id)
+                    .await;
                 match tool {
                     "runtime_status" => serde_json::to_value(
-                        runtime_manager::status(&remote, user)
+                        runtime_manager::status(&remote, &user)
                             .await
                             .map_err(|e| e.to_string())?,
                     )
                     .map_err(|e| e.to_string()),
                     "runtime_install" => {
-                        runtime_manager::enable(&remote, user)
+                        runtime_manager::enable(&remote, &user)
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok(json!({"status":"installed"}))
                     }
-                    "runtime_doctor" => runtime_manager::run(&remote, user, &["doctor", "--json"])
+                    "runtime_doctor" => runtime_manager::run(&remote, &user, &["doctor", "--json"])
                         .await
                         .map_err(|e| e.to_string()),
                     "runtime_register_app" => {
@@ -501,13 +505,13 @@ impl Backend for DesktopBackend {
                         if args["make_executable"] == true {
                             command.push("--make-executable");
                         }
-                        runtime_manager::run(&remote, user, &command)
+                        runtime_manager::run(&remote, &user, &command)
                             .await
                             .map_err(|e| e.to_string())
                     }
                     _ => runtime_manager::run(
                         &remote,
-                        user,
+                        &user,
                         &["launch", "--app-id", text(&args, "app_id")?],
                     )
                     .await
