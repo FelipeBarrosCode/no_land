@@ -215,13 +215,10 @@ pub(super) fn reservation_snapshot<T>(
     local: &HashMap<usize, u64>,
     uploads: &noland_storage::RollingUploadWindow<'_, T>,
 ) -> (usize, u64) {
+    let (count, bytes) = uploads.usage();
     (
-        local.len() + uploads.len(),
-        local
-            .values()
-            .copied()
-            .sum::<u64>()
-            .saturating_add(uploads.bytes()),
+        local.len() + count,
+        local.values().copied().sum::<u64>().saturating_add(bytes),
     )
 }
 
@@ -236,7 +233,7 @@ pub(super) enum UploadEvent<T> {
 pub(super) async fn upload_event<T>(
     uploads: &mut noland_storage::RollingUploadWindow<'_, T>,
 ) -> UploadEvent<T> {
-    let before = (uploads.len(), uploads.bytes());
+    let before = uploads.usage();
     poll_fn(|cx| {
         let result = {
             let mut next = std::pin::pin!(uploads.next());
@@ -247,7 +244,7 @@ pub(super) async fn upload_event<T>(
             Poll::Ready(None) => Poll::Ready(UploadEvent::Completed(Err(StateError::Integrity(
                 "empty streaming upload window".into(),
             )))),
-            Poll::Pending if before != (uploads.len(), uploads.bytes()) => {
+            Poll::Pending if before != uploads.usage() => {
                 Poll::Ready(UploadEvent::CapacityReleased)
             }
             Poll::Pending => Poll::Pending,

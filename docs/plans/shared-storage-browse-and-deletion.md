@@ -15,13 +15,29 @@ local ownership checks use 900-path batches.
 
 Remote listing overlaps catalog reads. Receipt and marker checks use up to eight
 read slots; small pack sets use exact stats or Drive shard listings. Execution
-overlaps support checks with fresh inventory. Authenticated claim cleanup uses
+and preview overlap support checks with fresh inventory. Authenticated claim cleanup uses
 the exact deletion transport and checks absence. The matching QuickSave fork
 fixture measured 700 ms preview and 1,210 ms execution for 32 backups, down
 from 921 and 1,462 ms. This is synthetic, not a No Land live provider result.
 Inventory and sizing emit diagnostic phase timings. The preview dialog shows
 indeterminate progress; streamed counts and route-specific live benchmarks
 remain open.
+
+### Recovery and throughput follow-up
+
+Inventory indexes catalog identities, reuses the sorted bundle list for selections
+and ancestor walks, and checks plan membership by exact bundle directory. Up to
+four receipts can publish together (8 MiB manifest limit each); larger manifests
+run alone. Each new receipt rechecks the frozen manifest hash and exact marker,
+then verifies the plan ID on readback. Failure drains admitted requests and leaves
+the original plan pending before any marker removal. The six-target fixture
+injects a receipt failure and verifies that retry finishes the same plan.
+
+The local owner UUID is published fully synced without replacing a concurrent
+winner. Read-only admission inventories overlap under the instance lock. On VMs,
+deployment checks the account, effective UID, configured group, socket and real
+home. Bootstrap takes the repository lock and checks managed work before stopping
+an existing agent; state belonging to a different non-root UID blocks migration.
 
 ## Original review: what is slow, and what already exists
 

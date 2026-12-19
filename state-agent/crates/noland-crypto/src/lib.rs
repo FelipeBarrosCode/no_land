@@ -96,6 +96,32 @@ pub fn decrypt(key: &[u8; 32], aad: &[u8], blob: &EncryptedBlob) -> Result<Vec<u
     Decryptor::new(key)?.decrypt(&blob.nonce, aad, &blob.ciphertext)
 }
 
+/// Pack-local cipher. Each record gets a fresh random nonce and its own tag.
+pub struct Encryptor(XChaCha20Poly1305);
+
+impl Encryptor {
+    pub fn new(key: &[u8; 32]) -> Result<Self> {
+        Ok(Self(
+            XChaCha20Poly1305::new_from_slice(key)
+                .map_err(|e| StateError::Crypto(e.to_string()))?,
+        ))
+    }
+
+    pub fn encrypt_in_place(
+        &self,
+        aad: &[u8],
+        message: &mut [u8],
+    ) -> Result<([u8; NONCE_LEN], [u8; TAG_LEN])> {
+        let mut nonce = [0; NONCE_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let tag = self
+            .0
+            .encrypt_in_place_detached(XNonce::from_slice(&nonce), aad, message)
+            .map_err(|_| StateError::Crypto("encrypt failed".into()))?;
+        Ok((nonce, tag.into()))
+    }
+}
+
 /// Reusable cipher for independently authenticated records under one derived key.
 pub struct Decryptor(XChaCha20Poly1305);
 
@@ -231,6 +257,24 @@ pub fn unwrap_envelope_owned(key: &[u8; 32], aad: &[u8], mut bytes: Vec<u8>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_records_open_with_existing_decoder() {
+        let key = [9; 32];
+        let writer = Encryptor::new(&key).unwrap();
+        let mut previous = None;
+        for bytes in [b"".as_slice(), b"raw record", b"raw record"] {
+            let mut ciphertext = bytes.to_vec();
+            let (nonce, tag) = writer.encrypt_in_place(b"chunk", &mut ciphertext).unwrap();
+            assert_ne!(previous.replace(nonce), Some(nonce));
+            ciphertext.extend_from_slice(&tag);
+            let mut blob = EncryptedBlob { nonce, ciphertext };
+            assert_eq!(decrypt(&key, b"chunk", &blob).unwrap(), bytes);
+            assert!(decrypt(&key, b"other", &blob).is_err());
+            *blob.ciphertext.last_mut().unwrap() ^= 1;
+            assert!(decrypt(&key, b"chunk", &blob).is_err());
+        }
+    }
 
     #[test]
     fn owned_and_in_place_envelopes_preserve_legacy_bytes() {

@@ -221,6 +221,8 @@ pub(crate) async fn persist_bundle_deletion_receipt(
     master: &MasterKey,
     deletion: &BundleDeletion,
     plan_id: Uuid,
+    expected_manifest_hash: &str,
+    manifest_limit: u64,
 ) -> Result<()> {
     if let Some(existing) = read_receipt(provider, master, deletion.bundle_id).await? {
         if existing.deletion != *deletion || existing.full_deletion_plan_id != Some(plan_id) {
@@ -229,13 +231,32 @@ pub(crate) async fn persist_bundle_deletion_receipt(
             ));
         }
     } else {
-        let manifest =
-            crate::read_committed_manifest(provider, master, &deletion.app_id, deletion.bundle_id)
-                .await?;
-        if manifest.commit_id != deletion.commit_id {
+        // We just checked the receipt. Bind the publication to the frozen
+        // manifest and marker, including replacements reusing the same ID.
+        let prefix = bundle_dir(&deletion.app_id, deletion.bundle_id);
+        let bytes = crate::commit::download_metadata(
+            provider,
+            &RemoteKey::new(format!("{prefix}/manifest.enc")),
+            manifest_limit,
+        )
+        .await?;
+        let manifest: BundleManifest =
+            open_metadata(&derive_keys(master).manifest, b"manifest", bytes)?;
+        if manifest.app.app_id != deletion.app_id
+            || manifest.bundle_id != deletion.bundle_id
+            || manifest.commit_id != deletion.commit_id
+            || crate::compact_json_hash(&manifest)? != expected_manifest_hash
+        {
             return Err(StateError::Conflict(
                 "backup changed since confirmation".into(),
             ));
+        }
+        drop(manifest);
+        let marker = RemoteKey::new(format!("{prefix}/{COMMITTED_MARKER}"));
+        if crate::commit::download_metadata(provider, &marker, 64).await?
+            != deletion.commit_id.to_string().as_bytes()
+        {
+            return Err(StateError::Conflict("backup commit marker changed".into()));
         }
         let record = seal_metadata(
             &derive_keys(master).catalog,
@@ -251,10 +272,11 @@ pub(crate) async fn persist_bundle_deletion_receipt(
                 &deletion_key(deletion.bundle_id),
             )
             .await?;
-        if read_deletion(provider, master, deletion.bundle_id)
+        if !read_receipt(provider, master, deletion.bundle_id)
             .await?
-            .as_ref()
-            != Some(deletion)
+            .is_some_and(|receipt| {
+                receipt.deletion == *deletion && receipt.full_deletion_plan_id == Some(plan_id)
+            })
         {
             return Err(StateError::Integrity("deletion receipt not durable".into()));
         }

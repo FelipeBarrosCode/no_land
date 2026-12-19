@@ -96,10 +96,10 @@ export function DestroyFeedbackConfirmation({ instanceId, disabled, onDestroy, o
       </fieldset>}
       {staged && destroyError && <p role="status">{translate("feedback.destroy.staged")}</p>}
       {destroyError && <p role="alert">{destroyError}</p>}
-      <div className="flex flex-wrap gap-2">
-        {showReview && <Button variant="danger" disabled={disabled || running || !draft} onClick={() => void destroy(true)}>{translate("feedback.destroy.submit")}</Button>}
-        <Button variant="danger" disabled={disabled || running} loading={running} loadingText={translate("feedback.destroy.running")} onClick={() => void destroy(false)}>{showReview ? translate("feedback.destroy.skip") : translate("feedback.destroy.confirm")}</Button>
+      <div className="flex flex-wrap justify-end gap-3">
         <Button variant="ghost" disabled={running || disabled} onClick={onCancel}>{translate("common.cancel")}</Button>
+        <Button variant="danger" disabled={disabled || running} loading={running} loadingText={translate("feedback.destroy.running")} onClick={() => void destroy(false)}>{showReview ? translate("feedback.destroy.skip") : translate("feedback.destroy.confirm")}</Button>
+        {showReview && <Button variant="danger" disabled={disabled || running || !draft} onClick={() => void destroy(true)}>{translate("feedback.destroy.submit")}</Button>}
       </div>
       {running && <p role="status">{translate("feedback.destroy.started")}</p>}
     </div>

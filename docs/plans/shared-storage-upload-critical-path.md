@@ -46,6 +46,18 @@ start to last pack completion spanned 184.878 s. This is a pre-change run.
 
 ## Implemented locally
 
+Transfer starts now use one atomic journal upsert, preserving attempt counts,
+diagnostics and monotonic progress. Restore plans use batches of 128 rows, and
+decoder-confirmed EOF records real pack size and completion together. Pipe reads
+coalesce up to 32 immediately available fragments within the existing 256 KiB
+buffer. The last payload still participates in slow-peer detection.
+
+Restore keeps inline hash state for the most expensive remaining readbacks.
+Out-of-order files retain their contiguous prefix while a slot is available.
+The `[first, second, first]` fixture now reads back 5 of 16 bytes and still checks
+the complete digest. Loss of the hash state requires a full readback. These are
+isolated work counts, not measured cloud rates.
+
 - For KVM and Docker/hosted convergence, report planning progress and execution
   phases through the existing finalization stage. Phase starts are offsets in
   milliseconds from history start; repeated samples are rate limited.

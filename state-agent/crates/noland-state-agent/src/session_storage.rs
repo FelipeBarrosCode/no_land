@@ -216,6 +216,9 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     fn deletion_concurrency(&self) -> usize {
         self.inner.deletion_concurrency()
     }
+    fn deletion_control_slots(&self) -> usize {
+        self.inner.deletion_control_slots()
+    }
     async fn remove_empty_bundle(&self, app: &AppId, bundle: Uuid) -> Result<()> {
         self.inner.remove_empty_bundle(app, bundle).await
     }

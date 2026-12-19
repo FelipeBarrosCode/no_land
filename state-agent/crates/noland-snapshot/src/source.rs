@@ -189,10 +189,27 @@ mod unix {
         /// A replacement racing the rename is retained there, never deleted.
         /// Directories and symlink traversal are deliberately unsupported.
         pub fn delete_leaf(&self, expected: &SourceMetadata) -> Result<()> {
-            if !(expected.is_file() || expected.is_symlink()) || self.metadata()? != *expected {
-                return Err(StateError::Conflict(
-                    "file changed since deletion preview".into(),
-                ));
+            self.delete_siblings(&[(&self.name, expected)])
+        }
+
+        /// One private quarantine and two durable barriers for a bounded set
+        /// in the held parent. Only literal leaf names are accepted. No walk,
+        /// glob or directory removal can broaden the frozen selection.
+        pub fn delete_siblings(&self, leaves: &[(&OsStr, &SourceMetadata)]) -> Result<()> {
+            if leaves.is_empty() || leaves.len() > 128 {
+                return Err(StateError::Invalid("invalid deletion window".into()));
+            }
+            let mut names = std::collections::BTreeSet::new();
+            for &(leaf, expected) in leaves {
+                if Path::new(leaf).file_name() != Some(leaf)
+                    || !names.insert(leaf)
+                    || !(expected.is_file() || expected.is_symlink())
+                    || Self::child(&self.parent, leaf.into())?.metadata()? != *expected
+                {
+                    return Err(StateError::Conflict(
+                        "file changed since deletion preview".into(),
+                    ));
+                }
             }
             let quarantine = OsString::from(format!(".noland-delete-{}", uuid::Uuid::new_v4()));
             let quarantine_c = name(&quarantine)?;
@@ -205,38 +222,68 @@ mod unix {
                 &quarantine,
                 libc::O_RDONLY | libc::O_DIRECTORY,
             )?;
-            let source = name(&self.name)?;
-            let entry = name(OsStr::new("entry"))?;
-            if unsafe {
-                libc::renameat(
-                    self.parent.as_raw_fd(),
-                    source.as_ptr(),
-                    directory.as_raw_fd(),
-                    entry.as_ptr(),
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
+            // Keep the original leaf names so interrupted groups remain
+            // identifiable. Never overwrite a raced name, including on undo.
+            let stage = |from: &File, to: &File, leaf: &OsStr| -> Result<()> {
+                let key = name(leaf)?;
+                let src = from.as_raw_fd();
+                let dst = to.as_raw_fd();
+                #[cfg(target_os = "linux")]
+                let result = unsafe {
+                    libc::renameat2(src, key.as_ptr(), dst, key.as_ptr(), libc::RENAME_NOREPLACE)
+                };
+                #[cfg(target_vendor = "apple")]
+                let result = unsafe {
+                    libc::renameatx_np(src, key.as_ptr(), dst, key.as_ptr(), libc::RENAME_EXCL)
+                };
+                #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+                let result = unsafe { libc::renameat(src, key.as_ptr(), dst, key.as_ptr()) };
+                if result != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                Ok(())
+            };
+            let verify = |leaf: &OsStr, expected: &SourceMetadata| -> Result<()> {
+                let observed = Self::child(&directory, leaf.into())?.metadata()?;
+                // rename changes ctime. Verify every other identity field.
+                if observed.dev() != expected.dev()
+                    || observed.ino() != expected.ino()
+                    || observed.len() != expected.len()
+                    || observed.mtime_ns() != expected.mtime_ns()
+                    || observed.mode() != expected.mode()
+                    || observed.uid() != expected.uid()
+                    || observed.gid() != expected.gid()
+                {
+                    return Err(StateError::Conflict(format!(
+                        "raced deletion entry retained in {} beside the source",
+                        quarantine.to_string_lossy()
+                    )));
+                }
+                Ok(())
+            };
+            for (i, &(leaf, expected)) in leaves.iter().enumerate() {
+                if let Err(error) =
+                    stage(&self.parent, &directory, leaf).and_then(|_| verify(leaf, expected))
+                {
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    for &(prior, metadata) in leaves[..i].iter().rev() {
+                        if verify(prior, metadata).is_ok() {
+                            let _ = stage(&directory, &self.parent, prior);
+                        }
+                    }
+                    self.parent.sync_all()?;
+                    directory.sync_all()?;
+                    return Err(error);
+                }
             }
             self.parent.sync_all()?;
             directory.sync_all()?;
-            let observed = Self::child(&directory, OsString::from("entry"))?.metadata()?;
-            // rename changes ctime; all other identity/content fields must agree.
-            if observed.dev() != expected.dev()
-                || observed.ino() != expected.ino()
-                || observed.len() != expected.len()
-                || observed.mtime_ns() != expected.mtime_ns()
-                || observed.mode() != expected.mode()
-                || observed.uid() != expected.uid()
-                || observed.gid() != expected.gid()
-            {
-                return Err(StateError::Conflict(format!(
-                    "raced deletion entry retained in {}/entry beside the source",
-                    quarantine.to_string_lossy()
-                )));
-            }
-            if unsafe { libc::unlinkat(directory.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
+            for &(leaf, expected) in leaves {
+                verify(leaf, expected)?;
+                let entry = name(leaf)?;
+                if unsafe { libc::unlinkat(directory.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
             }
             directory.sync_all()?;
             if unsafe {
@@ -358,6 +405,9 @@ impl SourcePath {
     pub fn delete_leaf(&self, _: &SourceMetadata) -> Result<()> {
         unreachable!()
     }
+    pub fn delete_siblings(&self, _: &[(&std::ffi::OsStr, &SourceMetadata)]) -> Result<()> {
+        unreachable!()
+    }
 }
 
 pub fn open_regular_nofollow(path: &Path) -> Result<File> {
@@ -369,6 +419,38 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn sibling_batch_rejects_escapes_and_stale_leaves_before_any_rename() {
+        let root = std::env::temp_dir().join(format!("siblings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::fs::write(root.join("other"), b"outside").unwrap();
+        std::fs::write(root.join("sub/first"), b"first").unwrap();
+        symlink("../other", root.join("sub/link")).unwrap();
+        let first = SourcePath::new(&root.join("sub/first")).unwrap();
+        let a = first.metadata().unwrap();
+        let b = SourcePath::new(&root.join("sub/link"))
+            .unwrap()
+            .metadata()
+            .unwrap();
+        let outside = SourcePath::new(&root.join("other"))
+            .unwrap()
+            .metadata()
+            .unwrap();
+        for (name, meta) in [("../other", &outside), ("link", &a), ("first", &a)] {
+            assert!(first
+                .delete_siblings(&[("first".as_ref(), &a), (name.as_ref(), meta)])
+                .is_err());
+            assert_eq!(std::fs::read_dir(root.join("sub")).unwrap().count(), 2);
+        }
+        first
+            .delete_siblings(&[("first".as_ref(), &a), ("link".as_ref(), &b)])
+            .unwrap();
+        assert_eq!(std::fs::read_dir(root.join("sub")).unwrap().count(), 0);
+        assert_eq!(std::fs::read(root.join("other")).unwrap(), b"outside");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn explicit_leaf_deletion_preserves_symlink_targets_and_rejects_replacements() {

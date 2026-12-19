@@ -1325,6 +1325,14 @@ impl SharedStorageProvider for RcloneStorage {
         self.stat_inner(key, true).await
     }
 
+    fn deletion_control_slots(&self) -> usize {
+        self.tuning.max_parallel_downloads.clamp(1, 8)
+    }
+
+    fn deletion_concurrency(&self) -> usize {
+        self.tuning.max_parallel_uploads.clamp(1, 4)
+    }
+
     async fn health_check(&self) -> Result<Health> {
         match self.run(vec!["lsd".into(), self.root_remote()]).await {
             Ok(detail) => Ok(Health {

@@ -65,6 +65,8 @@ pub async fn ensure_state_agent(remote: &RemoteExec, target_user: &str) -> AppRe
 }
 
 async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) -> AppResult<()> {
+    crate::services::platform_credentials::validate_desktop_username(target_user)
+        .map_err(AppError::InvalidInput)?;
     // Recheck only after gaining exclusivity. A concurrent caller may already
     // have installed the exact sources while this caller was waiting.
     let health = call_agent_raw_unlocked(remote, "GetHealth", serde_json::json!({}))
@@ -78,12 +80,12 @@ async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) ->
     }) == Some(REQUIRED_AGENT_API_VERSION);
     // Reattach to compatible work before refreshing builds. Never restart a
     // daemon that still owns a capture, transfer, or restore transaction.
-    if compatible && (active || prebuilt_deployment_matches(remote).await?) {
+    if compatible && deployment_matches(remote, target_user, active).await? {
         return Ok(());
     }
     if active {
         return Err(AppError::Provisioning(
-            "Wait for active Shared Storage operations before updating the agent.".into(),
+            "Wait for active Shared Storage operations before changing the desktop account or updating the agent.".into(),
         ));
     }
 
@@ -214,7 +216,29 @@ fn legacy_list_has_active_work(recent: &serde_json::Value) -> bool {
 /// new agents without changing the RPC schema. Refresh the managed workspace
 /// when its architecture-specific build manifest differs from the app bundle
 /// or its ownership/permissions fail the lifecycle installer's trust checks.
-async fn prebuilt_deployment_matches(remote: &RemoteExec) -> AppResult<bool> {
+async fn deployment_matches(
+    remote: &RemoteExec,
+    target_user: &str,
+    active: bool,
+) -> AppResult<bool> {
+    let binding =
+        include_str!("../../../../state-agent/scripts/desktop-binding.sh").replace("\r\n", "\n");
+    let mut probe = format!(
+        "set -eu\n{binding}\nTARGET_USER={}\nNOLAND_STATE_ROOT=/var/lib/noland/state\nNOLAND_RUN_ROOT=/run/noland\nresolve_desktop_binding\ndesktop_binding_matches\n",
+        shell_escape(target_user)
+    );
+    // Reattach to active work even if the local source bundle has changed.
+    if !active {
+        probe.push_str(&prebuilt_deployment_probe()?);
+    }
+    let command = format!("{}bash -c {}", remote.sudo_prefix(), shell_escape(&probe));
+    Ok(ssh_command(remote, command, Duration::from_secs(20))
+        .await?
+        .status_code
+        == 0)
+}
+
+fn prebuilt_deployment_probe() -> AppResult<String> {
     let source = find_state_agent_source_dir()?;
     let fingerprint = state_agent_source_fingerprint(&source)?;
     let mut cases = String::new();
@@ -237,15 +261,7 @@ async fn prebuilt_deployment_matches(remote: &RemoteExec) -> AppResult<bool> {
     } else {
         String::new()
     };
-    let command = format!(
-        "{}sh -c {}",
-        remote.sudo_prefix(),
-        shell_escape(&format!("{TRUSTED_WORKSPACE_PROBE}\ntest \"$(cat /opt/noland/state-agent/.noland-source-fingerprint 2>/dev/null)\" = {}\n{manifest_probe}", shell_escape(&fingerprint)))
-    );
-    Ok(ssh_command(remote, command, Duration::from_secs(20))
-        .await?
-        .status_code
-        == 0)
+    Ok(format!("{TRUSTED_WORKSPACE_PROBE}\ntest \"$(cat /opt/noland/state-agent/.noland-source-fingerprint 2>/dev/null)\" = {}\n{manifest_probe}", shell_escape(&fingerprint)))
 }
 
 /// Content identity, not RPC compatibility or checkout timestamps. Only shipped

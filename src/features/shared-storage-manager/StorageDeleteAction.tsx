@@ -102,9 +102,10 @@ export function StorageDeleteAction({ instanceId, target, selectedPaths, disable
             {preview.samplePaths.length > 0 && <ul className="max-h-40 overflow-auto break-all font-mono text-sm">{preview.samplePaths.map(path => <li key={path}>{path}</li>)}</ul>}
           </>}
         </ModalBody>
-        <div className="flex justify-end gap-3 border-t border-[#3e4270] p-5">
-          {error && !preview && <Button variant="ghost" disabled={cannotPrepare} onClick={prepare}>{translate("common.retry")}</Button>}
+        <footer className="storage-actions">
+          <div className="storage-confirm">
           <Button variant="ghost" disabled={working} onClick={() => { setDialogOpen(false); setPreview(null); setError(null); }}>{translate("generated.7d9eb7acb13e2462")}</Button>
+          {error && !preview && <Button disabled={cannotPrepare} onClick={prepare}>{translate("common.retry")}</Button>}
           {preview && <Button variant="danger" loading={working} loadingText={translate("storage.delete.working")}
             disabled={target === "cloud" && (preview.fullDeletion !== true || ((preview.dependentBundles ?? 0) > 0 && !acknowledgedDependents))}
             onClick={() => void run(async () => {
@@ -113,7 +114,8 @@ export function StorageDeleteAction({ instanceId, target, selectedPaths, disable
               setPreview(null);
               onStarted();
             })}>{translate("storage.delete.confirm")}</Button>}
-        </div>
+          </div>
+        </footer>
       </ModalFrame>, document.body)}
   </>;
 }

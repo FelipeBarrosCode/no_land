@@ -920,6 +920,101 @@ fn every_reconciliation_mode_prunes_native_originals_without_losing_the_elf_anch
 }
 
 #[tokio::test]
+async fn cross_home_workspace_restore_rebinds_controls_and_rolls_back_on_owner_conflict() {
+    let mut f = Fixture::new(false, false);
+    f.migrate_to_workspace();
+    let storage = LocalStorage::new(f.root.join("cloud"));
+    let key = MasterKey::generate();
+    let manifest = f.capture(&storage, &key).await.unwrap();
+    let index = read_pack_index(&storage, &key, &f.app, manifest.bundle_id)
+        .await
+        .unwrap();
+    for conflict in [true, false] {
+        let target = StateAgent::boot(AgentConfig::isolated(
+            f.root.join(format!("target-{conflict}")),
+        ))
+        .unwrap();
+        let identity = f.agent.db.get_app(&f.app).unwrap().unwrap();
+        target.db.upsert_app(&identity).unwrap();
+        let relocate = |p: &Path| {
+            target
+                .config
+                .home
+                .join(p.strip_prefix(&f.agent.config.home).unwrap())
+        };
+        let record = relocate(&f.record);
+        let local = relocate(&f.source.join("hookshot"));
+        let original = fs::read(&f.record).unwrap();
+        write(&record, &original);
+        if conflict {
+            let mut other = AppIdentity::new(AppId::desktop("other"), "Other");
+            other.canonical_executable = Some(local.clone());
+            target.db.upsert_app(&other).unwrap();
+        }
+        let plan = prepare_restore(
+            &storage,
+            &key,
+            &target.config.paths,
+            &f.app,
+            manifest.bundle_id,
+            RestoreMode::CompleteApplication,
+        )
+        .await
+        .unwrap();
+        let roots = target.roots.lock().clone();
+        let result = restore_pipelined(
+            &storage,
+            &key,
+            &plan,
+            &index,
+            &roots,
+            Some(&target.db),
+            None,
+            PipelineOptions::default(),
+            |_| Ok(()),
+        )
+        .await;
+        let app = target.db.get_app(&f.app).unwrap().unwrap();
+        if conflict {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("ownership changed"));
+            assert_eq!(fs::read(&record).unwrap(), original);
+            assert!(!local.exists());
+            assert_eq!(app.canonical_executable, identity.canonical_executable);
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(app.canonical_executable.as_ref(), Some(&local));
+        let binding = validated_runtime_binding(&target, &f.app).unwrap().unwrap();
+        assert_eq!(binding.control_files.len(), 3);
+        for path in binding.control_files {
+            let logical = roots.classify(&path).unwrap();
+            let cached = target
+                .db
+                .get_file_state(
+                    &f.app,
+                    &logical.logical_root.as_token(),
+                    &logical.relative_path,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cached.content_hash,
+                Some(noland_cas::blake3_hex(&fs::read(path).unwrap()))
+            );
+        }
+        assert_eq!(fs::read(&f.record).unwrap(), original);
+        crate::deletion::prepare_local(
+            &target,
+            &json!({"target":"remote_pc","selected_paths":[format!("/apps/{}",f.app)]}),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn native_runtime_migration_reconciles_history_without_reintroducing_old_layout() {
     let mut f = Fixture::new(false, false);
     let storage = LocalStorage::new(f.root.join("cloud"));
@@ -1312,16 +1407,31 @@ async fn exact_runtime_scope_captures_reuses_and_restores_private_data_after_exi
                 b"original-save"
             );
         }
-        assert_eq!(
-            fs::read(destination(&f.record)).unwrap(),
-            fs::read(&f.record).unwrap()
-        );
-        assert_eq!(
-            fs::read(destination(&f.receipt)).unwrap(),
-            fs::read(&f.receipt).unwrap()
-        );
-        // The restored receipt still names the original machine/generation.
-        // This is intentionally NOT a claim of automatic runtime launchability.
+        if workspace {
+            let mut app = f.agent.db.get_app(&f.app).unwrap().unwrap();
+            let executable = destination(&f.source.join("hookshot"));
+            app.canonical_executable = Some(executable.clone());
+            let binding = noland_discovery::runtime_backup_binding(&restored_home, &app)
+                .unwrap()
+                .unwrap();
+            assert!(binding.permits(&destination(&save)));
+            let load = |p: &Path| serde_json::from_slice::<Value>(&fs::read(p).unwrap()).unwrap();
+            let mut registration = load(&f.record);
+            registration["file"] = json!(executable);
+            assert_eq!(load(&destination(&f.record)), registration);
+            let mut receipt = load(&f.receipt);
+            receipt["originalFile"] = json!(executable);
+            receipt["source"] = json!(destination(Path::new(receipt["source"].as_str().unwrap())));
+            assert_eq!(load(&destination(&f.receipt)), receipt);
+        } else {
+            // A split view pins source inode identities, not just paths.
+            for control in [&f.record, &f.receipt] {
+                assert_eq!(
+                    fs::read(destination(control)).unwrap(),
+                    fs::read(control).unwrap()
+                );
+            }
+        }
     }
 }
 

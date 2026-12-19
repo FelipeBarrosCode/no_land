@@ -469,32 +469,25 @@ pub(super) fn read_receipt(
     )?))
 }
 
-pub(super) fn validate_receipt(
+pub(super) fn validate_receipt<'a>(
     agent: &StateAgent,
     operation: Uuid,
     directory: &Path,
-    plan: &PackPlan,
+    planned: impl Iterator<Item = &'a str>,
+    max: u64,
     pack: &BuiltPack,
 ) -> Result<()> {
-    let hashes = plan
-        .chunks
-        .iter()
-        .map(|(hash, _)| hash.as_str())
-        .collect::<BTreeSet<_>>();
-    let stored_hashes = pack
-        .entries
-        .iter()
-        .map(|entry| entry.chunk_hash.as_str())
-        .collect::<BTreeSet<_>>();
+    // Consume one distinct planned hash per entry. Legacy plans may contain
+    // aliases; duplicate receipt entries must still fail even at equal length.
+    let mut hashes = planned.collect::<std::collections::HashSet<_>>();
     if Uuid::parse_str(&pack.pack_id).is_err()
         || pack.path != directory.join(format!("{}.pack", pack.pack_id))
-        || pack.bytes > plan.max
-        || hashes != stored_hashes
+        || pack.bytes > max
         || pack.entries.len() != hashes.len()
         || pack
             .entries
             .iter()
-            .any(|entry| entry.pack_id != pack.pack_id)
+            .any(|entry| entry.pack_id != pack.pack_id || !hashes.remove(entry.chunk_hash.as_str()))
     {
         return Err(StateError::Integrity(
             "pack receipt does not match its captured plan".into(),
@@ -598,7 +591,14 @@ pub(super) async fn pack_and_upload_in_session(
             return Err(cancellation_error());
         }
         if let Some(pack) = read_receipt(&receipt(index), master, &aad(index))? {
-            validate_receipt(agent, operation, &directory, &plan, &pack)?;
+            validate_receipt(
+                agent,
+                operation,
+                &directory,
+                plan.chunks.iter().map(|(hash, _)| hash.as_str()),
+                plan.max,
+                &pack,
+            )?;
             if pack.bytes > upload_bytes {
                 return Err(StateError::Invalid(
                     "pack exceeds transfer byte budget".into(),

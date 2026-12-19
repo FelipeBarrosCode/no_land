@@ -43,21 +43,8 @@ use super::{
     wireguard::{WireGuardProvisionMode, WireGuardProvisionResult, WireGuardService},
 };
 
-use super::mic_receiver::MicReceiverProvisioner;
-
 #[derive(Debug, Clone)]
 pub struct OrchestrationService;
-
-fn microphone_receiver_provisioning_enabled() -> bool {
-    true
-}
-
-async fn provision_microphone_receiver(
-    remote: &RemoteExec,
-    target_user: &str,
-) -> AppResult<String> {
-    MicReceiverProvisioner::install(remote, target_user).await
-}
 
 async fn provision_desktop_runtime(
     app: &AppHandle,
@@ -1600,7 +1587,7 @@ async fn run_orchestration(
             })
             .await?;
         // The mutation guard protects remote WireGuard configuration only. Do not
-        // hold it through microphone setup, post-WireGuard initialization, or
+        // hold it through post-WireGuard initialization or
         // connection-manager evaluation: those flows may legitimately perform a
         // separate managed-tunnel operation, and the UI can expose tunnel setup
         // as soon as the config-ready state is emitted.
@@ -1627,74 +1614,8 @@ async fn run_orchestration(
     // mutations running while a retry or a server switch begins.
     let (_, (wireguard_result, wireguard_step_completed)) =
         join_lanes(display_setup, network_setup).await?;
-    let microphone_provisioning_enabled = microphone_receiver_provisioning_enabled();
-    emit_transition(
-        &app,
-        &context,
-        OrchestrationState::ConfiguringWireGuard,
-        if microphone_provisioning_enabled {
-            "Ensuring remote microphone receiver is installed"
-        } else {
-            "Skipping remote microphone receiver on this client"
-        },
-        Some(format!(
-            "target_user={} remote_bind_ip={}",
-            target_user, wireguard_result.server_ip
-        )),
-        false,
-    )
-    .await;
-
-    match measure(
-        "microphone",
-        provision_microphone_receiver(&remote, &target_user),
-    )
-    .await
-    {
-        Ok(install_output) => {
-            mark_server_step_completed(
-                &context,
-                instance.id,
-                ProvisionStepMarker::MicReceiverInstalled,
-                OrchestrationState::ConfiguringWireGuard,
-                &instance.status,
-                &instance.ssh_host,
-                instance.ssh_port,
-                Some(offer.id),
-            )
-            .await?;
-
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                if microphone_provisioning_enabled {
-                    "Remote microphone receiver ready"
-                } else {
-                    "Remote microphone receiver skipped"
-                },
-                Some(install_output),
-                false,
-            )
-            .await;
-        }
-        Err(error) => {
-            warn!(
-                instance_id = instance.id,
-                %error,
-                "Remote microphone receiver setup failed; continuing core provisioning"
-            );
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                "Remote microphone receiver unavailable; continuing provisioning",
-                Some(format!("Microphone setup can be retried later: {error}")),
-                false,
-            )
-            .await;
-        }
-    }
+    // KVM: provision the receiver only on explicit microphone activation.
+    // MicReceiverProvisioner::install(&remote, &target_user).await?;
     ensure_not_cancelled(&context)?;
 
     provision_desktop_runtime(&app, &context, &remote, &target_user).await;
@@ -2663,74 +2584,8 @@ async fn run_existing_instance_orchestration(
     });
     let (_, (wireguard_result, wireguard_step_completed)) =
         join_lanes(display_setup, network_setup).await?;
-    let microphone_provisioning_enabled = microphone_receiver_provisioning_enabled();
-    emit_transition(
-        &app,
-        &context,
-        OrchestrationState::ConfiguringWireGuard,
-        if microphone_provisioning_enabled {
-            "Ensuring remote microphone receiver is installed"
-        } else {
-            "Skipping remote microphone receiver on this client"
-        },
-        Some(format!(
-            "target_user={} remote_bind_ip={}",
-            target_user, wireguard_result.server_ip
-        )),
-        false,
-    )
-    .await;
-
-    match measure(
-        "microphone",
-        provision_microphone_receiver(&remote, &target_user),
-    )
-    .await
-    {
-        Ok(install_output) => {
-            mark_server_step_completed(
-                &context,
-                instance.id,
-                ProvisionStepMarker::MicReceiverInstalled,
-                OrchestrationState::ConfiguringWireGuard,
-                &instance.status,
-                &instance.ssh_host,
-                instance.ssh_port,
-                offer_id,
-            )
-            .await?;
-
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                if microphone_provisioning_enabled {
-                    "Remote microphone receiver ready"
-                } else {
-                    "Remote microphone receiver skipped"
-                },
-                Some(install_output),
-                false,
-            )
-            .await;
-        }
-        Err(error) => {
-            warn!(
-                instance_id = instance.id,
-                %error,
-                "Remote microphone receiver setup failed; continuing core provisioning"
-            );
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                "Remote microphone receiver unavailable; continuing provisioning",
-                Some(format!("Microphone setup can be retried later: {error}")),
-                false,
-            )
-            .await;
-        }
-    }
+    // KVM: provision the receiver only on explicit microphone activation.
+    // MicReceiverProvisioner::install(&remote, &target_user).await?;
     ensure_not_cancelled(&context)?;
 
     provision_desktop_runtime(&app, &context, &remote, &target_user).await;
@@ -3668,16 +3523,10 @@ fn determine_resume_step(steps: &ProvisionedServerSteps) -> (OrchestrationState,
             OrchestrationState::ConfiguringMoonlight,
             "Resuming: Moonlight configured, need pairing".to_string(),
         )
-    } else if steps.mic_receiver_installed {
-        (
-            OrchestrationState::ConfiguringWireGuard,
-            "Resuming: Remote microphone receiver installed, continuing post-WireGuard setup"
-                .to_string(),
-        )
     } else if steps.wireguard_configured {
         (
             OrchestrationState::ConfiguringWireGuard,
-            "Resuming: WireGuard configured, installing remote microphone receiver".to_string(),
+            "Resuming: WireGuard configured, continuing desktop setup".to_string(),
         )
     } else if steps.low_latency_audio_configured {
         (
@@ -4348,7 +4197,17 @@ mod tests {
                     ..Default::default()
                 },
                 OrchestrationState::ConfiguringWireGuard,
-                "Resuming: WireGuard configured, installing remote microphone receiver",
+                "Resuming: WireGuard configured, continuing desktop setup",
+            ),
+            (
+                "V07-legacy-mic",
+                ProvisionedServerSteps {
+                    wireguard_configured: true,
+                    mic_receiver_installed: true,
+                    ..Default::default()
+                },
+                OrchestrationState::ConfiguringWireGuard,
+                "Resuming: WireGuard configured, continuing desktop setup",
             ),
             (
                 "V08",

@@ -1,5 +1,18 @@
 use super::*;
 use crate::deletion::{binding, ensure_idle, prepare_cloud, prepare_local};
+use noland_rclone_adapter::{TransferTuning, TransferWorkload};
+
+fn deletion_provider(
+    session: &EphemeralRcloneSession,
+    config: &std::path::Path,
+) -> Result<RcloneStorage> {
+    let provider = RcloneStorage::try_from_session(session, config)?;
+    let mut tuning =
+        TransferTuning::automatic(provider.provider_kind(), TransferWorkload::Balanced);
+    tuning.max_parallel_downloads = tuning.max_parallel_downloads.min(8);
+    tuning.max_parallel_uploads = tuning.max_parallel_uploads.min(4);
+    Ok(provider.with_transfer_tuning(tuning).for_deletion())
+}
 
 pub(super) async fn prepare(
     agent: &Arc<StateAgent>,
@@ -18,7 +31,7 @@ pub(super) async fn prepare(
             let master = master_from_params(params, agent)?;
             let (config, _guard) =
                 write_guarded_ephemeral_session(&agent.config.paths.run_root, &session)?;
-            let provider = RcloneStorage::try_from_session(&session, &config)?.for_deletion();
+            let provider = deletion_provider(&session, &config)?;
             if let Some(paths) = params.get("selected_paths").and_then(|v| v.as_array()) {
                 if paths.len() == 1 {
                     if let Some(id) = paths[0]
@@ -114,7 +127,7 @@ pub(super) async fn start(
         let (session, master) = cloud.as_ref().expect("cloud session parsed");
         let (config, _guard) =
             write_guarded_ephemeral_session(&agent.config.paths.run_root, session)?;
-        let provider = RcloneStorage::try_from_session(session, &config)?.for_deletion();
+        let provider = deletion_provider(session, &config)?;
         noland_storage::load_full_deletion(&provider, master, id)
             .await?
             .map(|full| {
@@ -165,13 +178,19 @@ pub(super) async fn start(
         async move {
             let result = async {
                 plan.validate(&target, repository_binding.as_deref())?;
+                let mut operation = task_agent
+                    .db
+                    .get_operation(id)?
+                    .ok_or_else(|| StateError::NotFound(id.to_string()))?;
+                operation.state = "RUNNING".into();
+                operation.updated_at = chrono::Utc::now();
+                task_agent.db.upsert_operation(&operation)?;
                 if let Some((session, master)) = cloud {
                     let (config, _guard) = write_guarded_ephemeral_session(
                         &task_agent.config.paths.run_root,
                         &session,
                     )?;
-                    let provider =
-                        RcloneStorage::try_from_session(&session, &config)?.for_deletion();
+                    let provider = deletion_provider(&session, &config)?;
                     let provider = crate::session_storage::SessionStorage::new(
                         provider,
                         &task_agent,

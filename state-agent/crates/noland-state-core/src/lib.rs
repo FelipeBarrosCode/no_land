@@ -20,6 +20,7 @@ pub mod persistence;
 pub mod policy;
 pub mod process;
 pub mod session;
+pub mod transfer_clock;
 
 pub use catalog::*;
 pub use classify::*;

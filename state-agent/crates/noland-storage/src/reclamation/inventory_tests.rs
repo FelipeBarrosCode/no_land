@@ -396,6 +396,36 @@ async fn convergence_keeps_two_fresh_inventories_and_rejects_authenticated_repla
 }
 
 #[tokio::test]
+async fn receipt_rejects_resealed_manifest_with_unchanged_commit_after_preflight() {
+    let (root, local, master) = fixture();
+    let mut manifest = data_bundle(&root, &local, &master, "receipt-race", None).await;
+    let frozen = crate::compact_json_hash(&manifest).unwrap();
+    let deletion = target(&manifest);
+    manifest.app.display_name.push_str(" changed");
+    let replacement = manifest_rewrite(&master, &manifest);
+    local
+        .put_small_versioned(replacement.bytes, &replacement.key)
+        .await
+        .unwrap();
+    let result = crate::deletion::persist_bundle_deletion_receipt(
+        &local,
+        &master,
+        &deletion,
+        Uuid::new_v4(),
+        &frozen,
+        8 * 1024 * 1024,
+    )
+    .await;
+    assert!(matches!(result, Err(StateError::Conflict(_))));
+    assert!(
+        !crate::bundle_is_deleted(&local, &master, manifest.bundle_id)
+            .await
+            .unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn a_marker_generation_change_during_parallel_reads_fails_closed() {
     let (root, local, master) = fixture();
     let manifest = data_bundle(&root, &local, &master, "marker-race", None).await;

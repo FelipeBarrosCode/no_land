@@ -10,7 +10,7 @@ use noland_crypto::MasterKey;
 use noland_pack::PackStreamDecoder;
 use noland_state_core::{Result, StateError};
 use noland_storage::DownloadStreamConsumer;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 use super::{elapsed_us, AssemblyMessage, PackJob, PipelineIoMetrics};
 
@@ -18,6 +18,7 @@ pub(super) const INPUT_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub(super) struct DecodeStats {
+    pub jobs: std::sync::OnceLock<std::sync::Weak<super::dispatch::Jobs>>,
     decode_us: AtomicU64,
     dispatch_wait_us: AtomicU64,
     input_wait_us: AtomicU64,
@@ -34,14 +35,6 @@ impl DecodeStats {
     }
 }
 
-struct ActiveWorker(Arc<DecodeStats>);
-impl Drop for ActiveWorker {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-type Reply = oneshot::Sender<Result<()>>;
 enum Work {
     Restart,
     Write(Vec<u8>),
@@ -50,11 +43,77 @@ enum Work {
     Test(Box<dyn FnOnce() + Send>),
 }
 
+// One transferable decoder state per admitted stream. An async caller holds
+// the ordering lock while the state moves through a worker and back. Never
+// occupy a worker while waiting for input or an assembly channel credit.
+struct Stream {
+    pending: Option<PackJob>,
+    size: u64,
+    needs_restart: bool,
+    master: MasterKey,
+    decoder: Option<PackStreamDecoder>,
+    idle_since: Instant,
+}
+
+impl Stream {
+    fn step(
+        &mut self,
+        work: Work,
+        offset: usize,
+    ) -> Result<(Option<AssemblyMessage>, Option<(Work, usize)>)> {
+        if self.needs_restart && !matches!(work, Work::Restart) {
+            return Err(cancelled());
+        }
+        match work {
+            Work::Restart => {
+                // Transfer the selected index once. A malformed first index
+                // cannot be retried as an empty one after ownership moves.
+                self.decoder = Some(match self.decoder.take() {
+                    Some(decoder) => decoder.restart(),
+                    None => {
+                        let job = self.pending.take().ok_or_else(cancelled)?;
+                        PackStreamDecoder::new(&job.id, job.entries)?
+                    }
+                });
+                self.needs_restart = false;
+            }
+            Work::Write(bytes) => {
+                let decoder = self.decoder.as_mut().ok_or_else(cancelled)?;
+                let end = bytes
+                    .len()
+                    .min(offset.saturating_add(decoder.next_record_input_limit()));
+                if end <= offset {
+                    return Err(StateError::Integrity("empty decoder step".into()));
+                }
+                let mut message = None;
+                decoder.push_owned(&bytes[offset..end], &self.master, |entry, plain| {
+                    message = Some(AssemblyMessage::Chunk(entry.chunk_hash.clone(), plain));
+                    Ok(())
+                })?;
+                let more = (end < bytes.len()).then_some((Work::Write(bytes), end));
+                return Ok((message, more));
+            }
+            Work::Finish => {
+                let decoder = self.decoder.as_ref().ok_or_else(cancelled)?;
+                decoder.finish()?;
+                if decoder.received_bytes() < self.size {
+                    return Err(StateError::Integrity("streamed pack size mismatch".into()));
+                }
+                return Ok((Some(AssemblyMessage::Flush), None));
+            }
+            #[cfg(test)]
+            Work::Test(work) => work(),
+        }
+        Ok((None, None))
+    }
+}
+
 pub(super) struct StreamConsumer {
-    input: Option<mpsc::Sender<(Instant, Work, Reply)>>,
-    stopped: watch::Sender<bool>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    received: Arc<AtomicU64>,
+    stream: tokio::sync::Mutex<Option<Box<Stream>>>,
+    output: mpsc::Sender<AssemblyMessage>,
+    queue_wait_us: Arc<AtomicU64>,
+    stats: Arc<DecodeStats>,
+    received: AtomicU64,
 }
 
 impl StreamConsumer {
@@ -65,109 +124,89 @@ impl StreamConsumer {
         queue_wait_us: Arc<AtomicU64>,
         stats: Arc<DecodeStats>,
     ) -> Result<Self> {
-        // One input and one response per stream: a download cannot run ahead of
-        // its decoder or accumulate unbounded plaintext outside the assembly queue.
-        let (input, mut receiver) = mpsc::channel::<(Instant, Work, Reply)>(1);
-        let (stopped, mut stop) = watch::channel(false);
-        let received = Arc::new(AtomicU64::new(0));
-        let worker_received = Arc::clone(&received);
-        let master = master.clone();
-        let worker = std::thread::Builder::new().name("restore-decode".into()).spawn(move || {
-            let active = stats.active.fetch_add(1, Ordering::Relaxed) + 1;
-            stats.peak.fetch_max(active, Ordering::Relaxed);
-            let _active = ActiveWorker(Arc::clone(&stats));
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else { return; };
-            runtime.block_on(async move {
-                let mut decoder = None;
-                loop {
-                    let input_started = Instant::now();
-                    let request = tokio::select! {
-                        biased;
-                        _ = stop.changed() => break,
-                        request = receiver.recv() => request,
-                    };
-                    stats.input_wait_us.fetch_add(elapsed_us(input_started), Ordering::Relaxed);
-                    let Some((queued, work, reply)) = request else { break; };
-                    stats.dispatch_wait_us.fetch_add(elapsed_us(queued), Ordering::Relaxed);
-                    let finish = matches!(work, Work::Finish);
-                    let result = async {
-                        match work {
-                            Work::Restart => {
-                                decoder = Some(PackStreamDecoder::new(&job.id, job.entries.clone())?);
-                                worker_received.store(0, Ordering::Relaxed);
-                            }
-                            Work::Write(bytes) => {
-                                let decoder = decoder.as_mut().ok_or_else(|| StateError::Storage("restore decoder was not initialized".into()))?;
-                                let mut bytes = bytes.as_slice();
-                                while !bytes.is_empty() {
-                                    if *stop.borrow() { return Err(cancelled()); }
-                                    let count = bytes.len().min(decoder.next_record_input_limit());
-                                    let mut record = None;
-                                    let started = Instant::now();
-                                    let decoded = decoder.push_owned(&bytes[..count], &master, |entry, plain| {
-                                        record = Some((entry.chunk_hash.clone(), plain));
-                                        Ok(())
-                                    });
-                                    stats.decode_us.fetch_add(elapsed_us(started), Ordering::Relaxed);
-                                    decoded?;
-                                    worker_received.store(decoder.received_bytes(), Ordering::Relaxed);
-                                    bytes = &bytes[count..];
-                                    if let Some((hash, plain)) = record {
-                                        let queued = Instant::now();
-                                        let sent = tokio::select! {
-                                            biased;
-                                            _ = stop.changed() => return Err(cancelled()),
-                                            sent = output.send(AssemblyMessage::Chunk(hash, plain)) => sent,
-                                        };
-                                        queue_wait_us.fetch_add(elapsed_us(queued), Ordering::Relaxed);
-                                        sent.map_err(|_| StateError::Storage("restore assembly stopped".into()))?;
-                                    }
-                                }
-                            }
-                            Work::Finish => {
-                                let decoder = decoder.as_ref().ok_or_else(|| StateError::Storage("restore decoder was not initialized".into()))?;
-                                decoder.finish()?;
-                                if decoder.received_bytes() < job.size {
-                                    return Err(StateError::Integrity("streamed pack size mismatch".into()));
-                                }
-                                tokio::select! {
-                                    biased;
-                                    _ = stop.changed() => return Err(cancelled()),
-                                    sent = output.send(AssemblyMessage::Flush) => {
-                                        sent.map_err(|_| StateError::Storage("restore assembly stopped".into()))?;
-                                    }
-                                }
-                            }
-                            #[cfg(test)]
-                            Work::Test(work) => work(),
-                        }
-                        Ok(())
-                    }.await;
-                    let failed = result.is_err();
-                    let _ = reply.send(result);
-                    if failed || finish { break; }
-                }
-            });
-        })?;
+        // Count admitted decoder contexts, including those awaiting input.
+        let active = stats.active.fetch_add(1, Ordering::Relaxed) + 1;
+        stats.peak.fetch_max(active, Ordering::Relaxed);
         Ok(Self {
-            input: Some(input),
-            stopped,
-            worker: Some(worker),
-            received,
+            stream: tokio::sync::Mutex::new(Some(Box::new(Stream {
+                size: job.size,
+                pending: Some(job),
+                needs_restart: false,
+                master: master.clone(),
+                decoder: None,
+                idle_since: Instant::now(),
+            }))),
+            output,
+            queue_wait_us,
+            stats,
+            received: AtomicU64::new(0),
         })
     }
 
     async fn request(&self, work: Work) -> Result<()> {
-        let (reply, result) = oneshot::channel();
-        self.input
-            .as_ref()
-            .expect("live decode worker")
-            .send((Instant::now(), work, reply))
-            .await
-            .map_err(|_| StateError::Storage("restore decoder stopped".into()))?;
-        result
-            .await
-            .map_err(|_| StateError::Storage("restore decoder stopped".into()))?
+        let jobs = self
+            .stats
+            .jobs
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(cancelled)?;
+        let mut slot = self.stream.lock().await;
+        let mut stream = slot.take().ok_or_else(cancelled)?;
+        self.stats
+            .input_wait_us
+            .fetch_add(elapsed_us(stream.idle_since), Ordering::Relaxed);
+        let finish = matches!(work, Work::Finish);
+        let mut next = Some((work, 0));
+        while let Some((work, offset)) = next.take() {
+            let (reply, receive) = oneshot::channel();
+            let stats = self.stats.clone();
+            let queued = Instant::now();
+            jobs.decode(move || {
+                if reply.is_closed() {
+                    return;
+                }
+                stats
+                    .dispatch_wait_us
+                    .fetch_add(elapsed_us(queued), Ordering::Relaxed);
+                let started = Instant::now();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    stream.step(work, offset)
+                }))
+                .unwrap_or_else(|_| Err(StateError::Storage("restore decoder panicked".into())));
+                stats
+                    .decode_us
+                    .fetch_add(elapsed_us(started), Ordering::Relaxed);
+                let _ = reply.send((stream, result));
+            });
+            let (returned, result) = receive.await.map_err(|_| cancelled())?;
+            stream = returned;
+            let (message, remaining) = match result {
+                Ok(step) => step,
+                Err(error) => {
+                    // The provider may restart a failed attempt on the same
+                    // consumer. Only Restart may create a new cipher stream.
+                    stream.needs_restart = true;
+                    *slot = Some(stream);
+                    return Err(error);
+                }
+            };
+            self.received.store(
+                stream.decoder.as_ref().map_or(0, |d| d.received_bytes()),
+                Ordering::Relaxed,
+            );
+            if let Some(message) = message {
+                let queued = Instant::now();
+                self.output.send(message).await.map_err(|_| cancelled())?;
+                self.queue_wait_us
+                    .fetch_add(elapsed_us(queued), Ordering::Relaxed);
+            }
+            next = remaining;
+        }
+        if !finish {
+            stream.idle_since = Instant::now();
+            *slot = Some(stream);
+        }
+        Ok(())
     }
 
     pub fn received_bytes(&self) -> u64 {
@@ -197,13 +236,7 @@ impl DownloadStreamConsumer for StreamConsumer {
 
 impl Drop for StreamConsumer {
     fn drop(&mut self) {
-        // Cancellation can interrupt a worker blocked on a full assembly queue.
-        // Join before the outer restore guard can roll back destination partials.
-        self.stopped.send_replace(true);
-        self.input.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.stats.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -225,10 +258,49 @@ mod tests {
         }
     }
 
+    fn pool(stats: &DecodeStats, width: usize) -> super::super::verification::VerificationPool {
+        let pool = super::super::verification::VerificationPool::new(width).unwrap();
+        stats.jobs.set(Arc::downgrade(&pool.jobs)).unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn one_lane_decodes_publishes_and_resumes_while_provider_is_idle() {
+        let stats = Arc::new(DecodeStats::default());
+        let pool = pool(&stats, 1);
+        let (output, _receiver) = mpsc::channel(1);
+        let stream =
+            StreamConsumer::new(job(), &MasterKey::generate(), output, Arc::default(), stats)
+                .unwrap();
+        let identify = || async {
+            let (tx, rx) = oneshot::channel();
+            stream
+                .request(Work::Test(Box::new(move || {
+                    tx.send(std::thread::current().id()).unwrap()
+                })))
+                .await
+                .unwrap();
+            rx.await.unwrap()
+        };
+        let id = identify().await;
+        let (tx, rx) = oneshot::channel();
+        let batch = pool.jobs.start(vec![Some(tx)], 1, |tx| {
+            tx.take()
+                .unwrap()
+                .send(std::thread::current().id())
+                .unwrap();
+            Ok(())
+        });
+        assert_eq!(rx.await.unwrap(), id);
+        batch.join().unwrap();
+        assert_eq!(identify().await, id);
+    }
+
     #[tokio::test]
     async fn decode_workers_run_concurrently_without_blocking_the_single_thread_executor() {
         let key = MasterKey::generate();
         let stats = Arc::new(DecodeStats::default());
+        let _pool = pool(&stats, 2);
         let (output, _receiver) = mpsc::channel(1);
         let first = StreamConsumer::new(
             job(),
@@ -306,6 +378,7 @@ mod tests {
     async fn cancellation_joins_a_decoder_blocked_on_a_full_assembly_queue() {
         let (root, key, job, bytes) = encrypted_fixture();
         let stats = Arc::new(DecodeStats::default());
+        let _pool = pool(&stats, 1);
         let (output, mut receiver) = mpsc::channel(1);
         output.send(AssemblyMessage::Flush).await.unwrap();
         let consumer =
@@ -329,11 +402,41 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "isolated decoder setup and retry with a large synthetic index"]
+    async fn decoder_restart_profile() {
+        let (root, key, mut job, _) = encrypted_fixture();
+        let first = job.entries.pop().unwrap();
+        job.entries = (0..16384)
+            .map(|i| {
+                let mut entry = first.clone();
+                entry.offset += 128 * i;
+                entry
+            })
+            .collect();
+        let (output, _rx) = mpsc::channel(1);
+        let stats = Arc::new(DecodeStats::default());
+        let _pool = pool(&stats, 1);
+        let stream = StreamConsumer::new(job, &key, output, Arc::default(), stats).unwrap();
+        let start = Instant::now();
+        stream.restart().await.unwrap();
+        let setup = start.elapsed();
+        for _ in 0..3 {
+            let start = Instant::now();
+            for _ in 0..8 {
+                stream.restart().await.unwrap();
+            }
+            println!("setup={setup:?} eight_restarts={:?}", start.elapsed());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn restart_resets_only_the_cipher_stream_and_authentication_is_still_mandatory() {
         let (root, key, job, bytes) = encrypted_fixture();
         let (output, mut receiver) = mpsc::channel(8);
-        let consumer =
-            StreamConsumer::new(job, &key, output, Arc::default(), Arc::default()).unwrap();
+        let stats = Arc::new(DecodeStats::default());
+        let _pool = pool(&stats, 1);
+        let consumer = StreamConsumer::new(job, &key, output, Arc::default(), stats).unwrap();
         consumer.restart().await.unwrap();
         consumer.write(&bytes).await.unwrap();
         consumer.restart().await.unwrap();
@@ -341,10 +444,25 @@ mod tests {
         let mut tampered = bytes.clone();
         *tampered.last_mut().unwrap() ^= 1;
         assert!(consumer.write(&tampered).await.is_err());
+        assert!(consumer.finish().await.is_err());
+        assert!(consumer.write(&bytes).await.is_err());
+        consumer.restart().await.unwrap();
+        consumer.write(&bytes[..bytes.len() / 2]).await.unwrap();
+        consumer.restart().await.unwrap();
+        consumer.write(&bytes).await.unwrap();
+        consumer.finish().await.unwrap();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(AssemblyMessage::Chunk(_, _))
+        ));
         drop(consumer);
         assert!(matches!(
             receiver.recv().await,
             Some(AssemblyMessage::Chunk(_, _))
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(AssemblyMessage::Flush)
         ));
         assert!(receiver.recv().await.is_none());
         std::fs::remove_dir_all(root).unwrap();

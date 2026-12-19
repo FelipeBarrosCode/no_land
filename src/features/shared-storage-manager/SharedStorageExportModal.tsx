@@ -54,15 +54,20 @@ export function SharedStorageExportModal({
 }: Props) {
   const browse = useStorageBrowse(open, instanceId, "remote_pc");
   const entries = browse.entries;
-  const [loading, setLoading] = useState(false);
+  const [working, setWorking] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [persistAnalytics, setPersistAnalytics] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ "/": true });
   const [pendingAction, setPendingAction] = useState<BlockingActionState | null>(null);
+  const [rescanFailed, setRescanFailed] = useState(false);
+  const loading = working || !!pendingAction;
+  const actionDisabled = busy || loading || rescanFailed || browse.preparingHelper ||
+    browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error;
 
   useEffect(() => {
     setSelectedPaths([]);
     setPersistAnalytics(false);
+    setRescanFailed(false);
   }, [open, instanceId, browse.snapshot?.scope]);
 
   useEffect(() => {
@@ -116,22 +121,34 @@ export function SharedStorageExportModal({
   const roots = childrenMap.get("/") ?? [];
 
   return (
-    <ModalFrame panelClassName="glass-panel pixel-frame max-w-3xl">
-        <div className="shrink-0 flex items-center justify-between border-b-2 border-[#3e4270] px-5 py-4">
+    <ModalFrame labelledBy="storage-upload-title" panelClassName="glass-panel pixel-frame max-w-3xl">
+        <div className="shrink-0 border-b-2 border-[#3e4270] px-5 py-4">
           <div>
-            <h2 className="font-display text-base text-white">{translate("storage.games.upload")}</h2>
+            <h2 id="storage-upload-title" className="font-display text-base text-white">{translate("storage.games.upload")}</h2>
             <p className="text-[1.2rem] text-[#b4c8de]">{translate("storage.backup.select")}</p>
             {syncBeforeUpload && <p className="text-sm text-[#b4c8de]">
               {translateSource("Each selected app is rescanned and synchronized before its encrypted upload.")}
             </p>}
           </div>
-          <Button variant="ghost" onClick={onClose} disabled={busy || loading}>{translate("generated.7d9eb7acb13e2462")}</Button>
         </div>
         <ModalBody className="px-5 py-4">
           <StorageTransferProviderSelect
             disabled={instanceId === null || busy || loading || browse.preparingHelper}
           />
-          <StorageBrowseStatus {...browse} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
+          <StorageBrowseStatus {...browse} disabled={busy || loading} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper}
+            onRescan={!syncBeforeUpload && onRefreshIndexing && instanceId !== null ? async () => {
+              setWorking(true);
+              setRescanFailed(false);
+              try {
+                await onRefreshIndexing(instanceId);
+                browse.reload();
+              } catch {
+                setRescanFailed(true);
+              } finally {
+                setWorking(false);
+              }
+            } : undefined} />
+          {rescanFailed && <p role="alert" className="mb-3 text-red-300">{translate("storage.browse.failed")}</p>}
           <StorageAnalyticsOption checked={persistAnalytics} disabled={busy || loading} onChange={setPersistAnalytics} />
           {loading || (!browse.snapshot && browse.refreshing) ? (
             pendingAction ? <BlockingLoaderOverlay action={pendingAction} inline className="max-w-none p-4" /> : <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.db69feb354d65693")}</p>
@@ -142,48 +159,19 @@ export function SharedStorageExportModal({
           )}
           <p className="mt-4 text-[1.1rem] text-[#9ec0e4]">{translate("storage.backup.completeHelp")}</p>
         </ModalBody>
-        <div className="shrink-0 flex flex-wrap items-end justify-between gap-3 border-t-2 border-[#3e4270] px-5 py-4">
-          <div className="flex items-end gap-4">
-            <p className="pb-2 text-[1.1rem] text-[#9ec0e4]">
+        <footer className="storage-actions">
+          <div className="storage-selection">
+            <p aria-live="polite">
               {translate("generated.bef9d85df8ea13fe")} {selectedPaths.length}
             </p>
-          </div>
-          <div className="flex items-center gap-2">
             {!syncBeforeUpload && <StorageDeleteAction instanceId={instanceId} target="remote_pc" selectedPaths={selectedPaths}
-              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error} onBusyChange={setLoading} onStarted={onClose} />}
-            {(onRefreshIndexing || syncBeforeUpload) && (
-              <Button
-                variant="ghost"
-                disabled={busy || loading || browse.preparingHelper || browse.refreshing}
-                onClick={async () => {
-                  if (instanceId !== null) {
-                    setLoading(true);
-                    setPendingAction({
-                      key: "export-modal.refresh",
-                      label: "Refreshing indexed applications",
-                      detail: "Running the discovery agent on the remote instance.",
-                      mode: "indeterminate",
-                      progress: null,
-                      startedAt: Date.now()
-                    });
-                    try {
-                      if (!syncBeforeUpload) await onRefreshIndexing?.(instanceId);
-                      browse.reload();
-                      setSelectedPaths([]);
-                    } finally {
-                      setLoading(false);
-                      setPendingAction(null);
-                    }
-                  }
-                }}
-              >
-                {translate("generated.f09ae0be0e10c568")}
-              </Button>
-            )}
+              disabled={actionDisabled} onBusyChange={setWorking} onStarted={onClose} />}
+          </div>
+          <div className="storage-confirm">
             <Button variant="ghost" onClick={onClose} disabled={busy || loading}>{translate("generated.19766ed6ccb2f4a3")}</Button>
             <Button
-              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error || selectedPaths.length === 0}
-              loading={busy}
+              disabled={actionDisabled || selectedPaths.length === 0}
+              loading={!!pendingAction}
               loadingText={`${translate("storage.games.upload")}…`}
               onClick={async () => {
                 setPendingAction({
@@ -194,14 +182,17 @@ export function SharedStorageExportModal({
                   progress: null,
                   startedAt: Date.now()
                 });
-                await onConfirmExport(selectedPaths, import.meta.env.DEV && persistAnalytics);
-                setPendingAction(null);
+                try {
+                  await onConfirmExport(selectedPaths, import.meta.env.DEV && persistAnalytics);
+                } finally {
+                  setPendingAction(null);
+                }
               }}
             >
               {translate("storage.games.upload")}
             </Button>
           </div>
-        </div>
+        </footer>
     </ModalFrame>
   );
 }

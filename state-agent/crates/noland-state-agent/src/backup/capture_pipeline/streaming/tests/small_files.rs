@@ -57,6 +57,197 @@ fn start_readers(
     )
 }
 
+#[test]
+fn retained_receipt_requires_exact_distinct_membership() {
+    let (root, agent, master, operation, _, _) = fixture(1, 0);
+    let mut pack = noland_pack::pack_chunks(
+        &root,
+        &master,
+        [b"a", b"b"].map(|b| (noland_cas::blake3_hex(b), b.to_vec())),
+        |_| false,
+    )
+    .unwrap()
+    .remove(0);
+    let a = pack.entries[0].chunk_hash.clone();
+    let b = pack.entries[1].chunk_hash.clone();
+    let validate = |pack: &BuiltPack| {
+        packing::validate_receipt(
+            &agent,
+            operation,
+            &root,
+            [b.as_str(), a.as_str(), b.as_str()].into_iter(),
+            constants::PACK_MAX,
+            pack,
+        )
+    };
+    validate(&pack).unwrap();
+    pack.entries[1].chunk_hash = a.clone();
+    assert!(matches!(validate(&pack), Err(StateError::Integrity(_))));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "isolated retry membership cost including local receipt checks"]
+fn receipt_membership_profile() {
+    let (root, agent, master, operation, _, _) = fixture(1, 0);
+    let mut pack = noland_pack::pack_chunks(
+        &root,
+        &master,
+        [(noland_cas::blake3_hex(b"x"), vec![b'x'])],
+        |_| false,
+    )
+    .unwrap()
+    .remove(0);
+    // Synthetic metadata only: keep the local file checksum cost constant.
+    let template = pack.entries.pop().unwrap();
+    let mut planned = Vec::new();
+    for i in 0u64..16384 {
+        let mut entry = template.clone();
+        entry.chunk_hash = noland_cas::blake3_hex(&i.to_le_bytes());
+        planned.push((
+            entry.chunk_hash.clone(),
+            ChunkSource::File(root.join(format!("capture/{i}"))),
+        ));
+        pack.entries.push(entry);
+    }
+    for _ in 0..5 {
+        let started = Instant::now();
+        {
+            let copy = planned.clone();
+            let hashes = copy
+                .iter()
+                .map(|(hash, _)| hash.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            let stored = pack
+                .entries
+                .iter()
+                .map(|e| e.chunk_hash.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(hashes == stored && hashes.len() == pack.entries.len());
+            assert!(pack
+                .entries
+                .iter()
+                .all(|entry| entry.pack_id == pack.pack_id));
+        }
+        let prior = started.elapsed();
+        let started = Instant::now();
+        packing::validate_receipt(
+            &agent,
+            operation,
+            &root,
+            planned.iter().map(|(hash, _)| hash.as_str()),
+            constants::PACK_MAX,
+            &pack,
+        )
+        .unwrap();
+        println!(
+            "prior_membership={prior:?} current_including_local_checks={:?}",
+            started.elapsed()
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "isolated replay of a complete authenticated capture batch"]
+async fn capture_receipt_profile() {
+    let (root, agent, master, operation, mut prepared, _) = tiny_fixture(BATCH_FILES);
+    let state = Arc::new(prepared.capture.take().unwrap());
+    let mut readers = start_readers(&agent, &master, operation, state.clone(), Arc::default(), 1);
+    let receipt = readers.receiver.recv().await.unwrap().unwrap();
+    assert!(readers.receiver.recv().await.is_none());
+    drop(readers);
+    let lease = receipt.completed_lease.as_ref().unwrap();
+    for _ in 0..5 {
+        let stats = Arc::new(Counters::default());
+        let started = Instant::now();
+        for _ in 0..32 {
+            let mut prefix = HashMap::new();
+            let mut completed = HashSet::new();
+            validate_capture_receipt(
+                &receipt,
+                state.ranges[0],
+                &state,
+                lease,
+                &mut completed,
+                &mut prefix,
+                &stats,
+            )
+            .unwrap();
+            assert!(prefix.is_empty());
+            assert_eq!(completed.len(), BATCH_FILES);
+        }
+        let validation = started.elapsed();
+        let started = Instant::now();
+        let mut readers =
+            start_readers(&agent, &master, operation, state.clone(), stats.clone(), 1);
+        let replayed = readers.receiver.recv().await.unwrap().unwrap();
+        assert!(readers.receiver.recv().await.is_none());
+        drop(readers);
+        assert_eq!(replayed.files.len(), BATCH_FILES);
+        assert_eq!(stats.source_opens.load(Ordering::Relaxed), 0);
+        println!(
+            "validation32={validation:?} authenticated_replay={:?}",
+            started.elapsed()
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn mixed_receipt_retains_only_unfinished_files_and_checks_prior_chunks() {
+    let (root, agent, master, operation, mut prepared, _) = tiny_fixture(3);
+    let state = Arc::new(prepared.capture.take().unwrap());
+    let stats = Arc::new(Counters::default());
+    let mut readers = start_readers(&agent, &master, operation, state.clone(), stats.clone(), 1);
+    let mut first = readers.receiver.recv().await.unwrap().unwrap();
+    assert!(readers.receiver.recv().await.is_none());
+    drop(readers);
+    let lease = first.completed_lease.take().unwrap();
+    first.done = false;
+    let last = Receipt {
+        files: first.files.split_off(2),
+        chunks: vec![],
+        completed_lease: None,
+        done: true,
+    };
+    for corrupt in [false, true] {
+        let mut prefix = HashMap::new();
+        let mut completed = HashSet::new();
+        validate_capture_receipt(
+            &first,
+            state.ranges[0],
+            &state,
+            &lease,
+            &mut completed,
+            &mut prefix,
+            &stats,
+        )
+        .unwrap();
+        assert_eq!(prefix.len(), 1);
+        if corrupt {
+            prefix.get_mut(&2).unwrap()[0].hash.clear();
+        }
+        let result = validate_capture_receipt(
+            &last,
+            state.ranges[0],
+            &state,
+            &lease,
+            &mut completed,
+            &mut prefix,
+            &stats,
+        );
+        if corrupt {
+            assert!(matches!(result, Err(StateError::Integrity(_))));
+        } else {
+            result.unwrap();
+            assert!(prefix.is_empty());
+            assert_eq!(completed.len(), 3);
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn tiny_range_batches_durable_turns_and_replays_without_reopening_completed_sources() {
     let (root, agent, master, operation, mut prepared, mut provider) = tiny_fixture(BATCH_FILES);
@@ -451,13 +642,8 @@ async fn admission_bounds_do_not_restat_legacy_sources_but_missing_inputs_still_
         Arc::new(Counters::default()),
         Arc::new(AtomicBool::new(false)),
     );
-    assert!(workers
-        .sender
-        .as_ref()
-        .unwrap()
-        .try_send(queued.plan)
-        .is_ok());
-    let result = tokio::time::timeout(Duration::from_secs(120), workers.receiver.recv())
+    assert!(workers.queue.submit(queued.plan).is_ok());
+    let result = tokio::time::timeout(Duration::from_secs(120), workers.sealed.recv())
         .await
         .expect("missing source did not fail")
         .unwrap();

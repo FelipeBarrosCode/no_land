@@ -269,7 +269,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
 
       {profiles.length > 1 && (
         <Card className="p-6">
-          <div className="mb-4 flex items-center justify-between gap-3">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-lg font-display text-neon-cyan">{translateSource("Connected providers")}</h3>
             <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy || selectedProvider !== null}>
               {translateSource("Add provider")}
@@ -278,10 +278,10 @@ All data is encrypted before upload and can only be decrypted with your reposito
           <p className="mb-4 text-sm text-gray-400">
             {translateSource("Choose an upload destination or download source for each transfer. Adding a provider keeps your existing connections.")}
           </p>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,21rem),1fr))] gap-3">
             {profiles.map(profile => (
-              <div key={profile.id} className="rounded border border-[#3f476c] bg-[#0b0f23]/60 p-4">
-                <p className="text-sm font-medium text-gray-100">{profile.displayName}</p>
+              <div key={profile.id} className="flex min-w-0 flex-col rounded border border-[#3f476c] bg-[#0b0f23]/60 p-4">
+                <p className="break-words text-sm font-medium text-gray-100">{profile.displayName}</p>
                 <p className="text-xs text-gray-400">{profile.providerLabel}
                   {profile.id.startsWith("token-") && <> · {translateSource("Imported key")}</>}
                 </p>
@@ -289,12 +289,12 @@ All data is encrypted before upload and can only be decrypted with your reposito
                 <p className={profile.destinationReady ? "mt-2 text-xs text-green-400" : "mt-2 text-xs text-amber-300"}>
                   {profile.destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
                 </p>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <Button variant="secondary" onClick={() => handleDestinationAction(profile)} disabled={busy || selectedProvider !== null}>
+                <div className="mt-auto grid grid-cols-2 gap-3 pt-4">
+                  <Button className="col-span-2" variant="secondary" onClick={() => handleDestinationAction(profile)} disabled={busy || selectedProvider !== null}>
                     {profile.destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
                   </Button>
                   {profile.active ? (
-                    <span className="text-xs uppercase tracking-wide text-neon-lime">{translateSource("Default provider")}</span>
+                    <span className="self-center text-center text-xs uppercase tracking-wide text-neon-lime">{translateSource("Default provider")}</span>
                   ) : (
                     <Button variant="secondary" onClick={() => onSetActiveProfile(profile.id)} disabled={busy || selectedProvider !== null}>
                       {translateSource("Set as default")}
@@ -378,7 +378,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
           {!destinationReady && <p className="mb-3 text-sm text-gray-300">
             {translateSource("Create or verify the destination before starting a backup. Google Drive verification checks the configured folder and repository subfolders directly.")}
           </p>}
-          <div className="flex gap-2 flex-wrap">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3">
             <Button variant="primary" onClick={() => setShowProviderPicker(true)} disabled={busy}>
               {translateSource("Add provider")}
             </Button>
@@ -387,17 +387,15 @@ All data is encrypted before upload and can only be decrypted with your reposito
                 {translateSource("Set as default")}
               </Button>
             )}
-            <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(connectedProfile.id)} disabled={busy}>
-              {translate("generated.acfc5be785a9bb3d")}
-            </Button>
             <Button
               variant="secondary"
               onClick={() => handleDestinationAction(connectedProfile)}
               disabled={busy}
-              loading={busy}
-              loadingText={translate("generated.6c02a28421f8ad91")}
             >
               {destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
+            </Button>
+            <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(connectedProfile.id)} disabled={busy}>
+              {translate("generated.acfc5be785a9bb3d")}
             </Button>
           </div>
         </Card>

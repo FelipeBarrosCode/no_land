@@ -19,8 +19,9 @@ pub use adaptive::AdaptiveConcurrency;
 pub use commit::{
     commit_bundle, commit_bundle_with_index, commit_bundle_with_index_for_operation,
     commit_bundle_with_pack_index_for_operation, commit_checkpoint, commit_seal, load_catalog,
-    read_committed_manifest, read_pack_index, read_pack_index_for_operation,
-    update_catalog_with_bundle, upload_packs_for_operation, CatalogStore, PackUploadSession,
+    read_committed_manifest, read_committed_manifest_exact, read_pack_index,
+    read_pack_index_for_operation, update_catalog_with_bundle, upload_packs_for_operation,
+    CatalogStore, PackUploadSession,
 };
 pub use deletion::{bundle_is_deleted, delete_bundle, BundleDeletion};
 pub use fetch::{MetadataReadMetrics, MAX_SMALL_READ_BYTES};
@@ -299,6 +300,11 @@ pub trait SharedStorageProvider: Send + Sync {
     }
     fn deletion_concurrency(&self) -> usize {
         4
+    }
+    /// Total control requests including read-only probes. Providers must
+    /// explicitly opt into extra read headroom beyond their deletion slots.
+    fn deletion_control_slots(&self) -> usize {
+        self.deletion_concurrency()
     }
     async fn remove_empty_bundle(
         &self,

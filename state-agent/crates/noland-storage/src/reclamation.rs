@@ -85,14 +85,19 @@ impl FullDeletionPlan {
         for id in self.packs.keys() {
             canonical_pack(id)?;
         }
+        let roots: BTreeSet<_> = self
+            .targets
+            .iter()
+            .map(|t| bundle_dir(&t.deletion.app_id, t.deletion.bundle_id))
+            .collect();
         for key in self.metadata.keys() {
             crate::deletion::validate_deletable_key(&RemoteKey::new(key))?;
-            if !self.targets.iter().any(|t| {
-                key.starts_with(&format!(
-                    "{}/",
-                    bundle_dir(&t.deletion.app_id, t.deletion.bundle_id)
-                ))
-            }) {
+            // Exact component boundary, including nested bundle metadata.
+            if !key
+                .match_indices('/')
+                .nth(2)
+                .is_some_and(|(end, _)| roots.contains(&key[..end]))
+            {
                 return Err(StateError::UnsafePath(
                     "deletion metadata is outside confirmed bundles".into(),
                 ));
@@ -223,8 +228,18 @@ async fn inventory_for(
             ));
         }
     }
+    let mut catalog_commits = HashMap::new();
     for app in &catalog.apps {
         for bundle in &app.bundles {
+            let identity = (&app.app_id, bundle.commit_id);
+            if catalog_commits
+                .insert(bundle.bundle_id, identity)
+                .is_some_and(|old| old != identity)
+            {
+                return Err(StateError::Integrity(
+                    "ambiguous catalog bundle identity".into(),
+                ));
+            }
             if !sizes.contains_key(&format!(
                 "{}/COMMITTED",
                 bundle_dir(&app.app_id, bundle.bundle_id)
@@ -270,6 +285,7 @@ async fn inventory_for(
         "Deletion inventory"
     );
     let checking = std::time::Instant::now();
+    let key = derive_keys(master);
     while !candidates.is_empty() {
         let small = candidates
             .iter()
@@ -338,7 +354,6 @@ async fn inventory_for(
             if output.len() == LIMIT_BUNDLES {
                 return Err(StateError::Storage("too many committed bundles".into()));
             }
-            let key = derive_keys(master);
             let manifest: BundleManifest = open_metadata(&key.manifest, b"manifest", raw)?;
             let index = index
                 .map(|raw| {
@@ -354,12 +369,9 @@ async fn inventory_for(
                     "committed manifest identity differs from storage path".into(),
                 ));
             }
-            if catalog
-                .apps
-                .iter()
-                .filter(|app| app.app_id == manifest.app.app_id)
-                .flat_map(|app| &app.bundles)
-                .any(|bundle| bundle.bundle_id == id && bundle.commit_id != manifest.commit_id)
+            if catalog_commits
+                .get(&id)
+                .is_some_and(|&identity| identity != (&manifest.app.app_id, manifest.commit_id))
             {
                 return Err(StateError::Integrity(
                     "catalog/manifest identity mismatch".into(),
@@ -388,8 +400,10 @@ async fn inventory_for(
             }
             let mut packs = BTreeSet::new();
             for item in &index {
-                canonical_pack(&item.pack_id)?;
-                packs.insert(item.pack_id.clone());
+                if !packs.contains(&item.pack_id) {
+                    canonical_pack(&item.pack_id)?;
+                    packs.insert(item.pack_id.clone());
+                }
             }
             if packs.len() > LIMIT_PACKS {
                 return Err(StateError::Storage(
@@ -579,14 +593,32 @@ async fn selected_pack_sizes(
         .await?;
         return Ok(sizes);
     }
-    let prefixes = if packs.len() <= parallel {
-        packs
-            .iter()
-            .map(|id| format!("packs/{}", &id[..2]))
-            .collect()
-    } else {
-        BTreeSet::from(["packs".to_owned()])
-    };
+    sizes = listed_pack_sizes(provider, &packs, parallel).await?;
+    if sizes.len() != packs.len() {
+        return Err(StateError::Integrity(
+            "referenced pack is missing before deletion preview".into(),
+        ));
+    }
+    Ok(sizes)
+}
+
+/// Keep only selected sizes, not a second repository-wide hash table.
+/// A small number of distinct shards fits in a single read window.
+async fn listed_pack_sizes(
+    provider: &dyn SharedStorageProvider,
+    packs: &BTreeSet<String>,
+    parallel: usize,
+) -> Result<BTreeMap<String, u64>> {
+    let mut sizes = BTreeMap::new();
+    let mut prefixes = BTreeSet::new();
+    for id in packs {
+        canonical_pack(id)?;
+        prefixes.insert(format!("packs/{}", &id[..2]));
+        if prefixes.len() > parallel {
+            prefixes = BTreeSet::from(["packs".to_owned()]);
+            break;
+        }
+    }
     let mut count = 0usize;
     bounded(
         prefixes,
@@ -620,11 +652,6 @@ async fn selected_pack_sizes(
         },
     )
     .await?;
-    if sizes.len() != packs.len() {
-        return Err(StateError::Integrity(
-            "referenced pack is missing before deletion preview".into(),
-        ));
-    }
     Ok(sizes)
 }
 
@@ -707,6 +734,26 @@ async fn build_plan(
     Ok(plan)
 }
 
+// inventory_for sorts and rejects duplicate IDs before exposing the snapshot.
+fn find_bundle(items: &[InventoryBundle], id: Uuid) -> Option<&InventoryBundle> {
+    items
+        .binary_search_by_key(&id, |b| b.target.deletion.bundle_id)
+        .ok()
+        .map(|i| &items[i])
+}
+
+async fn preview_inventory(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+) -> Result<Vec<InventoryBundle>> {
+    let (support, items) = tokio::join!(
+        provider.check_full_deletion_support(),
+        inventory(provider, master)
+    );
+    support?;
+    items
+}
+
 pub async fn prepare_full_deletion(
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
@@ -717,11 +764,10 @@ pub async fn prepare_full_deletion(
     if requested.is_empty() {
         return Err(StateError::Invalid("select at least one backup".into()));
     }
-    provider.check_full_deletion_support().await?;
-    let items = inventory(provider, master).await?;
+    let items = preview_inventory(provider, master).await?;
     let mut selected = BTreeSet::new();
     for deletion in requested {
-        if !items.iter().any(|b| b.target.deletion == *deletion) {
+        if find_bundle(&items, deletion.bundle_id).is_none_or(|b| b.target.deletion != *deletion) {
             return Err(StateError::Conflict(
                 "selected backup changed; preview again".into(),
             ));
@@ -746,13 +792,10 @@ pub async fn prepare_full_deletion_selected(
             "select 1–10000 explicit backups".into(),
         ));
     }
-    provider.check_full_deletion_support().await?;
-    let items = inventory(provider, master).await?;
+    let items = preview_inventory(provider, master).await?;
     let mut selected = BTreeSet::new();
     for (app, id) in requested {
-        if !items.iter().any(|bundle| {
-            &bundle.target.deletion.app_id == app && bundle.target.deletion.bundle_id == *id
-        }) {
+        if find_bundle(&items, *id).is_none_or(|b| &b.target.deletion.app_id != app) {
             return Err(StateError::NotFound(
                 "selected backup is not in the authenticated inventory".into(),
             ));
@@ -776,8 +819,7 @@ pub async fn prepare_application_deletion(
             "select at least one cloud application".into(),
         ));
     }
-    provider.check_full_deletion_support().await?;
-    let items = inventory(provider, master).await?;
+    let items = preview_inventory(provider, master).await?;
     let mut selected = BTreeSet::new();
     let mut found = BTreeSet::new();
     for bundle in &items {
@@ -1063,10 +1105,7 @@ pub async fn converge_application_observed(
             if !ancestors.insert(id) {
                 return Err(StateError::Integrity("bundle parent cycle".into()));
             }
-            parent = items
-                .iter()
-                .find(|b| b.target.deletion.bundle_id == id)
-                .and_then(|b| b.parent);
+            parent = find_bundle(&items, id).and_then(|b| b.parent);
         }
         if !selected.is_subset(&ancestors) {
             return Err(StateError::Conflict("replacement committed, but divergent app backups require explicit resolution before convergence".into()));

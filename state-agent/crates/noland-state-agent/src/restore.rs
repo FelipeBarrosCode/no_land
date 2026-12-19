@@ -319,10 +319,15 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                 let roots = prepare_with_library(agent, &plan.manifest, library_choice.as_deref())?;
                 let local_plan = plan.clone().with_prerequisites(steam_restore_prerequisites(&plan.manifest, &roots, mode));
                 let manifest_app = &plan.manifest.app;
+                // A retry must not replace an already localized registration
+                // with the source machine's path before rollback is possible.
+                let preserve_runtime = manifest_app.canonical_executable.as_ref()
+                    .is_some_and(|path| !path.starts_with(&agent.config.home))
+                    && agent.db.runtime_binding_required(&manifest_app.app_id)?;
                 agent.db.upsert_app(&AppIdentity {
                     app_id: manifest_app.app_id.clone(),
                     display_name: manifest_app.display_name.clone(),
-                    canonical_executable: manifest_app.canonical_executable.clone(),
+                    canonical_executable: if preserve_runtime { None } else { manifest_app.canonical_executable.clone() },
                     desktop_entry_id: manifest_app.desktop_entry_id.clone(),
                     steam_app_id: manifest_app.steam_app_id,
                     launcher: manifest_app.launcher,
@@ -420,6 +425,7 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                 progress.detail_json["complete_reused_files"] =
                     serde_json::json!(report.restore.reused_entries);
                 if reports_launch_ready {
+                    progress.detail_json["ready_to_launch_reached"] = serde_json::json!(true);
                     progress.detail_json["milestones"] =
                         serde_json::json!(["READY_TO_LAUNCH"]);
                 }

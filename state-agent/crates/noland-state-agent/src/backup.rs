@@ -1226,33 +1226,23 @@ async fn run_backup_inner(
         cache_policy == RegenerableCachePolicy::Exclude && is_regenerable_game_cache(path)
     };
     let mut excluded_caches = BTreeMap::<(String, String), u64>::new();
-    inherited_files.retain(|key, file| {
-        if manifest_source_path(file, &roots)
-            .as_deref()
-            .is_some_and(&omit_runtime)
-        {
-            return false;
-        }
-        if manifest_source_path(file, &roots)
-            .as_deref()
-            .is_some_and(&omit_cache)
-        {
-            excluded_caches.insert(key.clone(), file.size);
-            false
-        } else {
-            true
-        }
-    });
-    if let Some(scope) = strict_steam_scope.as_ref() {
-        let previous = std::mem::take(&mut inherited_files);
-        for (key, file) in previous {
-            let in_scope = manifest_source_path(&file, &roots)
-                .as_deref()
-                .is_some_and(|path| scope.contains(path));
-            if in_scope {
-                inherited_files.insert(key, file);
-            }
-        }
+    if runtime_scope.is_some()
+        || cache_policy == RegenerableCachePolicy::Exclude
+        || strict_steam_scope.is_some()
+    {
+        filter_inherited(
+            &mut inherited_files,
+            &roots,
+            &mut excluded_caches,
+            |_, _| true,
+            &omit_runtime,
+            &omit_cache,
+            |path| {
+                strict_steam_scope
+                    .as_ref()
+                    .is_none_or(|scope| path.is_some_and(|path| scope.contains(path)))
+            },
+        );
     }
     let omit_tombstone = |path: &Path| {
         omit_runtime(path)
@@ -1365,10 +1355,11 @@ async fn run_backup_inner(
             );
             continue;
         }
-        let inherited = inherited_files.remove(&(
+        let key = (
             logical.logical_root.as_token(),
             logical.relative_path.clone(),
-        ));
+        );
+        let inherited = inherited_files.remove(&key);
         let old_classification = (association.persistence_class, association.semantic_role);
         let decision = classification.classify_and_decide(&record, &mut association, mode)?;
         if old_classification != (association.persistence_class, association.semantic_role) {
@@ -1474,10 +1465,7 @@ async fn run_backup_inner(
         let mount_id = Some(metadata.dev());
         #[cfg(not(unix))]
         let mount_id = None;
-        let indexed = indexed_states.remove(&(
-            logical.logical_root.as_token(),
-            logical.relative_path.clone(),
-        ));
+        let indexed = indexed_states.remove(&key);
         if can_reuse_identity
             && !dirty_path_ids.contains(&record.path_id)
             && !mutated_paths.contains(canonical.as_str())
@@ -1768,7 +1756,8 @@ async fn run_backup_inner(
             jobs,
             atomic_cleanup.as_ref().map(|v| v.0.clone()),
             preparation_budget,
-        )?;
+        )?
+        .automatic();
         // Job identities now include the exact registry/receipt bytes' file
         // generations. Do not freeze new controls with an older selected scope.
         verify_runtime_scope(agent, app_id, &runtime_scope)?;
@@ -2240,19 +2229,23 @@ async fn finish_prepared_backup(
         COMMITTED_MARKER
     ));
     let already_committed = if resumed && provider.stat(&committed_key).await?.is_some() {
-        let existing =
-            read_committed_manifest(provider, master, app_id, manifest.bundle_id).await?;
+        let existing = noland_storage::read_committed_manifest_exact(
+            provider,
+            master,
+            app_id,
+            manifest.bundle_id,
+            manifest.commit_id,
+        )
+        .await?;
         let existing_index = read_pack_index(provider, master, app_id, manifest.bundle_id).await?;
-        if noland_storage::compact_json_hash(&existing)?
-            != noland_storage::compact_json_hash(&manifest)?
-            || noland_storage::compact_json_hash(&existing_index)?
-                != noland_storage::compact_json_hash(&pack_index)?
-        {
+        let hash = noland_storage::compact_json_hash(&manifest)?;
+        // Both indexes are decoded; compare every field in order without
+        // serializing two complete documents solely to test equality.
+        if existing_index != pack_index || noland_storage::compact_json_hash(&existing)? != hash {
             return Err(StateError::Integrity(
                 "committed revision differs from retry checkpoint".into(),
             ));
         }
-        let hash = noland_storage::compact_json_hash(&manifest)?;
         agent.db.record_commit(
             manifest.commit_id,
             app_id,
@@ -2324,23 +2317,23 @@ async fn finish_prepared_backup(
     metrics.commit_duration_ms = elapsed_ms(commit_started);
 
     let report = finalization::Step::begin(agent, provider, op_id, finalization::Stage::Index);
-    let chunk_rows = new_pack_entries
-        .iter()
-        .map(|entry| {
+    drop(pack_index);
+    agent
+        .db
+        .remember_chunk_rows(new_pack_entries.iter().map(|entry| {
             (
-                entry.chunk_hash.clone(),
-                Some(entry.pack_id.clone()),
+                entry.chunk_hash.as_str(),
+                Some(entry.pack_id.as_str()),
                 u64::from(entry.plaintext_len),
             )
-        })
-        .collect::<Vec<_>>();
-    agent.db.remember_chunks_bulk(&chunk_rows)?;
+        }))?;
     remember_remote_pack_index(
         agent,
         provider.storage_identity(),
         master,
         &new_pack_entries,
     )?;
+    drop(new_pack_entries);
     agent.db.upsert_local_cas_entries(
         &cas_observations
             .into_iter()
@@ -2353,6 +2346,7 @@ async fn finish_prepared_backup(
         }
     }
     agent.db.upsert_file_states(&trusted_states)?;
+    drop(trusted_states);
     finish_backup_evidence(agent, app_id, &pending_mutations, captured_generation)?;
     if resumed {
         agent.db.mark_dirty(app_id, None, true)?;
@@ -2798,6 +2792,31 @@ fn cache_parent(
     Ok(())
 }
 
+// Resolve once per inherited key. Selection precedes cache accounting;
+// strict scope comes last and may reject even an unresolved destination.
+fn filter_inherited(
+    files: &mut BTreeMap<(String, String), ManifestFile>,
+    roots: &LogicalRootMap,
+    excluded: &mut BTreeMap<(String, String), u64>,
+    selected: impl Fn(&(String, String), Option<&Path>) -> bool,
+    omit_runtime: impl Fn(&Path) -> bool,
+    omit_cache: impl Fn(&Path) -> bool,
+    in_scope: impl Fn(Option<&Path>) -> bool,
+) {
+    files.retain(|key, file| {
+        let source = manifest_source_path(file, roots);
+        let path = source.as_deref();
+        if !selected(key, path) || path.is_some_and(&omit_runtime) {
+            return false;
+        }
+        if path.is_some_and(&omit_cache) {
+            excluded.insert(key.clone(), file.size);
+            return false;
+        }
+        in_scope(path)
+    });
+}
+
 fn manifest_source_path(file: &ManifestFile, roots: &LogicalRootMap) -> Option<PathBuf> {
     // A restored parent can carry another PC's absolute path hint. Its logical
     // location, resolved on this instance, governs scope and inherited identity.
@@ -2845,15 +2864,18 @@ fn normalize_mapped_parent(
                 .ok_or_else(|| StateError::UnsafePath("non-UTF-8 parent destination".into()))?
                 .into(),
         );
-        if let Some(previous) = normalized.get(&destination) {
-            if serde_json::to_value(previous)? != serde_json::to_value(&file)? {
-                return Err(StateError::Integrity(format!(
-                    "conflicting parent files resolve to {}",
-                    destination.display()
-                )));
+        match normalized.entry(destination) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(file);
             }
-        } else {
-            normalized.insert(destination, file);
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                if serde_json::to_value(slot.get())? != serde_json::to_value(&file)? {
+                    return Err(StateError::Integrity(format!(
+                        "conflicting parent files resolve to {}",
+                        slot.key().display()
+                    )));
+                }
+            }
         }
     }
     unresolved.extend(normalized.into_values());
@@ -4155,6 +4177,75 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated incremental parent inventory, no provider or database"]
+    fn inherited_inventory_profile() {
+        let home = test_root("inventory-profile");
+        let roots = LogicalRootMap::from_home(&home);
+        let strict_steam_scope = Some(home.join("game"));
+        let omit_runtime = |path: &Path| path.ends_with("retired");
+        let omit_cache = |path: &Path| path.ends_with("cache");
+        let files = (0..16384)
+            .map(|i| ManifestFile {
+                logical_root: LogicalRoot::Home.as_token(),
+                relative_path: format!(
+                    "{}/{i:06}/{}",
+                    if i % 4 == 0 { "outside" } else { "game" },
+                    match i % 16 {
+                        1 => "cache",
+                        2 => "retired",
+                        _ => "save",
+                    }
+                ),
+                source_path_hint: None,
+                file_type: "file".into(),
+                size: 42,
+                file_hash: "fixture".into(),
+                chunks: vec![],
+                mode: None,
+                mtime_ns: None,
+                uid: None,
+                gid: None,
+                symlink_target: None,
+                persistence_class: PersistenceClass::PersistentState,
+                semantic_role: SemanticRole::UserState,
+                association_confidence: 1.0,
+                shared_app_ids: vec![],
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..5 {
+            let input = files.clone();
+            let start = Instant::now();
+            let mut inherited_files = normalize_parent_files(input, &roots)
+                .unwrap()
+                .into_iter()
+                .map(|f| ((f.logical_root.clone(), f.relative_path.clone()), f))
+                .collect::<BTreeMap<_, _>>();
+            let filter_start = Instant::now();
+            let mut excluded_caches = BTreeMap::new();
+            filter_inherited(
+                &mut inherited_files,
+                &roots,
+                &mut excluded_caches,
+                |_, _| true,
+                &omit_runtime,
+                &omit_cache,
+                |path| {
+                    strict_steam_scope
+                        .as_ref()
+                        .is_none_or(|scope| path.is_some_and(|path| path.starts_with(scope)))
+                },
+            );
+            println!(
+                "inventory_us={} filter_us={}",
+                start.elapsed().as_micros(),
+                filter_start.elapsed().as_micros()
+            );
+            assert_eq!(inherited_files.len(), 10240);
+            assert_eq!(excluded_caches.len(), 1024);
+        }
+    }
+
+    #[test]
     fn pack_planning_preserves_input_file_chunk_order() {
         let root = test_root("pack-order");
         std::fs::create_dir_all(&root).unwrap();
@@ -4721,6 +4812,27 @@ mod tests {
                 .join(bundle_dir(&app_id, prepared.manifest.bundle_id))
                 .join("manifest.enc");
             let previous_ciphertext = std::fs::read(&manifest_path).ok();
+            if !fail_pack {
+                // A different publication's marker must not authorize catalog
+                // repair, even with the right manifest and index on disk.
+                let marker = manifest_path.with_file_name(COMMITTED_MARKER);
+                let original = std::fs::read(&marker).unwrap();
+                std::fs::write(&marker, Uuid::new_v4().to_string()).unwrap();
+                let error = run_backup(
+                    &agent,
+                    &app_id,
+                    BackupMode::PersonalState,
+                    BackupPerformanceMode::Balanced,
+                    &storage,
+                    &master,
+                    Some(operation),
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(error, StateError::Integrity(_)), "{error}");
+                assert!(prepared_backup_path(&agent, operation).exists());
+                std::fs::write(marker, original).unwrap();
+            }
             let resumed = run_backup(
                 &agent,
                 &app_id,

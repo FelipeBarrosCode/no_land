@@ -581,7 +581,7 @@ export function SettingsScreen({
           onChange={(event) => setPlatformPassword(event.target.value)}
         />
       </div>
-      <div className="mt-3">
+      <div className="mt-3 flex justify-end">
         <Button
           disabled={
             busy ||
@@ -623,7 +623,7 @@ export function SettingsScreen({
             onChange={(event) => setSshPassword(event.target.value)}
           />
         </div>
-        <div className="mt-3">
+        <div className="mt-3 flex justify-end">
           <Button
             disabled={
               busy || !sshUsername.trim() || sshPassword.trim().length < 4
@@ -661,7 +661,21 @@ export function SettingsScreen({
             placeholder={translate("generated.33d9856abb59955f")}
           />
         </div>
-        <div className="mt-3 flex flex-wrap gap-3">
+        <div className="mt-3 flex flex-wrap justify-end gap-3">
+          <Button
+            variant="secondary"
+            disabled={busy}
+            onClick={() => void openExternalUrl("https://dev.twitch.tv/console/apps")}
+          >
+            {translate("generated.b323fecaa6164d1f")}
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={busy}
+            onClick={() => onSaveIgdbCredentials({ twitchClientId: "", twitchClientSecret: "" })}
+          >
+            {translate("generated.83b12c2216efb4fd")}
+          </Button>
           <Button
             disabled={
               busy ||
@@ -676,25 +690,6 @@ export function SettingsScreen({
             }
           >
             {translate("generated.d8eeb242249ba7ea")}
-          </Button>
-          <Button
-            variant="ghost"
-            disabled={busy}
-            onClick={() =>
-              onSaveIgdbCredentials({
-                twitchClientId: "",
-                twitchClientSecret: "",
-              })
-            }
-          >
-            {translate("generated.83b12c2216efb4fd")}
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={busy}
-            onClick={() => void openExternalUrl("https://dev.twitch.tv/console/apps")}
-          >
-            {translate("generated.b323fecaa6164d1f")}
           </Button>
         </div>
         <VastReferralDisclosure className="mt-3" />
@@ -711,7 +706,7 @@ export function SettingsScreen({
         <p className="mt-2 leading-snug">
           {translate("generated.79720ad3c8d7b854")}
         </p>
-        <div className="mt-3 flex flex-wrap gap-3">
+        <div className="mt-3 flex flex-wrap justify-end gap-3">
           <Button
             variant="secondary"
             disabled={busy}
@@ -747,19 +742,12 @@ export function SettingsScreen({
           type="password"
           onChange={(event) => setApiKey(event.target.value)}
         />
-        <div className="flex flex-wrap gap-3">
+        <div className="flex justify-end">
           <Button
             disabled={busy || apiKey.trim().length < 16}
             onClick={() => onSaveApiKey(apiKey.trim())}
           >
             {translate("generated.89e24d7c78a1182a")}
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={busy}
-            onClick={() => void openExternalUrl(VAST_API_KEY_URL)}
-          >
-            {translate("generated.c533d3f8d6384008")}
           </Button>
         </div>
       </div>
@@ -1433,7 +1421,14 @@ export function SettingsScreen({
           />
         </div>
 
-        <div className="mt-4 flex flex-wrap gap-3">
+        <div className="mt-4 flex flex-wrap justify-end gap-3">
+          <Button
+            variant="ghost"
+            disabled={busy || !cloudflareTurnSettings?.tokenSet}
+            onClick={() => void onClearCloudflareTurnSettings()}
+          >
+            {translate("generated.385a5247e7736bc0")}
+          </Button>
           <Button
             variant="secondary"
             disabled={busy || !turnKeyId.trim() || !turnApiToken.trim()}
@@ -1458,13 +1453,6 @@ export function SettingsScreen({
             }
           >
             {translate("generated.3772aaca2ec5db8e")}
-          </Button>
-          <Button
-            variant="ghost"
-            disabled={busy || !cloudflareTurnSettings?.tokenSet}
-            onClick={() => void onClearCloudflareTurnSettings()}
-          >
-            {translate("generated.385a5247e7736bc0")}
           </Button>
         </div>
 

@@ -173,6 +173,42 @@ async fn different_instances_read_together_without_clearing_each_others_claims()
 }
 
 #[tokio::test]
+async fn concurrent_owner_initialization_never_rotates_or_follows_a_replaced_identity() {
+    let root = crate::index_test_support::root("owner-init");
+    let agent = StateAgent::boot(crate::AgentConfig::isolated(root.join("agent"))).unwrap();
+    let master = MasterKey::generate();
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        let readers = (0..6)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    owner(&agent, &master).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        let identities = readers
+            .into_iter()
+            .map(|r| r.join().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(identities.len(), 1);
+    });
+    let path = agent.config.paths.state_root.join("repository-owner-id");
+    std::fs::write(&path, "").unwrap();
+    assert!(owner(&agent, &master).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    #[cfg(unix)]
+    {
+        let original = root.join("original");
+        std::fs::write(&original, Uuid::new_v4().to_string()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(original, path).unwrap();
+        assert!(owner(&agent, &master).is_err());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn durable_identity_recovers_only_own_scoped_and_legacy_claims_after_restart() {
     let root = crate::index_test_support::root("instance-restart");
     let config_root = root.join("agent");

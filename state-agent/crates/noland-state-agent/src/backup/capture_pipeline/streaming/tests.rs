@@ -573,6 +573,158 @@ fn assert_restored_sources(
 }
 
 #[tokio::test]
+async fn elastic_upload_reuses_all_capture_lanes_for_frozen_plans() {
+    let (root, agent, master, operation, mut prepared, mut provider) = fixture(6, 4096);
+    let expected = expected_sources(&prepared);
+    let state = prepared.capture.as_mut().unwrap();
+    state.ranges = (0..6).map(|i| (i, i + 1)).collect();
+    state.elastic = true;
+    freeze_plans(&agent, &master, operation, &prepared, 0);
+    provider.tuning.max_parallel_uploads = 4;
+    provider.tuning.max_bulk_files = 4;
+    let gate = Arc::new(Gate::default());
+    let (hooks, mut events) = hooks((0..6).map(|i| (i, gate.clone())).collect(), HashMap::new());
+    let stats = counters(hooks);
+    let state = prepared.capture.take().unwrap();
+    let work = run_with_counters(
+        &agent,
+        &provider,
+        &master,
+        operation,
+        &mut prepared,
+        preparation::Budget {
+            hashing: 2,
+            packing: 1,
+        },
+        state,
+        stats.clone(),
+    );
+    let observe = async {
+        let mut active = HashSet::new();
+        while active.len() < 3 {
+            if let Event::Codec(index) = events.recv().await.unwrap() {
+                assert!(active.insert(index));
+            }
+        }
+        assert_eq!(stats.active_readers.load(Ordering::Acquire), 0);
+        assert_eq!(stats.active_codecs.load(Ordering::Acquire), 3);
+        gate.release();
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (result, ()) = tokio::join!(work, observe);
+        result.unwrap();
+    })
+    .await
+    .expect("capture credits were not released to waiting codecs");
+    assert_eq!(stats.peak_codecs.load(Ordering::Acquire), 3);
+    assert_eq!(stats.active_codecs.load(Ordering::Acquire), 0);
+    assert_restored_sources(&prepared, &master, &root.join("remote"), &expected);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "matched source gap and held provider comparison"]
+async fn upload_pressure_comparison() {
+    for elastic in [false, true, true, false, false, true] {
+        let (root, agent, master, operation, mut prepared, mut provider) =
+            incompressible_fixture(12, 1 << 20);
+        let expected = expected_sources(&prepared);
+        let mut state = prepared.capture.take().unwrap();
+        state.ranges = (0..12).map(|i| (i, i + 1)).collect();
+        state.elastic = elastic;
+        state.budget = preparation::Budget {
+            hashing: 2,
+            packing: 2,
+        };
+        let gate = Arc::new(Gate::default());
+        let (mut hooks, mut events) = hooks(HashMap::new(), HashMap::new());
+        Arc::get_mut(&mut hooks)
+            .unwrap()
+            .captures
+            .insert(0, gate.clone());
+        provider.hooks = Some(hooks.clone());
+        provider.hold_uploads = true;
+        provider.tuning.max_bulk_bytes = 12 << 20;
+        let stats = counters(hooks);
+        let start = Instant::now();
+        let work = run_with_counters(
+            &agent,
+            &provider,
+            &master,
+            operation,
+            &mut prepared,
+            state.budget,
+            state,
+            stats.clone(),
+        );
+        let delays = async {
+            while !matches!(events.recv().await.unwrap(), Event::Capture(0)) {}
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gate.release();
+            while !matches!(events.recv().await.unwrap(), Event::Upload(_)) {}
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            provider.release.add_permits(64);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(work, delays)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        eprintln!(
+            "pressure elastic={elastic} elapsed={:?} peak_codecs={} peak_uploads={}",
+            start.elapsed(),
+            stats.peak_codecs.load(Ordering::Acquire),
+            provider.peak.load(Ordering::Acquire)
+        );
+        assert_restored_sources(&prepared, &master, &root.join("remote"), &expected);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "matched local upload and authenticated restore check"]
+async fn upload_lane_comparison() {
+    for elastic in [false, true, true, false, false, true] {
+        let (root, agent, master, operation, mut prepared, mut provider) =
+            incompressible_fixture(12, 1 << 20);
+        let expected = expected_sources(&prepared);
+        let state = prepared.capture.as_mut().unwrap();
+        state.ranges = (0..12).map(|i| (i, i + 1)).collect();
+        state.elastic = elastic;
+        state.budget = preparation::Budget {
+            hashing: 2,
+            packing: 2,
+        };
+        freeze_plans_inner(&agent, &master, operation, &prepared, 0, true);
+        provider.tuning.max_parallel_uploads = 4;
+        provider.tuning.max_bulk_files = 4;
+        let stats = Arc::new(Counters::default());
+        let state = prepared.capture.take().unwrap();
+        let start = Instant::now();
+        run_with_counters(
+            &agent,
+            &provider,
+            &master,
+            operation,
+            &mut prepared,
+            state.budget,
+            state,
+            stats.clone(),
+        )
+        .await
+        .unwrap();
+        eprintln!(
+            "elastic={elastic} elapsed={:?} peak_codecs={}",
+            start.elapsed(),
+            stats.peak_codecs.load(Ordering::Acquire)
+        );
+        assert_restored_sources(&prepared, &master, &root.join("remote"), &expected);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn balanced_host_shrink_replay_uses_current_pools_without_changing_frozen_identity() {
     let (root, agent, master, operation, mut prepared, mut provider) = fixture(64, 128);
     let balanced = |cpus| {
@@ -873,7 +1025,7 @@ async fn two_codecs_seal_and_upload_out_of_order_then_restore_exact_files_and_ch
         Arc::new(AtomicBool::new(false)),
     );
     for plan in plans {
-        assert!(workers.sender.as_ref().unwrap().try_send(plan).is_ok());
+        assert!(workers.queue.submit(plan).is_ok());
     }
     tokio::time::timeout(Duration::from_secs(120), async {
         let mut entered = [false; 2];
@@ -892,7 +1044,7 @@ async fn two_codecs_seal_and_upload_out_of_order_then_restore_exact_files_and_ch
 
     second.release();
     let (index, second_pack, _) =
-        tokio::time::timeout(Duration::from_secs(120), workers.receiver.recv())
+        tokio::time::timeout(Duration::from_secs(120), workers.sealed.recv())
             .await
             .expect("codec 1 waited for the held codec 0")
             .unwrap()
@@ -916,7 +1068,7 @@ async fn two_codecs_seal_and_upload_out_of_order_then_restore_exact_files_and_ch
 
     first.release();
     let (index, first_pack, _) =
-        tokio::time::timeout(Duration::from_secs(120), workers.receiver.recv())
+        tokio::time::timeout(Duration::from_secs(120), workers.sealed.recv())
             .await
             .expect("codec 0 did not finish after its gate was released")
             .unwrap()
