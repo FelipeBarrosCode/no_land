@@ -921,9 +921,10 @@ export async function getInstanceStorageBrowseSnapshot(
   instanceId: number,
   target: SharedStorageBrowseTarget,
   refresh = false,
+  pickerOnly = false,
 ): Promise<SharedStorageBrowseSnapshot> {
   return invokeSafe<SharedStorageBrowseSnapshot>("get_instance_storage_browse_snapshot", {
-    instanceId, target, refresh,
+    instanceId, target, refresh, ...(pickerOnly ? { pickerOnly } : {}),
   });
 }
 

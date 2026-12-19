@@ -194,60 +194,68 @@ pub(crate) fn prepare_local(agent: &StateAgent, params: &Value) -> Result<Deleti
             .map(|(_, _, p)| PathBuf::from(p))
             .filter(|p| owned_root(p, &home))
             .collect::<Vec<_>>();
-        for (record, association) in agent.db.associations_for_app(app)? {
-            let path = PathBuf::from(&record.canonical_path);
-            if crate::hosted::is_managed_path(agent, &path) {
-                skipped += 1;
-                continue;
-            }
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            let explicit = association.evidence.iter().any(|e| {
-                matches!(
-                    e.kind,
-                    EvidenceKind::ExplicitUserBinding | EvidenceKind::RestoredFromCommittedBundle
-                )
-            });
-            let is_owned = scope.as_ref().map_or_else(
-                || owned.iter().any(|r| path.starts_with(r)),
-                |s| s.contains(&path),
-            );
-            if !allowed_local(&path, &home)
-                || !(explicit || is_owned)
-                || scope.as_ref().is_some_and(|s| !s.contains(&path))
-                || agent
-                    .db
-                    .associations_for_path(record.path_id)?
-                    .iter()
-                    .any(|a| !apps.contains(&a.app_id))
-            {
-                skipped += 1;
-                continue;
-            }
-            let source = match SourcePath::new(&path) {
-                Ok(source) => source,
-                Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let metadata = match source.metadata() {
-                Ok(metadata) => metadata,
-                Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if !(metadata.is_file() || metadata.is_symlink()) {
-                continue;
-            }
-            local.push(LocalLeaf {
-                path,
-                path_id: record.path_id,
-                metadata,
-                parent: source.parent_identity()?,
-            });
-            if local.len() > 200_000 {
-                return Err(StateError::Invalid(
-                    "deletion selection is too large; select fewer applications".into(),
-                ));
+        let candidates = agent.db.associations_for_app(app)?;
+        for batch in candidates.chunks(900) {
+            let ids = batch
+                .iter()
+                .map(|(record, _)| record.path_id)
+                .collect::<Vec<_>>();
+            let ownership = agent.db.associations_for_paths(&ids)?;
+            for (record, association) in batch {
+                let path = PathBuf::from(&record.canonical_path);
+                if crate::hosted::is_managed_path(agent, &path) {
+                    skipped += 1;
+                    continue;
+                }
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let explicit = association.evidence.iter().any(|e| {
+                    matches!(
+                        e.kind,
+                        EvidenceKind::ExplicitUserBinding
+                            | EvidenceKind::RestoredFromCommittedBundle
+                    )
+                });
+                let is_owned = scope.as_ref().map_or_else(
+                    || owned.iter().any(|r| path.starts_with(r)),
+                    |s| s.contains(&path),
+                );
+                if !allowed_local(&path, &home)
+                    || !(explicit || is_owned)
+                    || scope.as_ref().is_some_and(|s| !s.contains(&path))
+                    || ownership.get(&record.path_id).is_none_or(|owners| {
+                        !owners.iter().any(|owner| owner.app_id == *app)
+                            || owners.iter().any(|owner| !apps.contains(&owner.app_id))
+                    })
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let source = match SourcePath::new(&path) {
+                    Ok(source) => source,
+                    Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let metadata = match source.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                if !(metadata.is_file() || metadata.is_symlink()) {
+                    continue;
+                }
+                local.push(LocalLeaf {
+                    path,
+                    path_id: record.path_id,
+                    metadata,
+                    parent: source.parent_identity()?,
+                });
+                if local.len() > 200_000 {
+                    return Err(StateError::Invalid(
+                        "deletion selection is too large; select fewer applications".into(),
+                    ));
+                }
             }
         }
     }

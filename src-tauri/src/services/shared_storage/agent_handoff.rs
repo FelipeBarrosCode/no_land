@@ -278,20 +278,18 @@ impl SharedStorageManager {
             .map(str::to_owned)
             .unwrap_or_else(|| hex::encode(key));
         key.fill(0);
-        Self::browse_agent_catalog(remote, &active, &key_hex).await
+        Self::browse_agent_catalog(remote, &active, &key_hex, false).await
     }
 
     pub(crate) async fn browse_agent_catalog(
         remote: &RemoteExec,
         active: &ActiveSharedStorageProfile,
         key_hex: &str,
+        picker_only: bool,
     ) -> AppResult<serde_json::Value> {
-        call_agent_browse(
-            remote,
-            "ListCloudCatalog",
-            catalog_browse_params(active, key_hex)?,
-        )
-        .await
+        let mut params = catalog_browse_params(active, key_hex)?;
+        params["picker_only"] = json!(picker_only);
+        call_agent_browse(remote, "ListCloudCatalog", params).await
     }
 
     pub async fn start_agent_restore(
@@ -1022,7 +1020,7 @@ pub(super) fn parse_agent_apps(value: &serde_json::Value) -> AppResult<Vec<Agent
 pub(super) fn parse_agent_catalog(
     value: &serde_json::Value,
 ) -> AppResult<Vec<AgentCatalogAppRecord>> {
-    serde_json::from_value::<AgentCatalogDocument>(value.clone())
+    AgentCatalogDocument::deserialize(value)
         .map(|catalog| {
             catalog
                 .apps
@@ -1259,6 +1257,13 @@ pub(super) fn apps_to_entries(apps: &serde_json::Value) -> Vec<SharedStorageObje
 }
 
 pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStorageObjectEntry> {
+    project_catalog(catalog, false)
+}
+
+pub(super) fn project_catalog(
+    catalog: &serde_json::Value,
+    picker_only: bool,
+) -> Vec<SharedStorageObjectEntry> {
     let mut retained = Vec::new();
     let mut out = vec![SharedStorageObjectEntry {
         path: "/catalog".into(),
@@ -1267,12 +1272,12 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
         parent_path: "/".into(),
         is_dir: true,
     }];
-    let apps = catalog
+    for app in catalog
         .get("apps")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for app in apps {
+        .into_iter()
+        .flatten()
+    {
         let id = app
             .get("app_id")
             .and_then(|v| v.as_str())
@@ -1304,6 +1309,9 @@ pub(super) fn catalog_to_entries(catalog: &serde_json::Value) -> Vec<SharedStora
                     .or_else(|| bundle.get("bundleId").and_then(|v| v.as_str()))
                     .unwrap_or("latest");
                 if current.is_some_and(|id| id != bundle_id) {
+                    if picker_only {
+                        continue;
+                    }
                     if !has_retained {
                         retained.push(SharedStorageObjectEntry {
                             path: format!("/retained-backups/{id}"),
@@ -1423,11 +1431,19 @@ mod tests {
 
     #[test]
     fn catalog_selector_has_one_current_head_and_delete_only_recovery_entries() {
-        let entries =
-            super::catalog_to_entries(&json!({"apps":[{"app_id":"game","display_name":"Game",
+        let catalog = json!({"apps":[{"app_id":"game","display_name":"Game",
             "latest_bundle_id":"current","latest_complete_bundle_id":"current",
             "bundles":[{"bundle_id":"old"},{"bundle_id":"current"}]}],
-            "pending_deletions":[{"plan_id":"pending"}]}));
+            "pending_deletions":[{"plan_id":"pending"}]});
+        let entries = super::catalog_to_entries(&catalog);
+        let picker = super::project_catalog(&catalog, true);
+        assert!(picker.iter().any(|row| row.path == "/catalog/game/current"));
+        assert!(picker
+            .iter()
+            .any(|row| row.path == "/pending-deletions/pending"));
+        assert!(!picker
+            .iter()
+            .any(|row| row.path.starts_with("/retained-backups")));
         let restorable = entries
             .iter()
             .filter(|entry| !entry.is_dir && entry.path.starts_with("/catalog/"))

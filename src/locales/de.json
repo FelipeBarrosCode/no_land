@@ -87,6 +87,8 @@
   "storage.browse.failed": "Die Speicheroptionen konnten nicht aktualisiert werden. Spiele und Sicherungen wurden nicht verändert. Prüfe die Verbindung und versuche es erneut.",
   "storage.games.upload": "Spiele hochladen",
   "storage.games.download": "Spiele herunterladen",
+  "storage.games.previousPage": "Vorherige Seite",
+  "storage.games.nextPage": "Nächste Seite",
   "storage.operation.running": "Ein Cloud-Speichervorgang wird bereits überwacht.",
   "storage.delete.preparing": "Löschvorschau wird vorbereitet. Ohne Bestätigung wird nichts gelöscht.",
   "storage.delete.failed": "Der Löschvorgang erfordert Aufmerksamkeit",

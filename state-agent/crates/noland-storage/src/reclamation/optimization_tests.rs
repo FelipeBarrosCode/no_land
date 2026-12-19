@@ -64,6 +64,12 @@ impl SharedStorageProvider for CountingStorage {
         self.inner.upload_immutable(local, key).await
     }
     async fn list_prefix(&self, key: &RemoteKey) -> Result<Vec<crate::RemoteEntry>> {
+        if key.as_str().starts_with("packs") {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("list:{}", key.as_str()));
+        }
         if key.as_str() == "deletions/bundles" {
             self.catalog_checks.fetch_add(1, Ordering::SeqCst);
         }
@@ -184,7 +190,14 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
     assert_eq!(storage.active.load(Ordering::SeqCst), 0);
     {
         let deleted = storage.deletes.lock().unwrap();
-        assert_eq!(deleted.len(), plan.metadata.len() + 115);
+        assert_eq!(
+            deleted
+                .keys()
+                .filter(|k| k.starts_with("maintenance/activity/"))
+                .count(),
+            1
+        );
+        assert_eq!(deleted.len(), plan.metadata.len() + 115 + 1);
         assert!(
             deleted.values().all(|count| *count == 1),
             "metadata must not be deleted twice"
@@ -242,6 +255,39 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
         .unwrap(),
         b"unrelated payload"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn small_preview_uses_exact_sizes_and_only_the_selected_drive_shard() {
+    let (root, local, master) = fixture();
+    let payload = pack(&root, &master, b"small selection");
+    let mut storage = CountingStorage::new(local);
+    let app = bundle(&storage, &master, "selected", &[&payload], None).await;
+    storage.events.lock().unwrap().clear();
+    let ids = BTreeSet::from([payload.pack_id.clone()]);
+    let sizes = selected_pack_sizes(&storage, ids.clone()).await.unwrap();
+    assert_eq!(sizes[&payload.pack_id], payload.bytes);
+    assert!(storage.events.lock().unwrap().is_empty());
+    storage.drive_listing = Some(String::new());
+    assert_eq!(
+        selected_pack_sizes(&storage, ids.clone()).await.unwrap(),
+        sizes
+    );
+    assert_eq!(
+        *storage.events.lock().unwrap(),
+        [format!("list:packs/{}", &payload.pack_id[..2])]
+    );
+    std::fs::remove_file(storage.inner.root.join(pack_key(&payload.pack_id))).unwrap();
+    assert!(prepare_full_deletion(
+        &storage,
+        &master,
+        &[target(&app)],
+        Uuid::new_v4(),
+        "fixture"
+    )
+    .await
+    .is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -87,6 +87,8 @@
   "storage.browse.failed": "Impossibile aggiornare le opzioni di archiviazione. Giochi e backup non sono stati modificati. Verifica la connessione e riprova.",
   "storage.games.upload": "Carica giochi",
   "storage.games.download": "Scarica giochi",
+  "storage.games.previousPage": "Pagina precedente",
+  "storage.games.nextPage": "Pagina successiva",
   "storage.operation.running": "Un’operazione di archiviazione cloud è già monitorata.",
   "storage.delete.preparing": "Preparazione dell’anteprima. Nulla verrà eliminato senza conferma.",
   "storage.delete.failed": "L’eliminazione richiede attenzione",

@@ -38,6 +38,7 @@ mod metadata_tests;
 #[cfg(test)]
 mod optimizations;
 mod packing;
+pub(crate) use packing::upload_scoped_packs;
 mod preparation;
 #[cfg(test)]
 mod scale;
@@ -1618,13 +1619,14 @@ async fn run_backup_inner(
                         op_id,
                         finalization::Stage::History,
                     );
-                    noland_storage::converge_application(
+                    noland_storage::converge_application_observed(
                         provider,
                         master,
                         &parent_manifest,
                         op_id,
                         &crate::repository::owner(agent, master)?,
                         noland_storage::BackupRetention::ReplaceAncestors,
+                        Some(&report),
                     )
                     .await?;
                     report.finish();
@@ -2294,13 +2296,14 @@ async fn finish_prepared_backup(
     if manifest.mode == BackupMode::CompleteApplication {
         let report =
             finalization::Step::begin(agent, provider, op_id, finalization::Stage::History);
-        let convergence = noland_storage::converge_application(
+        let convergence = noland_storage::converge_application_observed(
             provider,
             master,
             &manifest,
             op_id,
             &crate::repository::owner(agent, master)?,
             noland_storage::BackupRetention::ReplaceAncestors,
+            Some(&report),
         )
         .await;
         crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);

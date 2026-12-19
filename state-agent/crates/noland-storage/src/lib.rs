@@ -45,11 +45,11 @@ pub use rclone::{
     RcloneCommandBuilder, RcloneStorage,
 };
 pub use reclamation::{
-    converge_application, execute_full_deletion, execute_full_deletion_observed,
-    load_full_deletion, pending_deletions, prepare_application_deletion, prepare_full_deletion,
-    prepare_full_deletion_selected, retired_pack_ids, BackupRetention, DeletionCommandMetrics,
-    DeletionObserver, DeletionPhaseMetrics, DeletionProgress, FullDeletionPlan,
-    PrevalidatedDeletion,
+    converge_application, converge_application_observed, execute_full_deletion,
+    execute_full_deletion_observed, load_full_deletion, pending_deletions,
+    prepare_application_deletion, prepare_full_deletion, prepare_full_deletion_selected,
+    retired_pack_ids, BackupRetention, DeletionCommandMetrics, DeletionObserver,
+    DeletionPhaseMetrics, DeletionProgress, FullDeletionPlan, PrevalidatedDeletion,
 };
 pub use rolling::{RollingUploadWindow, UploadReservation};
 pub use stream::StreamTransferDiagnostics;
@@ -289,8 +289,8 @@ pub trait SharedStorageProvider: Send + Sync {
             "provider does not support explicit deletion".into(),
         ))
     }
-    /// Only the full-deletion executor can construct this capability, after its
-    /// preflight barrier. It must still verify absence before counting completion.
+    /// Only the preflighted executor or authenticated claim owner can construct
+    /// this capability. They still verify absence before counting completion.
     async fn delete_prevalidated(&self, object: &PrevalidatedDeletion) -> Result<()> {
         self.delete_object(object.key()).await
     }

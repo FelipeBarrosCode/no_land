@@ -615,12 +615,10 @@ pub(crate) async fn call_agent_browse(
 }
 
 async fn browse_helper_available(remote: &RemoteExec) -> AppResult<bool> {
-    let script =
-        "import json,shutil; print(json.dumps({'available':shutil.which('rclone') is not None}))";
     let output = run_rpc_transport(
-        rpc_ssh_command(remote, &format!("python3 -c {}", shell_escape(script)))?,
-        RpcInput(Vec::new()),
-        Duration::from_secs(15),
+        rpc_ssh_command(remote, "python3 -I -B - --check")?,
+        RpcInput(super::RCLONE_INSTALLER.as_bytes().to_vec()),
+        Duration::from_secs(30),
     )
     .await?;
     parse_browse_helper_presence(&output)
@@ -748,6 +746,9 @@ fn rpc_deadlines(method: &str) -> (Duration, Duration) {
         | "CancelOperation" => (8, 15),
         "StartBackup" | "StartRestore" | "StartSeal" | "RetryOperation" => (30, 45),
         "ListApps" | "ListCloudCatalog" => (45, 60),
+        // Preview waits for authenticated repository-wide inventory and claim
+        // release. A timeout must never cause a replay of StartDeletion.
+        "PrepareDeletion" => (900, 930),
         _ => (300, 315),
     };
     (
@@ -792,6 +793,10 @@ fn rpc_ssh_command(remote: &RemoteExec, command: &str) -> AppResult<tokio::proce
         "ConnectTimeout=10",
         "-o",
         "ConnectionAttempts=1",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -871,6 +876,15 @@ async fn run_rpc_transport(
     .await;
     match result {
         Ok(Ok(((), stdout, _, status))) if status.success() => Ok(stdout),
+        Ok(Ok(((), _, stderr, _)))
+            if stderr
+                .windows(b"TimeoutError: timed out".len())
+                .any(|part| part == b"TimeoutError: timed out") =>
+        {
+            Err(AppError::Timeout(
+                "state-agent did not return a response before the remote socket deadline".into(),
+            ))
+        }
         Ok(Ok(_)) => Err(AppError::Command(
             "state-agent RPC SSH transport failed".into(),
         )),
@@ -1084,6 +1098,10 @@ mod tests {
             super::rpc_deadlines("StartSeal"),
             super::rpc_deadlines("StartBackup")
         );
+        let (preview, transport) = super::rpc_deadlines("PrepareDeletion");
+        assert!(preview > Duration::from_secs(300));
+        assert!(transport > preview);
+        assert!(super::rpc_deadlines("StartDeletion").1 < preview);
     }
 
     #[test]

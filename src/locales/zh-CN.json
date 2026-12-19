@@ -87,6 +87,8 @@
   "storage.browse.failed": "无法刷新存储选项。游戏和备份均未更改。请检查连接后重试。",
   "storage.games.upload": "上传游戏",
   "storage.games.download": "下载游戏",
+  "storage.games.previousPage": "上一页",
+  "storage.games.nextPage": "下一页",
   "storage.operation.running": "已有正在监控的云存储操作。",
   "storage.delete.preparing": "正在准备删除预览。确认前不会删除任何内容。",
   "storage.delete.failed": "删除操作需要处理",

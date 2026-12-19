@@ -277,6 +277,30 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
         .await?;
     job.stage(ProvisionStage::InstallSharedStorage, async {
         job.check_authorization().await?;
+        // Keep the rental's pinned SSH transport and allocation check for the
+        // helper, including when the state-agent artifact is already installed.
+        let helper = format!(
+            r#"if ready=$(python3 -I -B - <<'NOLAND_RCLONE_PY'
+{}
+NOLAND_RCLONE_PY
+) && [ "$ready" = RCLONE_READY ]; then
+    printf 'NOLAND_RCLONE_V1 %s started\n' "$nonce"
+else
+    printf 'NOLAND_RCLONE_V1 %s rclone_failed\n' "$nonce"
+    exit 1
+fi"#,
+            super::shared_storage::RCLONE_INSTALLER
+        );
+        run_scoped_step(
+            &remote,
+            &known_hosts,
+            instance_id,
+            "NOLAND_RCLONE_V1",
+            &helper,
+            Duration::from_secs(240),
+        )
+        .await?;
+        job.check_authorization().await?;
         let uploaded = upload_artifact(
             &remote,
             &known_hosts,
@@ -699,6 +723,7 @@ async fn run_scoped_step(
         }
         match result {
             Some("started") if status.success() && sent.is_ok() => Ok(()),
+            Some("rclone_failed") => Err(AppError::Provisioning("Could not prepare the verified Shared Storage rclone. Check access to downloads.rclone.org and wait for active transfers to finish, then Resume.".into())),
             Some("session_not_ready") => Err(AppError::Provisioning("The managed desktop, audio, or Sunshine service failed to start. Bounded service logs are retained under /opt/noland/runtime/control/ on the rental.".into())),
             Some("configuration_changed") => Err(AppError::Provisioning("The installed managed desktop has a different configuration. It was retained without restarting or overwriting the existing session.".into())),
             Some("missing_tools") => Err(AppError::Provisioning("The container desktop dependencies were not installed completely.".into())),

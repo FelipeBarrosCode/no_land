@@ -30,6 +30,9 @@ export function SharedStorageSyncModal({
   const entries = browse.entries;
   const [loading, setLoading] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const selected = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+  const [page, setPage] = useState(0);
+  const pageSize = 100;
   const [persistAnalytics, setPersistAnalytics] = useState(false);
   const [pendingAction, setPendingAction] = useState<BlockingActionState | null>(null);
   const { games, pending, currentByGame } = useMemo(() => {
@@ -47,6 +50,7 @@ export function SharedStorageSyncModal({
 
   useEffect(() => {
     setSelectedPaths([]);
+    setPage(0);
     setPersistAnalytics(false);
   }, [open, instanceId, browse.snapshot?.scope]);
 
@@ -73,7 +77,7 @@ export function SharedStorageSyncModal({
     <label key={entry.path} className="flex items-center gap-2 rounded border border-[#30365d] bg-[#11162a] px-2 py-1">
       <input
         type="checkbox"
-        checked={selectedPaths.includes(entry.path)}
+        checked={selected.has(entry.path)}
         onChange={() => toggleSelected(entry.path)}
         className="h-4 w-4"
       />
@@ -81,6 +85,8 @@ export function SharedStorageSyncModal({
     </label>
   );
   const downloadPaths = selectedPaths.flatMap(path => currentByGame.get(path) ?? []);
+  const pages = Math.max(1, Math.ceil(games.length / pageSize));
+  const currentPage = Math.min(page, pages - 1);
 
   return (
     <ModalFrame panelClassName="glass-panel pixel-frame max-w-3xl">
@@ -106,7 +112,12 @@ export function SharedStorageSyncModal({
             <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.3fc7d549afe2d3c0")}</p>
           ) : (
             <div className="space-y-3">
-              <div className="space-y-1">{games.map(renderChoice)}</div>
+              <div className="space-y-1">{games.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(renderChoice)}</div>
+              {pages > 1 && <div className="flex items-center justify-center gap-3">
+                <Button variant="ghost" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>{translate("storage.games.previousPage")}</Button>
+                <span aria-live="polite">{currentPage + 1} / {pages}</span>
+                <Button variant="ghost" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>{translate("storage.games.nextPage")}</Button>
+              </div>}
               {pending.length > 0 && <div className="space-y-1">
                 <h3 className="text-sm text-[#b4c8de]">{translate("storage.delete.resume")}</h3>
                 {pending.map(renderChoice)}

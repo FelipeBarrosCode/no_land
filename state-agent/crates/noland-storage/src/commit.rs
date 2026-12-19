@@ -490,10 +490,13 @@ pub async fn upload_packs_for_operation(
     db: Option<&noland_state_db::StateDb>,
     operation_id: Option<Uuid>,
 ) -> Result<()> {
-    provider.ensure_root().await?;
-    PackUploadSession::new(provider, db, operation_id)
-        .upload(pack_files)
-        .await
+    let session = PackUploadSession::new(provider, db, operation_id);
+    // Metadata-only commits still need the root, even with no pack requests.
+    session
+        .root_ready
+        .get_or_try_init(|| provider.ensure_root())
+        .await?;
+    session.upload(pack_files).await
 }
 
 async fn upload_packs_in_session(
@@ -571,7 +574,6 @@ async fn upload_packs_in_session(
                 session
                     .known
                     .get_or_try_init(|| async {
-                        provider.ensure_root().await?;
                         crate::list_remote_known(*provider, &RemoteKey::new("packs")).await
                     })
                     .await?,
@@ -689,12 +691,16 @@ async fn commit_bundle_metadata(
     db: Option<&noland_state_db::StateDb>,
     operation_id: Option<Uuid>,
 ) -> Result<()> {
-    if crate::bundle_is_deleted(provider, master, manifest.bundle_id).await? {
+    let (deleted, retired) = tokio::join!(
+        crate::bundle_is_deleted(provider, master, manifest.bundle_id),
+        crate::retired_pack_ids(provider, master),
+    );
+    if deleted? {
         return Err(StateError::Conflict(
             "cannot republish an explicitly deleted backup".into(),
         ));
     }
-    let retired = crate::retired_pack_ids(provider, master).await?;
+    let retired = retired?;
     let references = match &pack_index {
         Some(PackIndexInput::Entries(entries)) => entries
             .iter()
@@ -780,18 +786,23 @@ pub async fn update_catalog_with_bundle(
     manifest: &BundleManifest,
     stored_incremental_size: u64,
 ) -> Result<CatalogDocument> {
-    let committed = provider
-        .stat(&RemoteKey::new(format!(
-            "{}/{COMMITTED_MARKER}",
-            bundle_dir(&manifest.app.app_id, manifest.bundle_id)
-        )))
-        .await?;
-    if committed.is_none() {
+    let marker = RemoteKey::new(format!(
+        "{}/{COMMITTED_MARKER}",
+        bundle_dir(&manifest.app.app_id, manifest.bundle_id)
+    ));
+    let revision = Uuid::new_v4();
+    let revision_marker = RemoteKey::new(format!("catalog/commits/{revision}.{COMMITTED_MARKER}"));
+    let (committed, existing, catalog) = tokio::join!(
+        provider.stat(&marker),
+        provider.stat(&revision_marker),
+        load_catalog(provider, master),
+    );
+    if committed?.is_none() {
         return Err(StateError::IncompleteCommit);
     }
 
-    let mut catalog = load_catalog(provider, master).await?;
-    catalog.catalog_commit_id = Uuid::new_v4();
+    let mut catalog = catalog?;
+    catalog.catalog_commit_id = revision;
     catalog.created_at = chrono::Utc::now();
     catalog.upsert_bundle_from_manifest(
         &manifest.app,
@@ -806,21 +817,36 @@ pub async fn update_catalog_with_bundle(
             stored_incremental_size,
         },
     );
-    write_catalog(provider, master, &catalog).await?;
+    publish_catalog(provider, master, &catalog, existing?.is_some()).await?;
     Ok(catalog)
 }
 
+#[cfg(test)]
 pub async fn write_catalog(
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
     catalog: &CatalogDocument,
 ) -> Result<()> {
-    let commit_key = RemoteKey::new(catalog_commit_key(catalog.catalog_commit_id));
     let marker_key = RemoteKey::new(format!(
         "catalog/commits/{}.{}",
         catalog.catalog_commit_id, COMMITTED_MARKER
     ));
-    if provider.stat(&marker_key).await?.is_some() {
+    publish_catalog(
+        provider,
+        master,
+        catalog,
+        provider.stat(&marker_key).await?.is_some(),
+    )
+    .await
+}
+
+async fn publish_catalog(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    catalog: &CatalogDocument,
+    committed: bool,
+) -> Result<()> {
+    if committed {
         // A pointer-publication retry must not rewrite committed ciphertext or
         // let a different document reuse the same immutable history ID.
         let existing = fetch_catalog_commit(provider, master, catalog.catalog_commit_id).await?;
@@ -834,9 +860,15 @@ pub async fn write_catalog(
         let sealed = seal_metadata(&keys.catalog, b"catalog", catalog)?;
         provider
             .put_metadata_batch(&MetadataBatch::with_committed(
-                vec![MetadataWrite::new(commit_key, Bytes::from(sealed.envelope))],
+                vec![MetadataWrite::new(
+                    RemoteKey::new(catalog_commit_key(catalog.catalog_commit_id)),
+                    Bytes::from(sealed.envelope),
+                )],
                 MetadataWrite::new(
-                    marker_key,
+                    RemoteKey::new(format!(
+                        "catalog/commits/{}.{COMMITTED_MARKER}",
+                        catalog.catalog_commit_id
+                    )),
                     Bytes::from(COMMITTED_MARKER.as_bytes().to_vec()),
                 ),
             ))

@@ -57,9 +57,10 @@ pub(super) async fn browse(
 ) -> AppResult<Vec<SharedStorageObjectEntry>> {
     let agent = Agent::connect(context, remote, rental).await?;
     if let Some(params) = cloud_params {
+        let picker_only = params["picker_only"] == true;
         let catalog = agent.call("ListCloudCatalog", params).await?;
         agent_handoff::parse_agent_catalog(&catalog)?;
-        Ok(agent_handoff::catalog_to_entries(&catalog))
+        Ok(agent_handoff::project_catalog(&catalog, picker_only))
     } else {
         let apps = agent.call("ListDockerUploadApps", json!({})).await?;
         Ok(inventory_entries(&apps))
@@ -175,7 +176,8 @@ impl Agent {
             "request": {"id": id, "method": method, "params": params},
         }))
         .map_err(|e| AppError::Serialization(e.to_string()))?;
-        let timeout = Duration::from_secs(if method == "PrepareDeletion" { 315 } else { 90 });
+        // The bridge verifies health before waiting for the full preview.
+        let timeout = Duration::from_secs(if method == "PrepareDeletion" { 990 } else { 90 });
         let started = tokio::time::Instant::now();
         let output = tokio::time::timeout(timeout, async {
             let mut child = command

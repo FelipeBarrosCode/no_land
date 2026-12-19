@@ -21,7 +21,8 @@ test('Shared Storage rclone installer: real offline Python compatibility, integr
 test('agent sessions verify rclone capabilities before minting storage credentials', () => {
   const manager = read('../src-tauri/src/services/shared_storage/shared_storage_manager.rs');
   const ensure = manager.split('pub(crate) async fn ensure_rclone_installed')[1].split('/// Write the rclone filter')[0];
-  assert.match(ensure, /include_str!\("\.\.\/\.\.\/\.\.\/scripts\/ensure_shared_storage_rclone\.py"\)/u);
+  assert.match(ensure, /super::RCLONE_INSTALLER/u);
+  assert.match(read('../src-tauri/src/services/shared_storage/mod.rs'), /include_str!\("\.\.\/\.\.\/\.\.\/scripts\/ensure_shared_storage_rclone\.py"\)/u);
   assert.match(ensure, /prefix, shell_escape\(script\)/u);
   assert.match(ensure, /remote\.ssh_with_stdin\(&command, input,/u);
   assert.doesNotMatch(ensure, /sudo_prefix\(\)/u, 'sudo passwords must not be interpolated into logged SSH command arguments');
@@ -51,6 +52,32 @@ test('the real remote-command template keeps the multiline installer in one Pyth
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), 'RCLONE_TRANSPORT_OK');
+  }
+});
+
+test('browse checks installed capabilities without attempting installation', () => {
+  const input = read('../src-tauri/scripts/ensure_shared_storage_rclone.py')
+    .replace('if __name__ == "__main__":', `def ensure(): raise AssertionError("unexpected install")
+if __name__ == "__main__":`);
+  for (const available of [false, true]) {
+    const result = spawnSync('python3', ['-I', '-B', '-', '--check'], {
+      input: input.replace('if __name__ == "__main__":', `compatible = lambda: ${available ? 'True' : 'False'}\nif __name__ == "__main__":`),
+      encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { available });
+  }
+});
+
+test('Docker only reports scoped success for a verified installer result', { skip: process.platform === 'win32' }, () => {
+  const source = read('../src-tauri/src/services/docker_provisioning.rs');
+  const template = source.match(/r#"(if ready=\$\(python3 [\s\S]*?\nfi)"#/u)?.[1];
+  assert.ok(template);
+  for (const [output, code, expected] of [['RCLONE_READY', 0, 'started'], ['other', 0, 'rclone_failed'], ['RCLONE_READY', 1, 'rclone_failed']]) {
+    const input = `nonce=test\n${template.replace('{}', `print('${output}')\nraise SystemExit(${code})`)}`;
+    const result = spawnSync('sh', ['-s'], { input, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.stdout.trim(), `NOLAND_RCLONE_V1 test ${expected}`, result.stderr);
+    assert.equal(result.status, expected === 'started' ? 0 : 1);
   }
 });
 

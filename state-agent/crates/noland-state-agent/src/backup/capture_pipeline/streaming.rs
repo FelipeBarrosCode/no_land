@@ -1279,6 +1279,7 @@ async fn run_with_counters(
             || plan_persisting
             || codec_count > 0;
         loop {
+            scheduler::prioritize_ready(&mut ready, &uploads, &limits, prepare_more);
             let count =
                 scheduler::ready_group_len(&ready, &uploads, &limits, group_limit, prepare_more);
             if count == 0 {

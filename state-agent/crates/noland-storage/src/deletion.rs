@@ -122,6 +122,7 @@ pub(crate) async fn filter_deleted(
         .iter()
         .flat_map(|app| app.bundles.iter().map(|b| b.bundle_id))
         .collect::<std::collections::HashSet<_>>();
+    let mut pending = std::collections::BTreeSet::new();
     for entry in entries {
         if entry.is_prefix {
             continue;
@@ -136,15 +137,31 @@ pub(crate) async fn filter_deleted(
         if !catalog_ids.contains(&id) {
             continue;
         }
-        let deletion = read_deletion(provider, master, id)
-            .await?
-            .ok_or_else(|| StateError::Integrity("deletion record disappeared".into()))?;
-        for app in &mut catalog.apps {
-            if app.app_id == deletion.app_id {
-                app.bundles.retain(|bundle| bundle.bundle_id != id);
-                if let Some(latest) = app.bundles.iter().max_by_key(|b| b.captured_at) {
-                    app.latest_bundle_id = latest.bundle_id;
-                }
+        pending.insert(id);
+    }
+    // Read only relevant authenticated receipts, then apply them in one pass.
+    let mut deleted = std::collections::HashMap::new();
+    crate::reclamation::bounded(
+        pending,
+        provider.transfer_tuning().max_parallel_downloads,
+        |id| async move {
+            read_deletion(provider, master, id)
+                .await?
+                .ok_or_else(|| StateError::Integrity("deletion record disappeared".into()))
+        },
+        |deletion| {
+            deleted.insert(deletion.bundle_id, deletion.app_id);
+            Ok(())
+        },
+    )
+    .await?;
+    for app in &mut catalog.apps {
+        let before = app.bundles.len();
+        app.bundles
+            .retain(|bundle| deleted.get(&bundle.bundle_id) != Some(&app.app_id));
+        if before != app.bundles.len() {
+            if let Some(latest) = app.bundles.iter().max_by_key(|b| b.captured_at) {
+                app.latest_bundle_id = latest.bundle_id;
             }
         }
     }

@@ -16,6 +16,7 @@ const LIMIT_BUNDLES: usize = 10_000;
 const LIMIT_PACKS: usize = 200_000;
 
 mod execution;
+pub(crate) use execution::bounded;
 pub use execution::{
     execute_full_deletion_observed, DeletionCommandMetrics, DeletionObserver, DeletionPhaseMetrics,
     DeletionProgress, PrevalidatedDeletion,
@@ -170,7 +171,29 @@ async fn inventory(
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
 ) -> Result<Vec<InventoryBundle>> {
-    let entries = provider.list_prefix(&RemoteKey::new("bundles")).await?;
+    inventory_for(provider, master, None, None).await
+}
+
+async fn inventory_for(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    replacement: Option<&BundleManifest>,
+    observer: Option<&dyn DeletionObserver>,
+) -> Result<Vec<InventoryBundle>> {
+    let started = std::time::Instant::now();
+    let root = RemoteKey::new("bundles");
+    let (entries, catalog) = if provider.transfer_tuning().max_parallel_downloads > 1 {
+        let (listing, catalog) = tokio::join!(
+            provider.list_prefix(&root),
+            crate::load_catalog(provider, master)
+        );
+        (listing?, catalog?)
+    } else {
+        (
+            provider.list_prefix(&root).await?,
+            crate::load_catalog(provider, master).await?,
+        )
+    };
     if entries.len() > LIMIT_BUNDLES * 16 {
         return Err(StateError::Storage(
             "bundle inventory exceeds maintenance bounds".into(),
@@ -187,7 +210,19 @@ async fn inventory(
     // The catalog is a completeness cross-check, never the reference inventory:
     // it may omit branches, but an omitted known live commit is proof that a
     // listing is incomplete. Never interpret that as permission to free packs.
-    let catalog = crate::load_catalog(provider, master).await?;
+    if let Some(manifest) = replacement {
+        if !catalog.apps.iter().any(|a| {
+            a.app_id == manifest.app.app_id
+                && a.latest_bundle_id == manifest.bundle_id
+                && a.bundles
+                    .iter()
+                    .any(|b| b.bundle_id == manifest.bundle_id && b.commit_id == manifest.commit_id)
+        }) {
+            return Err(StateError::Conflict(
+                "replacement catalog pointer is not durable".into(),
+            ));
+        }
+    }
     for app in &catalog.apps {
         for bundle in &app.bundles {
             if !sizes.contains_key(&format!(
@@ -200,146 +235,245 @@ async fn inventory(
     }
     let mut output = Vec::new();
     let mut total_references = 0usize;
+    let mut candidates = Vec::new();
     for entry in entries
-        .iter()
+        .into_iter()
         .filter(|e| !e.is_prefix && e.key.as_str().ends_with("/COMMITTED"))
     {
-        if output.len() == LIMIT_BUNDLES {
-            return Err(StateError::Storage("too many committed bundles".into()));
-        }
         let parts: Vec<_> = entry.key.as_str().split('/').collect();
         if parts.len() != 4 || parts[0] != "bundles" {
             return Err(StateError::Integrity("invalid committed bundle key".into()));
         }
         let id = Uuid::parse_str(parts[2])
             .map_err(|_| StateError::Integrity("invalid committed bundle ID".into()))?;
-        if crate::bundle_is_deleted(provider, master, id).await? {
-            continue;
-        }
         let prefix = format!("bundles/{}/{}", parts[1], id);
-        let manifest_key = RemoteKey::new(format!("{prefix}/manifest.enc"));
-        let index_key = RemoteKey::new(format!("{prefix}/index.enc"));
-        let read_manifest = async {
-            let raw = download_metadata(
-                provider,
-                &manifest_key,
-                crate::metadata::MAX_METADATA_ENVELOPE_BYTES,
-            )
-            .await?;
-            open_metadata::<BundleManifest>(&derive_keys(master).manifest, b"manifest", raw)
+        if entry.key.as_str() != format!("{prefix}/COMMITTED") {
+            return Err(StateError::Integrity(
+                "noncanonical committed bundle key".into(),
+            ));
+        }
+        candidates.push((id, prefix, entry.key));
+    }
+    // Give single-request receipt and marker phases the full read window.
+    // Paired document reads use half as many workers. Keep at most 32 MiB
+    // speculative ciphertext and decode one pair at a time.
+    let parallel = provider
+        .transfer_tuning()
+        .max_parallel_downloads
+        .clamp(1, 8);
+    let small_limit = (32 * 1024 * 1024 / (2 * parallel as u64)).min(4 * 1024 * 1024);
+    let sizes = &sizes;
+    tracing::debug!(
+        phase = "listing_bundles",
+        bundles = candidates.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "Deletion inventory"
+    );
+    let checking = std::time::Instant::now();
+    while !candidates.is_empty() {
+        let small = candidates
+            .iter()
+            .rev()
+            .take(parallel)
+            .take_while(|(_, prefix, _)| {
+                ["manifest.enc", "index.enc"].iter().all(|name| {
+                    sizes.get(&format!("{prefix}/{name}")).copied().unwrap_or(0) <= small_limit
+                })
+            })
+            .count();
+        let width = small.max(1);
+        let limit = if small == 0 {
+            crate::metadata::MAX_METADATA_ENVELOPE_BYTES
+        } else {
+            small_limit
         };
-        let read_index = async {
-            if !sizes.contains_key(index_key.as_str()) {
-                return Ok(None);
+        let mut live = Vec::with_capacity(width);
+        execution::bounded(
+            candidates.split_off(candidates.len() - width),
+            width,
+            |candidate| async move {
+                Ok(
+                    (!crate::bundle_is_deleted(provider, master, candidate.0).await?)
+                        .then_some(candidate),
+                )
+            },
+            |candidate| {
+                live.extend(candidate);
+                Ok(())
+            },
+        )
+        .await?;
+        let mut documents = Vec::with_capacity(width);
+        execution::bounded(
+            live,
+            (parallel / 2).max(1),
+            |(id, prefix, marker)| async move {
+                let manifest_key = RemoteKey::new(format!("{prefix}/manifest.enc"));
+                let index_key = RemoteKey::new(format!("{prefix}/index.enc"));
+                let read_manifest = download_metadata(provider, &manifest_key, limit);
+                let read_index = async {
+                    if !sizes.contains_key(index_key.as_str()) {
+                        return Ok(None);
+                    }
+                    download_metadata(provider, &index_key, limit)
+                        .await
+                        .map(Some)
+                };
+                let (manifest, index) = if parallel > 1 {
+                    let (manifest, index) = tokio::join!(read_manifest, read_index);
+                    (manifest?, index?)
+                } else {
+                    (read_manifest.await?, read_index.await?)
+                };
+                Ok((id, prefix, marker, manifest, index))
+            },
+            |item| {
+                documents.push(item);
+                Ok(())
+            },
+        )
+        .await?;
+        let mut markers = Vec::with_capacity(width);
+        for (id, prefix, marker, raw, index) in documents {
+            if output.len() == LIMIT_BUNDLES {
+                return Err(StateError::Storage("too many committed bundles".into()));
             }
-            let raw = download_metadata(
-                provider,
-                &index_key,
-                crate::metadata::MAX_METADATA_ENVELOPE_BYTES,
-            )
-            .await?;
-            open_metadata::<Vec<noland_pack::PackIndexEntry>>(
-                &derive_keys(master).manifest,
-                b"pack-index",
-                raw,
-            )
-            .map(Some)
-        };
-        // Only this bundle's two bounded documents overlap; never retain a
-        // history-wide queue of manifests/indices. Drain both reads on failure,
-        // and never reuse their authority in the execution's fresh inventory.
-        let (manifest, index) = if provider.transfer_tuning().max_parallel_downloads > 1 {
-            let (manifest, index) = tokio::join!(read_manifest, read_index);
-            (manifest?, index?)
-        } else {
-            (read_manifest.await?, read_index.await?)
-        };
-        if manifest.bundle_id != id || bundle_dir(&manifest.app.app_id, id) != prefix {
-            return Err(StateError::Integrity(
-                "committed manifest identity differs from storage path".into(),
-            ));
-        }
-        if catalog
-            .apps
-            .iter()
-            .filter(|app| app.app_id == manifest.app.app_id)
-            .flat_map(|app| &app.bundles)
-            .any(|bundle| bundle.bundle_id == id && bundle.commit_id != manifest.commit_id)
-        {
-            return Err(StateError::Integrity(
-                "catalog/manifest identity mismatch".into(),
-            ));
-        }
-        // Verify publication after BOTH metadata reads, so an overlapping read
-        // cannot bypass the marker's binding to the authenticated manifest.
-        let marker = download_metadata(provider, &entry.key, 64).await?;
-        if marker != manifest.commit_id.to_string().as_bytes() {
-            return Err(StateError::Integrity(
-                "commit marker differs from authenticated manifest".into(),
-            ));
-        }
-        let index = if let Some(index) = index {
-            index
-        } else if manifest.files.iter().any(|f| !f.chunks.is_empty()) {
-            return Err(StateError::Integrity(
-                "committed data bundle has no pack index".into(),
-            ));
-        } else {
-            Vec::new()
-        };
-        let by_hash: HashMap<_, _> = index
-            .iter()
-            .map(|e| (e.chunk_hash.as_str(), u64::from(e.plaintext_len)))
-            .collect();
-        for chunk in manifest.files.iter().flat_map(|f| &f.chunks) {
-            if by_hash.get(chunk.hash.as_str()) != Some(&chunk.size) {
+            let key = derive_keys(master);
+            let manifest: BundleManifest = open_metadata(&key.manifest, b"manifest", raw)?;
+            let index = index
+                .map(|raw| {
+                    open_metadata::<Vec<noland_pack::PackIndexEntry>>(
+                        &key.manifest,
+                        b"pack-index",
+                        raw,
+                    )
+                })
+                .transpose()?;
+            if manifest.bundle_id != id || bundle_dir(&manifest.app.app_id, id) != prefix {
                 return Err(StateError::Integrity(
-                    "manifest chunk missing from authenticated pack index".into(),
+                    "committed manifest identity differs from storage path".into(),
                 ));
             }
-        }
-        let mut packs = BTreeSet::new();
-        for item in &index {
-            canonical_pack(&item.pack_id)?;
-            packs.insert(item.pack_id.clone());
-        }
-        if packs.len() > LIMIT_PACKS {
-            return Err(StateError::Storage(
-                "bundle pack inventory exceeds bounds".into(),
-            ));
-        }
-        total_references = total_references.saturating_add(packs.len());
-        if total_references > LIMIT_PACKS {
-            return Err(StateError::Storage(
-                "repository reference inventory exceeds maintenance bounds".into(),
-            ));
-        }
-        let metadata_prefix = format!("{prefix}/");
-        let metadata = sizes
-            .range(metadata_prefix.clone()..)
-            .take_while(|(key, _)| key.starts_with(&metadata_prefix))
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        let hosted_parent_packs = hosted_parent_packs(&manifest, &index);
-        output.push(InventoryBundle {
-            target: DeletionTarget {
-                deletion: BundleDeletion {
-                    app_id: manifest.app.app_id.clone(),
-                    bundle_id: id,
-                    commit_id: manifest.commit_id,
+            if catalog
+                .apps
+                .iter()
+                .filter(|app| app.app_id == manifest.app.app_id)
+                .flat_map(|app| &app.bundles)
+                .any(|bundle| bundle.bundle_id == id && bundle.commit_id != manifest.commit_id)
+            {
+                return Err(StateError::Integrity(
+                    "catalog/manifest identity mismatch".into(),
+                ));
+            }
+            markers.push((marker, manifest.commit_id));
+            let index = if let Some(index) = index {
+                index
+            } else if manifest.files.iter().any(|f| !f.chunks.is_empty()) {
+                return Err(StateError::Integrity(
+                    "committed data bundle has no pack index".into(),
+                ));
+            } else {
+                Vec::new()
+            };
+            let by_hash: HashMap<_, _> = index
+                .iter()
+                .map(|e| (e.chunk_hash.as_str(), u64::from(e.plaintext_len)))
+                .collect();
+            for chunk in manifest.files.iter().flat_map(|f| &f.chunks) {
+                if by_hash.get(chunk.hash.as_str()) != Some(&chunk.size) {
+                    return Err(StateError::Integrity(
+                        "manifest chunk missing from authenticated pack index".into(),
+                    ));
+                }
+            }
+            let mut packs = BTreeSet::new();
+            for item in &index {
+                canonical_pack(&item.pack_id)?;
+                packs.insert(item.pack_id.clone());
+            }
+            if packs.len() > LIMIT_PACKS {
+                return Err(StateError::Storage(
+                    "bundle pack inventory exceeds bounds".into(),
+                ));
+            }
+            total_references = total_references.saturating_add(packs.len());
+            if total_references > LIMIT_PACKS {
+                return Err(StateError::Storage(
+                    "repository reference inventory exceeds maintenance bounds".into(),
+                ));
+            }
+            let metadata_prefix = format!("{prefix}/");
+            let metadata = sizes
+                .range(metadata_prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&metadata_prefix))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            let hosted_parent_packs = hosted_parent_packs(&manifest, &index);
+            output.push(InventoryBundle {
+                target: DeletionTarget {
+                    deletion: BundleDeletion {
+                        app_id: manifest.app.app_id.clone(),
+                        bundle_id: id,
+                        commit_id: manifest.commit_id,
+                    },
+                    name: format!("{} · {}", manifest.app.display_name, id),
+                    logical_bytes: manifest.logical_size(),
                 },
-                name: format!("{} · {}", manifest.app.display_name, id),
-                logical_bytes: manifest.logical_size(),
+                packs,
+                hosted_parent_packs,
+                metadata,
+                manifest_hash: crate::compact_json_hash(&manifest)?,
+                index_hash: crate::compact_json_hash(&index)?,
+                parent: manifest.parent_bundle_id,
+            });
+        }
+        // No result escapes until every post-authentication marker is bound.
+        execution::bounded(
+            markers,
+            width,
+            |(marker, commit)| async move {
+                if download_metadata(provider, &marker, 64).await? != commit.to_string().as_bytes()
+                {
+                    return Err(StateError::Integrity(
+                        "commit marker differs from authenticated manifest".into(),
+                    ));
+                }
+                Ok(())
             },
-            packs,
-            hosted_parent_packs,
-            metadata,
-            manifest_hash: crate::compact_json_hash(&manifest)?,
-            index_hash: crate::compact_json_hash(&index)?,
-            parent: manifest.parent_bundle_id,
-        });
+            |()| Ok(()),
+        )
+        .await?;
+        if let Some(observer) = observer {
+            observer.planning("planning_inventory", output.len());
+        }
     }
+    tracing::debug!(
+        phase = "checking_references",
+        bundles = output.len(),
+        elapsed_ms = checking.elapsed().as_millis() as u64,
+        "Deletion inventory"
+    );
     output.sort_by_key(|b| b.target.deletion.bundle_id);
+    if output
+        .windows(2)
+        .any(|pair| pair[0].target.deletion.bundle_id == pair[1].target.deletion.bundle_id)
+    {
+        return Err(StateError::Integrity(
+            "ambiguous committed bundle identity".into(),
+        ));
+    }
+    if let Some(manifest) = replacement {
+        let hash = crate::compact_json_hash(manifest)?;
+        if !output.iter().any(|b| {
+            b.target.deletion.bundle_id == manifest.bundle_id
+                && b.target.deletion.app_id == manifest.app.app_id
+                && b.manifest_hash == hash
+        }) {
+            return Err(StateError::Integrity(
+                "replacement is not the committed revision".into(),
+            ));
+        }
+    }
     Ok(output)
 }
 
@@ -405,6 +539,95 @@ enum DeletionIntent {
     SupersededBundles,
 }
 
+/// Scope small reviews to the actual pack shards. Drive permits duplicate
+/// names, so use listings (with duplicate detection) rather than a point stat.
+async fn selected_pack_sizes(
+    provider: &dyn SharedStorageProvider,
+    packs: BTreeSet<String>,
+) -> Result<BTreeMap<String, u64>> {
+    let mut sizes = BTreeMap::new();
+    if packs.is_empty() {
+        return Ok(sizes);
+    }
+    let parallel = provider
+        .transfer_tuning()
+        .max_parallel_downloads
+        .clamp(1, 4);
+    if packs.len() <= parallel && provider.provider_kind() != Some(crate::ProviderKind::GoogleDrive)
+    {
+        bounded(
+            packs,
+            parallel,
+            |id| async move {
+                let key = RemoteKey::new(pack_key(&id));
+                let meta = provider
+                    .stat(&key)
+                    .await?
+                    .filter(|m| m.key == key)
+                    .ok_or_else(|| {
+                        StateError::Integrity(
+                            "referenced pack is missing before deletion preview".into(),
+                        )
+                    })?;
+                Ok((id, meta.size))
+            },
+            |(id, bytes)| {
+                sizes.insert(id, bytes);
+                Ok(())
+            },
+        )
+        .await?;
+        return Ok(sizes);
+    }
+    let prefixes = if packs.len() <= parallel {
+        packs
+            .iter()
+            .map(|id| format!("packs/{}", &id[..2]))
+            .collect()
+    } else {
+        BTreeSet::from(["packs".to_owned()])
+    };
+    let mut count = 0usize;
+    bounded(
+        prefixes,
+        parallel,
+        |prefix| async move { provider.list_prefix(&RemoteKey::new(prefix)).await },
+        |entries| {
+            count = count.saturating_add(entries.len());
+            if count > LIMIT_PACKS * 4 {
+                return Err(StateError::Storage(
+                    "remote pack inventory exceeds bounds".into(),
+                ));
+            }
+            for entry in entries.into_iter().filter(|e| !e.is_prefix) {
+                let Some(id) = entry
+                    .key
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .and_then(|leaf| leaf.strip_suffix(".pack"))
+                else {
+                    continue;
+                };
+                if packs.contains(id)
+                    && entry.key.as_str() == pack_key(id)
+                    && sizes.insert(id.to_owned(), entry.size).is_some()
+                {
+                    return Err(StateError::Integrity("ambiguous pack inventory".into()));
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    if sizes.len() != packs.len() {
+        return Err(StateError::Integrity(
+            "referenced pack is missing before deletion preview".into(),
+        ));
+    }
+    Ok(sizes)
+}
+
 // Keep the exact inventory, admission identity and deletion intent explicit.
 #[allow(clippy::too_many_arguments)]
 async fn build_plan(
@@ -459,24 +682,14 @@ async fn build_plan(
             "deletion pack inventory exceeds bounds".into(),
         ));
     }
-    let remote = provider.list_prefix(&RemoteKey::new("packs")).await?;
-    if remote.len() > LIMIT_PACKS * 4 {
-        return Err(StateError::Storage(
-            "remote pack inventory exceeds bounds".into(),
-        ));
-    }
-    let sizes: HashMap<_, _> = remote
-        .into_iter()
-        .filter(|e| !e.is_prefix)
-        .map(|e| (e.key.as_str().to_owned(), e.size))
-        .collect();
-    let mut pack_sizes = BTreeMap::new();
-    for id in packs {
-        let size = sizes.get(&pack_key(&id)).ok_or_else(|| {
-            StateError::Integrity("referenced pack is missing before deletion preview".into())
-        })?;
-        pack_sizes.insert(id, *size);
-    }
+    let sizing = std::time::Instant::now();
+    let pack_sizes = selected_pack_sizes(provider, packs).await?;
+    tracing::debug!(
+        phase = "sizing_packs",
+        packs = pack_sizes.len(),
+        elapsed_ms = sizing.elapsed().as_millis() as u64,
+        "Deletion review"
+    );
     let plan = FullDeletionPlan {
         plan_id,
         operation_id,
@@ -765,6 +978,30 @@ pub async fn converge_application(
     owner: &str,
     retention: BackupRetention,
 ) -> Result<()> {
+    converge_application_observed(
+        provider,
+        master,
+        manifest,
+        operation_id,
+        owner,
+        retention,
+        None,
+    )
+    .await
+}
+
+pub async fn converge_application_observed(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    manifest: &BundleManifest,
+    operation_id: Uuid,
+    owner: &str,
+    retention: BackupRetention,
+    observer: Option<&dyn DeletionObserver>,
+) -> Result<()> {
+    if let Some(observer) = observer {
+        observer.planning("checking_history", 0);
+    }
     if retention == BackupRetention::ReplaceAll && manifest.mode != BackupMode::CompleteApplication
     {
         return Err(StateError::Invalid(
@@ -783,7 +1020,7 @@ pub async fn converge_application(
                 "replacement cleanup identity changed".into(),
             ));
         }
-        return execute_full_deletion(provider, master, &plan).await;
+        return execute_full_deletion_observed(provider, master, &plan, observer).await;
     }
     let app_prefix = format!("bundles/{}", manifest.app.app_id.storage_safe());
     let current_marker = format!(
@@ -801,25 +1038,13 @@ pub async fn converge_application(
     {
         return Ok(()); // no historical generation to reclaim, no payload reread
     }
-    let committed =
-        crate::read_committed_manifest(provider, master, &manifest.app.app_id, manifest.bundle_id)
-            .await?;
-    if crate::compact_json_hash(&committed)? != crate::compact_json_hash(manifest)? {
-        return Err(StateError::Integrity(
-            "replacement is not the committed revision".into(),
-        ));
+    if let Some(observer) = observer {
+        observer.planning("planning_inventory", 0);
     }
-    let catalog = crate::load_catalog(provider, master).await?;
-    if !catalog
-        .apps
-        .iter()
-        .any(|a| a.app_id == manifest.app.app_id && a.latest_bundle_id == manifest.bundle_id)
-    {
-        return Err(StateError::Conflict(
-            "replacement catalog pointer is not durable".into(),
-        ));
+    let items = inventory_for(provider, master, Some(manifest), observer).await?;
+    if let Some(observer) = observer {
+        observer.planning("planning_packs", items.len());
     }
-    let items = inventory(provider, master).await?;
     let selected: BTreeSet<_> = items
         .iter()
         .filter(|b| {
@@ -858,7 +1083,7 @@ pub async fn converge_application(
         DeletionIntent::SupersededBundles,
     )
     .await?;
-    execute_full_deletion(provider, master, &plan).await
+    execute_full_deletion_observed(provider, master, &plan, observer).await
 }
 
 #[cfg(test)]
