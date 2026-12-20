@@ -9,8 +9,12 @@ const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), '
 // Out-of-line #[cfg(test)] modules appear before production code. Only strip
 // the inline test body, and include the production verification/stream modules.
 const production = path => read(path).split(/\n#\[cfg\(test\)\]\s*\nmod tests\s*\{/u)[0];
-const restore = ['pipeline.rs', 'pipeline/verification.rs'].map(path =>
-  production(`state-agent/crates/noland-restore/src/${path}`)).join('\n');
+const assembly = production('state-agent/crates/noland-restore/src/pipeline/assembly.rs');
+const restore = [
+  production('state-agent/crates/noland-restore/src/pipeline.rs'),
+  assembly,
+  production('state-agent/crates/noland-restore/src/pipeline/verification.rs'),
+].join('\n');
 const journal = read('state-agent/crates/noland-restore/src/journal.rs');
 const agent = read('state-agent/crates/noland-state-agent/src/restore.rs');
 const rclone = production('state-agent/crates/noland-storage/src/rclone.rs');
@@ -50,7 +54,9 @@ test('production agent uses one bounded restore pipeline, not tier-wide barriers
 
 test('authenticated records go directly to destination partials without a decrypted CAS', () => {
   assert.match(restore, /download_stream_observed/);
-  assert.match(restore, /SeekFrom::Start\(placement\.offset\)/);
+  assert.match(assembly, /place\(file, cached, placement\.offset, bytes,/);
+  assert.match(assembly, /offset: placement\.offset,/);
+  assert.match(assembly, /handle\.seek\(SeekFrom::Start\(offset\)\)\?;\s*handle\.write_all\(bytes\)\?/);
   assert.match(restore, /O_NOFOLLOW/);
   assert.doesNotMatch(restore, /materialized\/\.chunks|extract_missing\(/);
   assert.match(pack, /\.decrypt_in_place\(&nonce, entry\.chunk_hash\.as_bytes\(\), stored\)\?/u);
@@ -78,7 +84,9 @@ test('streaming network reads are ordered, bounded, and cancellable', () => {
   assert.match(restore, /select\(budget - used\)/);
   assert.match(restore, /size > max_weight \|\| size > budget - used/);
   assert.match(restore, /scheduler\.next\(\)\.map\(\|job\| \(job, pack_weight\)\)/);
-  assert.match(restore, /active\.swap_remove/);
+  // Removing the completed future must preserve the polling order of its peers.
+  assert.match(restore, /let \(size, _\) = active\.remove\(index\);\s*used -= size;/);
+  assert.doesNotMatch(restore, /active\.swap_remove\(/);
 });
 
 test('all clients show published bytes even outside an isolated transfer phase', () => {
