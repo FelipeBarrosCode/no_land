@@ -38,6 +38,8 @@ impl Identity {
 pub(super) struct State {
     #[serde(default)]
     streaming: bool,
+    #[serde(default)]
+    elastic: bool,
     jobs: Vec<(HashJob, Identity)>,
     ranges: Vec<(usize, usize)>,
     snapshot: Option<PathBuf>,
@@ -102,11 +104,17 @@ impl State {
         }
         Ok(Self {
             streaming: false,
+            elastic: false,
             jobs,
             ranges,
             snapshot,
             budget,
         })
+    }
+
+    pub fn automatic(mut self) -> Self {
+        self.elastic = preparation::Budget::automatic_limits();
+        self
     }
 
     pub fn new_streaming(

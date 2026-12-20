@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -13,6 +16,30 @@ const agent = read('state-agent/crates/noland-state-agent/src/restore.rs');
 const rclone = production('state-agent/crates/noland-storage/src/rclone.rs');
 const storage = `${rclone}\n${production('state-agent/crates/noland-storage/src/stream.rs')}`;
 const pack = production('state-agent/crates/noland-pack/src/lib.rs');
+
+test('Steam manifest repair uses the destination home before and after Steam initialization', { skip: process.platform === 'win32' }, () => {
+  const source = read('src-tauri/src/services/shared_storage/shared_storage_manager.rs');
+  const script = source.split('const STEAM_SYNC_MANIFEST_SCRIPT: &str = r#"')[1].split('"#;')[0];
+  const dir = mkdtempSync(join(tmpdir(), 'steam-restore-'));
+  try {
+    const payload = join(dir, 'payload.b64');
+    writeFileSync(payload, Buffer.from(JSON.stringify({ app_id: 553850, display_name: 'HELLDIVERS™ 2' })).toString('base64'));
+    for (const initialized of [false, true]) {
+      const home = join(dir, initialized ? 'desktop' : 'fresh');
+      const library = join(home, initialized ? '.var/app/com.valvesoftware.Steam/data/Steam' : '.local/share/Steam', 'steamapps');
+      if (initialized) mkdirSync(join(library, 'common', 'HELLDIVERS 2'), { recursive: true });
+      const run = () => execFileSync('python3', ['-I', '-B', '-', payload], { input: script, env: { ...process.env, HOME: home } });
+      run();
+      const manifest = join(library, 'appmanifest_553850.acf');
+      assert.match(readFileSync(manifest, 'utf8'), /"appid"\s+"553850"/);
+      writeFileSync(manifest, 'existing Steam metadata');
+      run();
+      assert.equal(readFileSync(manifest, 'utf8'), 'existing Steam metadata');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('production agent uses one bounded restore pipeline, not tier-wide barriers', () => {
   assert.match(agent, /restore_pipelined\(/);

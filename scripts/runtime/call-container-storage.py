@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import socket
 import stat
 import struct
@@ -63,7 +64,10 @@ def main():
             raise RuntimeError("Untrusted managed session directory")
     manifest = trusted_json(root / "manifest.json")
     session = trusted_json(root / "runtime-session.json")
-    user = pwd.getpwnam("noland-stream")
+    name = manifest.get("user", "noland-stream")
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{2,31}", name):
+        raise RuntimeError("Managed Docker username is invalid")
+    user = pwd.getpwnam(name)
     if (str(manifest.get("instance_id")) != instance or session.get("uid") != user.pw_uid
             or session.get("gid") != user.pw_gid or session.get("home") != user.pw_dir
             or session.get("engine") != "proot" or session.get("display") != manifest.get("display")):
@@ -83,7 +87,7 @@ def main():
 
     def call(value):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(300 if value["method"] == "PrepareDeletion" else 60)
+            connection.settimeout(900 if value["method"] == "PrepareDeletion" else 60)
             connection.connect("/run/noland/state-agent.sock")
             pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if uid != user.pw_uid or Path(f"/proc/{pid}/exe").resolve() != binary:

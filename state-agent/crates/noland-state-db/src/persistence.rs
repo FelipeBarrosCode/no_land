@@ -25,6 +25,26 @@ impl StateDb {
         entries: &[RestoredPathAssociationInput],
         states: &[FileStateRecord],
         observed_generation: Option<i64>,
+        still_verified: impl FnMut(&FileStateRecord) -> bool,
+    ) -> Result<usize> {
+        self.commit_restored_paths_with_runtime(
+            app_id,
+            entries,
+            states,
+            observed_generation,
+            None,
+            still_verified,
+        )
+    }
+
+    /// Publish a validated cross-home runtime relocation with its file index.
+    pub fn commit_restored_paths_with_runtime(
+        &self,
+        app_id: &AppId,
+        entries: &[RestoredPathAssociationInput],
+        states: &[FileStateRecord],
+        observed_generation: Option<i64>,
+        relocation: Option<(&str, &str)>,
         mut still_verified: impl FnMut(&FileStateRecord) -> bool,
     ) -> Result<usize> {
         crate::restore::commit_restored_paths(
@@ -33,6 +53,7 @@ impl StateDb {
             entries,
             states,
             observed_generation,
+            relocation,
             &mut still_verified,
         )
     }
@@ -909,8 +930,26 @@ impl StateDb {
 
     /// Upserts the complete journal entry without implicit state transitions.
     pub fn upsert_sync_journal_entry(&self, entry: &SyncJournalEntry) -> Result<()> {
-        self.lock()?
-            .execute(
+        Self::write_journal_entries(&*self.lock()?, std::slice::from_ref(entry))
+    }
+
+    /// Plan a bounded group in one transaction before admitting any transfers.
+    pub fn upsert_sync_journal_batch(&self, entries: &[SyncJournalEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        Self::write_journal_entries(&tx, entries)?;
+        tx.commit().map_err(db_err)
+    }
+
+    fn write_journal_entries(
+        conn: &rusqlite::Connection,
+        entries: &[SyncJournalEntry],
+    ) -> Result<()> {
+        let mut statement = conn
+            .prepare_cached(
                 r#"INSERT INTO sync_journal_items (
                        operation_id, item_key, item_kind, direction, state, local_path,
                        remote_path, content_hash, size, attempts, bytes_transferred,
@@ -933,7 +972,11 @@ impl StateDb {
                        completed_at_ms=excluded.completed_at_ms,
                        next_retry_at_ms=excluded.next_retry_at_ms,
                        detail_json=excluded.detail_json"#,
-                params![
+            )
+            .map_err(db_err)?;
+        for entry in entries {
+            statement
+                .execute(params![
                     entry.operation_id.to_string(),
                     entry.item_key,
                     entry.item_kind.as_str(),
@@ -952,9 +995,9 @@ impl StateDb {
                     entry.completed_at.map(|at| at.timestamp_millis()),
                     entry.next_retry_at.map(|at| at.timestamp_millis()),
                     entry.detail_json.to_string(),
-                ],
-            )
-            .map_err(db_err)?;
+                ])
+                .map_err(db_err)?;
+        }
         Ok(())
     }
 
@@ -1118,27 +1161,63 @@ impl StateDb {
         remote_path: Option<&str>,
         size: Option<u64>,
     ) -> Result<()> {
-        let mut entry = self
-            .get_sync_journal_entry(operation_id, item_key)?
-            .unwrap_or_else(|| {
-                SyncJournalEntry::pending(operation_id, item_key, item_kind, direction)
-            });
-        entry.item_kind = item_kind;
-        entry.direction = direction;
-        entry.local_path = local_path.map(str::to_string);
-        entry.remote_path = remote_path.map(str::to_string);
-        if size.is_some() {
-            entry.size = size;
+        // Never round-trip a stale snapshot over concurrent byte/diagnostic updates.
+        let now = Utc::now().timestamp_millis();
+        self.lock()?
+            .prepare_cached(
+                r#"INSERT INTO sync_journal_items
+                (operation_id,item_key,item_kind,direction,state,local_path,remote_path,size,
+                 attempts,bytes_transferred,created_at_ms,updated_at_ms,started_at_ms,detail_json)
+               VALUES (?1,?2,?3,?4,'IN_PROGRESS',?5,?6,?7,1,0,?8,?8,?8,'{}')
+               ON CONFLICT(operation_id,item_key) DO UPDATE SET
+                 item_kind=excluded.item_kind,direction=excluded.direction,
+                 local_path=excluded.local_path,remote_path=excluded.remote_path,
+                 size=COALESCE(excluded.size,size),state='IN_PROGRESS',
+                 attempts=attempts + CASE WHEN state='IN_PROGRESS' THEN 0 ELSE 1 END,
+                 started_at_ms=COALESCE(started_at_ms,?8),updated_at_ms=?8,
+                 last_error=NULL,next_retry_at_ms=NULL,completed_at_ms=NULL"#,
+            )
+            .map_err(db_err)?
+            .execute(params![
+                operation_id.to_string(),
+                item_key,
+                item_kind.as_str(),
+                direction.as_str(),
+                local_path,
+                remote_path,
+                opt_u64_to_i64(size, "sync item size")?,
+                now
+            ])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// An indexed subset can end before the pack's true EOF. Publish the
+    /// observed size and terminal state atomically after decoder.finish().
+    pub fn complete_streamed_pack(&self, operation_id: Uuid, key: &str, bytes: u64) -> Result<()> {
+        let changed = self
+            .lock()?
+            .prepare_cached(
+                "UPDATE sync_journal_items SET size=?3,bytes_transferred=MAX(bytes_transferred,?3),
+             state='COMPLETED',last_error=NULL,next_retry_at_ms=NULL,updated_at_ms=?4,
+             completed_at_ms=COALESCE(completed_at_ms,?4)
+             WHERE operation_id=?1 AND item_key=?2 AND item_kind=?5 AND direction=?6",
+            )
+            .map_err(db_err)?
+            .execute(params![
+                operation_id.to_string(),
+                key,
+                to_i64(bytes, "pack bytes")?,
+                Utc::now().timestamp_millis(),
+                ContentObjectKind::Pack.as_str(),
+                SyncDirection::Download.as_str()
+            ])
+            .map_err(db_err)?;
+        if changed != 1 {
+            return Err(StateError::Integrity(
+                "missing download pack journal entry".into(),
+            ));
         }
-        entry.updated_at = Utc::now();
-        self.upsert_sync_journal_entry(&entry)?;
-        self.set_sync_journal_state(
-            operation_id,
-            item_key,
-            SyncJournalState::InProgress,
-            None,
-            None,
-        )?;
         Ok(())
     }
 
@@ -2177,6 +2256,60 @@ mod tests {
         assert_eq!(stored.bytes_transferred, 7);
         assert_eq!(stored.detail_json["retained"], 42);
         assert_eq!(stored.detail_json["stream"]["attempt"], 2);
+    }
+
+    #[test]
+    fn streamed_pack_journal_is_atomic_across_plan_retry_and_real_eof() {
+        let db = StateDb::open_in_memory().unwrap();
+        let op = Uuid::new_v4();
+        let mut entry =
+            SyncJournalEntry::pending(op, "pack", ContentObjectKind::Pack, SyncDirection::Download);
+        entry.size = Some(5);
+        entry.detail_json = serde_json::json!({"stream_plan":{"requested_records":1}});
+        let mut invalid = entry.clone();
+        invalid.size = Some(u64::MAX);
+        assert!(db
+            .upsert_sync_journal_batch(&[entry.clone(), invalid])
+            .is_err());
+        assert!(db.get_sync_journal_entry(op, "pack").unwrap().is_none());
+        db.upsert_sync_journal_batch(std::slice::from_ref(&entry))
+            .unwrap();
+        let start = || {
+            db.start_sync_journal_item(
+                op,
+                "pack",
+                ContentObjectKind::Pack,
+                SyncDirection::Download,
+                None,
+                Some("pack"),
+                None,
+            )
+            .unwrap()
+        };
+        start();
+        db.update_sync_journal_progress(op, "pack", 4).unwrap();
+        start();
+        db.set_sync_journal_state(
+            op,
+            "pack",
+            SyncJournalState::RetryScheduled,
+            Some("retry"),
+            None,
+        )
+        .unwrap();
+        start();
+        let row = db.get_sync_journal_entry(op, "pack").unwrap().unwrap();
+        assert_eq!(
+            (row.attempts, row.bytes_transferred, row.size),
+            (2, 4, Some(5))
+        );
+        assert_eq!(row.detail_json, entry.detail_json);
+        assert!(row.last_error.is_none());
+        assert!(db.complete_streamed_pack(op, "missing", 7).is_err());
+        db.complete_streamed_pack(op, "pack", 7).unwrap();
+        let row = db.get_sync_journal_entry(op, "pack").unwrap().unwrap();
+        assert_eq!((row.size, row.bytes_transferred), (Some(7), 7));
+        assert!(row.completed_at.is_some());
     }
 
     #[test]

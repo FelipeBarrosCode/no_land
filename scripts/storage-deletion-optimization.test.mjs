@@ -34,6 +34,18 @@ test('reconnection retains confirmed counts without implying completion', () => 
   assert.match(store, /if \(get\(\)\._eventsBound\)/u, 'progress subscriptions are owned once by the application, not the dismissible dialog');
 });
 
+test('remote PC validation and durable file counts bind only to the active local plan', () => {
+  const local = { ...preview, target: 'remote_pc' };
+  for (const [phase, unit] of [['validating', 'checks'], ['deleting', 'items']]) {
+    const sample = event({ deletion: null, phase, unit, completedUnits: 128, totalUnits: 385 });
+    assert.equal(deletionProgressFor(local, sample), sample);
+    assert.equal(deletionProgressFor(preview, sample), null);
+    for (const change of [{ instanceId: 7 }, { operationId: 'stale' }, { unit: 'packs' }, { totalUnits: 0 }]) {
+      assert.equal(deletionProgressFor(local, { ...sample, ...change }), null);
+    }
+  }
+});
+
 test('last confirmed progress age is honest for unknown, stale and future timestamps', () => {
   const now = Date.parse('2026-11-13T21:00:00Z');
   assert.equal(secondsSinceDeletionProgress(null, now), null);

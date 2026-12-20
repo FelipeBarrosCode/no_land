@@ -7,6 +7,7 @@ mod leaf;
 mod pipeline;
 mod planner;
 mod prerequisite;
+mod runtime_relocation;
 #[cfg(test)]
 mod safety_tests;
 
@@ -360,6 +361,7 @@ pub struct RestoreTransaction<'a> {
     active_partials: BTreeSet<PathBuf>,
     published_entries: BTreeSet<usize>,
     verified_files: BTreeMap<usize, VerifiedIdentity>,
+    runtime_relocation: Option<runtime_relocation::Relocation>,
     // Cache lexical resolution only. Parent safety and file identities are still
     // checked at every mutation and again inside the database commit.
     resolved_roots: BTreeMap<String, PathBuf>,
@@ -413,6 +415,7 @@ impl<'a> RestoreTransaction<'a> {
             active_partials: BTreeSet::new(),
             published_entries: BTreeSet::new(),
             verified_files: BTreeMap::new(),
+            runtime_relocation: None,
             resolved_roots: BTreeMap::new(),
             index_generation: None,
             allowed_roots: BTreeSet::new(),
@@ -554,6 +557,11 @@ impl<'a> RestoreTransaction<'a> {
                 "cannot commit restore before every selected file is published".into(),
             ));
         }
+        let relocation = self.runtime_relocation.take();
+        let local_hashes = match &relocation {
+            Some(runtime) => runtime.apply(&mut self)?,
+            None => BTreeMap::new(),
+        };
         let now = chrono::Utc::now();
         let mut associations = Vec::new();
         let mut states = Vec::new();
@@ -563,7 +571,11 @@ impl<'a> RestoreTransaction<'a> {
             for &index in &self.published_entries {
                 let file = &self.plan.manifest.files[index];
                 let root = &self.resolved_roots[&file.logical_root];
-                let destination = join_validated(root, &file.relative_path)?;
+                let relative = self
+                    .roots
+                    .restore_rules
+                    .apply(&file.logical_root, &file.relative_path)?;
+                let destination = join_validated(root, &relative)?;
                 let canonical = destination.to_string_lossy().into_owned();
                 associations.push(RestoredPathAssociationInput {
                     canonical_path: canonical.clone(),
@@ -579,7 +591,7 @@ impl<'a> RestoreTransaction<'a> {
                     .unwrap_or(LogicalPath::new(
                         file.logical_root_parsed()
                             .ok_or_else(|| StateError::UnsafePath(file.logical_root.clone()))?,
-                        &file.relative_path,
+                        relative.as_ref(),
                     ));
                 states.push(FileStateRecord {
                     app_id: self.plan.manifest.app.app_id.clone(),
@@ -592,7 +604,7 @@ impl<'a> RestoreTransaction<'a> {
                     inode: Some(identity.inode),
                     mount_id: Some(identity.device),
                     mode: Some(identity.mode),
-                    content_hash: Some(file.file_hash.clone()),
+                    content_hash: Some(local_hashes.get(&index).unwrap_or(&file.file_hash).clone()),
                     trust: FileStateTrust::Trusted,
                     last_seen_at: now,
                     last_hashed_at: Some(now),
@@ -634,11 +646,14 @@ impl<'a> RestoreTransaction<'a> {
 
         if let Some(db) = self.db {
             let database_started = Instant::now();
-            let result = db.commit_restored_paths(
+            let result = db.commit_restored_paths_with_runtime(
                 &self.plan.manifest.app.app_id,
                 &associations,
                 &states,
                 self.index_generation,
+                relocation
+                    .as_ref()
+                    .map(|r| (r.original.as_str(), r.local.as_str())),
                 |state| {
                     state
                         .canonical_path
@@ -692,7 +707,7 @@ impl<'a> RestoreTransaction<'a> {
 
         let journal = self.journal_snapshot(JournalState::Active);
         let mut first_error = None;
-        record_cleanup_error(self.persist_journal(JournalState::Active), &mut first_error);
+        record_cleanup_error(self.persist_snapshot(&journal), &mut first_error);
         record_cleanup_error(
             rollback_from_journal(&self.plan.staging, &journal),
             &mut first_error,
@@ -750,7 +765,11 @@ impl<'a> RestoreTransaction<'a> {
                     root
                 }
             };
-            let destination = join_validated(&root, &file.relative_path)?;
+            let relative = self
+                .roots
+                .restore_rules
+                .apply(&file.logical_root, &file.relative_path)?;
+            let destination = join_validated(&root, &relative)?;
             if !destinations.insert(destination.clone()) {
                 return Err(StateError::Invalid(format!(
                     "multiple manifest entries resolve to {}",
@@ -773,6 +792,9 @@ impl<'a> RestoreTransaction<'a> {
                         .as_deref()
                         .ok_or_else(|| StateError::Invalid("symlink missing target".into()))?;
                     validate_symlink_target_within_root(&file.relative_path, target)?;
+                    if relative != file.relative_path {
+                        validate_symlink_target_within_root(&relative, target)?;
+                    }
                     fs::read_link(&destination)
                         .map(|existing| existing == Path::new(target))
                         .unwrap_or(false)
@@ -807,6 +829,13 @@ impl<'a> RestoreTransaction<'a> {
             });
         }
 
+        if target == RestoreTarget::Complete
+            && self.plan.mode == RestoreMode::CompleteApplication
+            && self.published_entries.is_empty()
+            && self.priorities.entries.len() == self.plan.manifest.files.len()
+        {
+            self.runtime_relocation = runtime_relocation::Relocation::plan(self, &mut planned)?;
+        }
         let mut tombstones = Vec::new();
         on_checked(planned.len() as u64)?;
         if target == RestoreTarget::Complete && !self.tombstones_applied {
@@ -818,8 +847,19 @@ impl<'a> RestoreTransaction<'a> {
                 let Some(root) = self.roots.resolve(&logical) else {
                     continue;
                 };
-                let root = canonicalize_root_if_present(root)?;
-                let destination = join_validated(&root, &tombstone.relative_path)?;
+                let root = if matches!(logical, LogicalRoot::NolandCustomRoot { .. }) {
+                    for ancestor in root.ancestors() {
+                        validate_directory_component(ancestor)?;
+                    }
+                    root
+                } else {
+                    canonicalize_root_if_present(root)?
+                };
+                let relative = self
+                    .roots
+                    .restore_rules
+                    .apply(&tombstone.logical_root, &tombstone.relative_path)?;
+                let destination = join_validated(&root, &relative)?;
                 validate_parent_chain(&root, &destination)?;
                 if !destinations.insert(destination.clone()) {
                     return Err(StateError::Invalid(format!(
@@ -994,7 +1034,11 @@ impl<'a> RestoreTransaction<'a> {
     }
 
     fn persist_journal(&self, state: JournalState) -> Result<()> {
-        persist_transaction_journal(&self.plan.staging, &self.journal_snapshot(state))?;
+        self.persist_snapshot(&self.journal_snapshot(state))
+    }
+
+    fn persist_snapshot(&self, journal: &RestoreTransactionJournal) -> Result<()> {
+        persist_transaction_journal(&self.plan.staging, journal)?;
         journal::checkpoint(&self.plan.staging)
     }
 

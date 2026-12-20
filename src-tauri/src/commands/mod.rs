@@ -4501,6 +4501,37 @@ pub async fn moonlight_complete_instance_pairing(
             ),
         ));
     }
+    let setup_count = state_snapshot
+        .provisioned_servers
+        .iter()
+        .find(|s| s.instance_id == effective_instance_id)
+        .map_or(0, |s| s.setup_steps.len());
+    if setup_count > 0 {
+        context
+            .emit_progress(
+                &app,
+                crate::models::events::ProvisioningEvent::info(
+                    OrchestrationState::MoonlightSunshinePaired,
+                    "Custom Setup",
+                    Some(format!("Checking {setup_count} saved setup steps.")),
+                ),
+            )
+            .await;
+    }
+    let setup_result =
+        crate::services::custom_setup::automatic(context.inner(), effective_instance_id).await;
+    if let Err(message) = &setup_result {
+        context
+            .emit_progress(
+                &app,
+                crate::models::events::ProvisioningEvent::info(
+                    OrchestrationState::MoonlightSunshinePaired,
+                    "Custom Setup needs attention",
+                    Some(message.clone()),
+                ),
+            )
+            .await;
+    }
     context
         .update_state(|state| {
             if let Some(server) = state
@@ -4568,8 +4599,16 @@ pub async fn moonlight_complete_instance_pairing(
 
     let ready_event = crate::models::events::ProvisioningEvent::info(
         OrchestrationState::Ready,
-        "Setup complete",
-        Some("Your secure streaming connection is ready.".to_string()),
+        if setup_result.is_err() {
+            "Ready with warnings"
+        } else {
+            "Setup complete"
+        },
+        Some(
+            setup_result
+                .err()
+                .unwrap_or_else(|| "Your secure streaming connection is ready.".to_string()),
+        ),
     );
     context.emit_progress(&app, ready_event).await;
 
@@ -4840,7 +4879,7 @@ async fn build_remote_exec_from_state(context: &AppContext) -> Result<RemoteExec
     let ssh_host = state.instance.ssh_host.clone();
     let ssh_port = state.instance.ssh_port;
     let ssh_user = if state.ssh.ssh_username.trim().is_empty() {
-        context.config.audio_target_user.clone()
+        context.config.ssh_user.clone()
     } else {
         state.ssh.ssh_username.clone()
     };
@@ -4872,7 +4911,7 @@ pub(super) async fn build_remote_exec_for_instance(
     }
 
     let ssh_user = if state.ssh.ssh_username.trim().is_empty() {
-        context.config.audio_target_user.clone()
+        context.config.ssh_user.clone()
     } else {
         state.ssh.ssh_username.clone()
     };
@@ -5364,7 +5403,7 @@ pub async fn test_shared_storage_config(
     context: State<'_, AppContext>,
 ) -> Result<String, FrontendError> {
     let remote = build_remote_exec_from_state(context.inner()).await?;
-    let target_user = context.config.audio_target_user.clone();
+    let target_user = context.desktop_username_for_active_instance().await;
     SharedStorageManager::test_configuration(context.inner(), &remote, &target_user).await?;
     Ok("Backblaze B2 configuration is valid".to_string())
 }
@@ -5374,13 +5413,13 @@ pub async fn trigger_instance_backup(
     context: State<'_, AppContext>,
 ) -> Result<BackupStatusResponse, FrontendError> {
     let remote = build_remote_exec_from_state(context.inner()).await?;
-    let target_user = context.config.audio_target_user.clone();
     let instance_id = {
         let state = context.state.read().await;
         state.instance.instance_id.ok_or_else(|| {
             AppError::InvalidInput("No active instance. Start provisioning first.".to_string())
         })?
     };
+    let target_user = context.desktop_username_for_instance(instance_id).await;
     SharedStorageManager::trigger_manual_backup(
         context.inner(),
         &remote,
@@ -5419,12 +5458,14 @@ pub async fn get_instance_storage_browse_snapshot(
     instance_id: u64,
     target: crate::services::shared_storage::browse::BrowseTarget,
     refresh: Option<bool>,
+    picker_only: Option<bool>,
 ) -> Result<crate::models::app_state::SharedStorageBrowseSnapshot, FrontendError> {
-    crate::services::shared_storage::browse::get_snapshot(
+    crate::services::shared_storage::browse::get_projected_snapshot(
         context.inner(),
         instance_id,
         target,
         refresh.unwrap_or(false),
+        picker_only.unwrap_or(false),
     )
     .await
     .map_err(crate::services::shared_storage::browse::frontend_error)
@@ -5684,13 +5725,13 @@ pub async fn setup_instance_backup_schedule(
     context: State<'_, AppContext>,
 ) -> Result<String, FrontendError> {
     let remote = build_remote_exec_from_state(context.inner()).await?;
-    let target_user = context.config.audio_target_user.clone();
     let instance_id = {
         let state = context.state.read().await;
         state.instance.instance_id.ok_or_else(|| {
             AppError::InvalidInput("No active instance. Start provisioning first.".to_string())
         })?
     };
+    let target_user = context.desktop_username_for_instance(instance_id).await;
     SharedStorageManager::setup_scheduled_backup(
         context.inner(),
         &remote,
@@ -5706,7 +5747,7 @@ pub async fn remove_instance_backup_schedule(
     context: State<'_, AppContext>,
 ) -> Result<String, FrontendError> {
     let remote = build_remote_exec_from_state(context.inner()).await?;
-    let target_user = context.config.audio_target_user.clone();
+    let target_user = context.desktop_username_for_active_instance().await;
     SharedStorageManager::remove_scheduled_backup(&remote, &target_user).await?;
     Ok("Scheduled backups are disabled".to_string())
 }
@@ -6014,7 +6055,7 @@ pub async fn apply_instance_display_mode(
         let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
         let state = context.load_state().await;
         let (profile, edid) = desired_display_profile(&state)?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
         let result =
             RemoteDisplayService::apply(&remote, &target_user, profile, &edid, mode).await?;
         let status = result.status.clone();
@@ -6073,7 +6114,7 @@ pub async fn reboot_instance_services(
         .await?;
     let result = async {
         let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
-        let target_user = context.config.audio_target_user.clone();
+        let target_user = context.desktop_username_for_instance(instance_id).await;
         let (endpoint_tx, endpoint_rx) = tokio::sync::watch::channel(remote.clone());
         let refresh_context = context.inner().clone();
         let base_remote = remote.clone();
@@ -6226,7 +6267,7 @@ pub async fn list_remote_upload_folders(
     instance_id: u64,
     path: Option<String>,
 ) -> Result<RemoteFolderListing, FrontendError> {
-    let target_user = context.config.audio_target_user.clone();
+    let target_user = context.desktop_username_for_instance(instance_id).await;
     let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
     let home_path = resolve_remote_home(&remote, &target_user).await?;
     let requested = path
@@ -6302,7 +6343,7 @@ pub async fn upload_paths_to_instance(
     let total_objects = items.iter().map(|item| item.object_count).sum::<u64>();
     let total_bytes = items.iter().map(|item| item.byte_count).sum::<u64>();
     let operation_id = uuid::Uuid::new_v4().to_string();
-    let target_user = context.config.audio_target_user.clone();
+    let target_user = context.desktop_username_for_instance(instance_id).await;
     let remote = build_remote_exec_for_instance(context.inner(), instance_id).await?;
     let home_path = resolve_remote_home(&remote, &target_user).await?;
     let destination_path = if requested_destination.is_absolute() {
@@ -7570,7 +7611,7 @@ pub async fn refresh_state_agent_index(
     .await
     .map_err(|e| crate::errors::AppError::State(e.to_string()))?;
 
-    let target_user = context.config.audio_target_user.clone();
+    let target_user = context.desktop_username_for_instance(instance_id).await;
     ensure_state_agent(&remote, &target_user).await?;
     call_agent_raw(&remote, "RefreshIndex", serde_json::json!({}))
         .await

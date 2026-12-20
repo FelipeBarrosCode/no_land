@@ -66,20 +66,23 @@ export function InstanceCardActions({
     : storageDisabled;
   const storageReasonId = `storage-unavailable-${instance.instanceId}`;
 
-  const handleDestroy = () => setShowDestroyConfirm(true);
+  const handleDestroy = () => {
+    setShowRestartConfirm(false);
+    setShowDestroyConfirm(true);
+  };
 
   return (
-    <div className="space-y-2">
+    <div className="@container space-y-2">
       <div className="grid grid-cols-2 gap-2">
         <Button
-          className="w-full"
+          className="w-full !px-1.5"
           disabled={actionDisabled}
           loading={loadingKey === "provisioning.flow"}
           loadingText={t("instance.launching")}
           onClick={() => onProvisioning(instance.instanceId)}
         >
-          <SpriteIcon icon="play" />
-          <span className="ml-1">{t("instance.provisioning")}</span>
+          <SpriteIcon icon="play" className="@max-[19rem]:hidden" />
+          <span>{t("instance.provisioning")}</span>
         </Button>
 
         <Button
@@ -88,8 +91,8 @@ export function InstanceCardActions({
           disabled={playDisabled}
           onClick={() => onOpenLaunchLibrary(instance.instanceId)}
         >
-          <SpriteIcon icon="play" />
-          <span className="ml-1">{t("common.play")}</span>
+          <SpriteIcon icon="play" className="@max-[19rem]:hidden" />
+          <span>{t("common.play")}</span>
         </Button>
       </div>
 
@@ -125,7 +128,7 @@ export function InstanceCardActions({
         </p>
       )}
 
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-2 gap-2 @min-[24rem]:grid-cols-3">
         <Button
           variant="ghost"
           className="w-full text-[14px]"
@@ -138,7 +141,7 @@ export function InstanceCardActions({
         <Button
           variant="ghost"
           className="w-full text-[14px]"
-          disabled={desktopControlsDisabled || (isDocker && !isRunning)}
+          disabled={desktopControlsDisabled || showDestroyConfirm || (isDocker && !isRunning)}
           loading={loadingKey === "instance.services.reboot"}
           loadingText={isDocker ? translateSource("Restarting desktop…") : translate("generated.6a5b9e2c84b8ffe6")}
           onClick={() => isDocker ? setShowRestartConfirm(true) : onReboot(instance.instanceId)}
@@ -150,7 +153,7 @@ export function InstanceCardActions({
 
         <Button
           variant="ghost"
-          className={`w-full text-[14px] ${showDestroyConfirm ? "text-red-400 border-red-500/50" : ""}`}
+          className={`col-span-2 w-full !px-1.5 text-[14px] @min-[24rem]:col-span-1 ${showDestroyConfirm ? "text-red-400 border-red-500/50" : ""}`}
           disabled={destroyingInstanceId !== null}
           loading={destroyingThisInstance}
           loadingText={translate("generated.81718696be2eed63")}
@@ -159,22 +162,22 @@ export function InstanceCardActions({
           aria-controls={showDestroyConfirm ? `destroy-confirm-${instance.instanceId}` : undefined}
         >
           <SpriteIcon icon="destroy" />
-          <span className="ml-1">{t("instance.destroy")}</span>
+          <span>{t("instance.destroy")}</span>
         </Button>
       </div>
 
       {isDocker && showRestartConfirm && (
         <div id={`restart-confirm-${instance.instanceId}`} className="space-y-2 rounded border border-amber-400/40 bg-amber-400/10 p-3 text-sm text-amber-100">
           <p>{translateSource("Save your work and stop Play first. This restarts the managed KDE desktop, audio, and Sunshine and closes its applications. It does not reboot the container or provider host.")}</p>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap justify-end gap-3">
+            <Button variant="ghost" onClick={() => setShowRestartConfirm(false)}>
+              {translateSource("Cancel")}
+            </Button>
             <Button disabled={desktopControlsDisabled || !isRunning} onClick={() => {
               setShowRestartConfirm(false);
               onReboot(instance.instanceId);
             }}>
               {translateSource("Restart desktop")}
-            </Button>
-            <Button variant="ghost" onClick={() => setShowRestartConfirm(false)}>
-              {translateSource("Cancel")}
             </Button>
           </div>
         </div>

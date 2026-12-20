@@ -21,7 +21,7 @@ use crate::SCHEMA_VERSION;
 
 // Persist a validation obligation, never authority over private data. Legacy
 // readers see at most the already selected source executable, not a broad root.
-const RUNTIME_BINDING_REQUIRED: &str = "runtime-binding-required";
+pub(crate) const RUNTIME_BINDING_REQUIRED: &str = "runtime-binding-required";
 
 #[derive(Clone)]
 pub struct StateDb {
@@ -877,6 +877,30 @@ impl StateDb {
         Ok(rows)
     }
 
+    /// Ownership-only projection for bounded deletion windows. Do not parse
+    /// evidence or confidence histories a second time for every selected leaf.
+    pub fn path_owners(&self, ids: &[i64]) -> Result<HashMap<i64, Vec<AppId>>> {
+        let mut owners = HashMap::<i64, Vec<AppId>>::new();
+        for batch in ids.chunks(900) {
+            let params = std::iter::repeat_n("?", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql =
+                format!("SELECT path_id,app_id FROM path_associations WHERE path_id IN ({params})");
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(batch))
+                .map_err(db_err)?;
+            while let Some(row) = rows.next().map_err(db_err)? {
+                let id: i64 = row.get(0).map_err(db_err)?;
+                let app: String = row.get(1).map_err(db_err)?;
+                owners.entry(id).or_default().push(AppId(app));
+            }
+        }
+        Ok(owners)
+    }
+
     pub fn associations_for_paths(
         &self,
         path_ids: &[i64],
@@ -1332,23 +1356,62 @@ impl StateDb {
         state: &str,
         last_error: Option<&str>,
     ) -> Result<()> {
-        self.lock()?
-            .execute(
-                r#"INSERT INTO sync_journal (operation_id, item_key, direction, state, attempts, last_error, updated_at)
+        self.journal_put_batch(operation_id, [item_key], direction, state, last_error)
+    }
+
+    /// One durable transaction for the commit's already confirmed packs.
+    /// Individual provider completion receipts are persisted separately.
+    pub fn journal_put_batch(
+        &self,
+        operation_id: &str,
+        item_keys: impl IntoIterator<Item = impl AsRef<str>>,
+        direction: &str,
+        state: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let mut keys = item_keys.into_iter().peekable();
+        if keys.peek().is_none() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        {
+            let mut stmt = tx.prepare(r#"INSERT INTO sync_journal (operation_id, item_key, direction, state, attempts, last_error, updated_at)
                    VALUES (?1,?2,?3,?4,1,?5,?6)
                    ON CONFLICT(operation_id, item_key) DO UPDATE SET
                      state=excluded.state,
                      attempts=sync_journal.attempts+1,
                      last_error=excluded.last_error,
-                     updated_at=excluded.updated_at"#,
-                params![operation_id, item_key, direction, state, last_error, now_secs()],
-            )
-            .map_err(db_err)?;
-        Ok(())
+                     updated_at=excluded.updated_at"#).map_err(db_err)?;
+            let now = now_secs();
+            for key in keys {
+                stmt.execute(params![
+                    operation_id,
+                    key.as_ref(),
+                    direction,
+                    state,
+                    last_error,
+                    now
+                ])
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
     }
 
     pub fn remember_chunks_bulk(&self, chunks: &[(String, Option<String>, u64)]) -> Result<()> {
-        if chunks.is_empty() {
+        self.remember_chunk_rows(
+            chunks
+                .iter()
+                .map(|(hash, pack, size)| (hash.as_str(), pack.as_deref(), *size)),
+        )
+    }
+
+    pub fn remember_chunk_rows<'a>(
+        &self,
+        chunks: impl ExactSizeIterator<Item = (&'a str, Option<&'a str>, u64)>,
+    ) -> Result<()> {
+        if chunks.len() == 0 {
             return Ok(());
         }
         let mut conn = self.lock()?;
@@ -1364,7 +1427,7 @@ impl StateDb {
                 .map_err(db_err)?;
             let now = now_secs();
             for (hash, pack_id, size) in chunks {
-                let size = i64::try_from(*size).map_err(|_| {
+                let size = i64::try_from(size).map_err(|_| {
                     StateError::Invalid("chunk size exceeds SQLite integer range".into())
                 })?;
                 stmt.execute(params![hash, pack_id, size, now])
@@ -1376,7 +1439,7 @@ impl StateDb {
     }
 
     pub fn remember_chunk(&self, hash: &str, pack_id: Option<&str>, size: u64) -> Result<()> {
-        self.remember_chunks_bulk(&[(hash.to_string(), pack_id.map(str::to_string), size)])
+        self.remember_chunk_rows(std::iter::once((hash, pack_id, size)))
     }
 
     pub fn known_chunk(&self, hash: &str) -> Result<bool> {
@@ -1708,6 +1771,54 @@ fn row_to_operation(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_batch_rolls_back_on_failed_member_and_counts_retries() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.journal_put("commit", "a", "upload", "pending", None)
+            .unwrap();
+        db.lock().unwrap().execute_batch("CREATE TRIGGER reject_member BEFORE INSERT ON sync_journal WHEN NEW.item_key='bad' BEGIN SELECT RAISE(ABORT,'failed member'); END;").unwrap();
+        assert!(db
+            .journal_put_batch("commit", ["a", "b", "bad"], "upload", "ok", None)
+            .is_err());
+        let rows = || {
+            db.lock().unwrap().query_row("SELECT count(*),sum(attempts),sum(state='ok') FROM sync_journal WHERE operation_id='commit'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap()
+        };
+        assert_eq!(rows(), (1, 1, 0));
+        db.journal_put_batch("commit", ["a", "b"], "upload", "ok", None)
+            .unwrap();
+        assert_eq!(rows(), (2, 3, 2));
+    }
+
+    #[test]
+    #[ignore = "serial on-disk publication journal profile"]
+    fn publication_journal_profile() {
+        let root = std::env::temp_dir().join(format!("commit-journal-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let db = StateDb::open(&root.join("fixture.db")).unwrap();
+        let keys = (0..385)
+            .map(|_| Uuid::new_v4().to_string())
+            .collect::<Vec<_>>();
+        for _ in 0..3 {
+            let id = Uuid::new_v4().to_string();
+            let start = std::time::Instant::now();
+            db.journal_put_batch(&id, &keys, "upload", "ok", None)
+                .unwrap();
+            eprintln!("journal_us={}", start.elapsed().as_micros());
+            let count: i64 = db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sync_journal WHERE operation_id=?1 AND state='ok'",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 385);
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn runtime_binding_requirement_is_durable_but_never_a_scan_root() {

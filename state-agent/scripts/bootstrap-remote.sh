@@ -11,6 +11,11 @@ export NOLAND_STATE_ROOT="${NOLAND_STATE_ROOT:-/var/lib/noland/state}"
 export NOLAND_RUN_ROOT="${NOLAND_RUN_ROOT:-/run/noland}"
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 
+if [[ -n "$TARGET_USER" ]]; then
+  source <(tr -d '\r' < "$SRC/scripts/desktop-binding.sh")
+  resolve_desktop_binding || { echo "Invalid desktop account, group or home." >&2; exit 1; }
+fi
+
 install_build_dependencies() {
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
@@ -119,7 +124,7 @@ fi
 if [[ -f "$PREBUILT/SHA256SUMS" ]]; then
   (cd "$PREBUILT" && sha256sum -c SHA256SUMS)
   check_prebuilt_compatibility "$ARCH"
-  install -m 0755 "$PREBUILT/noland-state-agent" "$BIN"
+  agent_binary="$PREBUILT/noland-state-agent"
   export NOLAND_BPF_OBJECT="$PREBUILT/noland_observer.bpf.o"
 elif [[ ${NOLAND_REQUIRE_PREBUILT:-0} = 1 ]]; then
   echo "Bundled state agent and eBPF object missing for $(uname -m)." >&2
@@ -143,7 +148,7 @@ cd "$SRC"
 rustc --version
 cargo --version
 cargo build --locked --release -p noland-state-agent
-install -m 0755 "$SRC/target/release/noland-state-agent" "$BIN"
+agent_binary="$SRC/target/release/noland-state-agent"
 fi
 
 BPF_OBJECT="$(find_bpf_object)"
@@ -151,8 +156,6 @@ if [[ ! -f "$BPF_OBJECT" ]]; then
   echo "noland_observer.bpf.o not found; build on Linux with clang's BPF backend or set NOLAND_BPF_OBJECT" >&2
   exit 1
 fi
-install -d /usr/local/lib/noland
-install -m 0644 "$BPF_OBJECT" /usr/local/lib/noland/noland_observer.bpf.o
 
 if ! command -v systemctl >/dev/null 2>&1; then
   echo "systemd is required to grant CAP_BPF and CAP_PERFMON without CAP_SYS_ADMIN" >&2
@@ -161,22 +164,88 @@ fi
 if [[ -f "$SRC/systemd/noland-state-agent.service" ]]; then
     require_ebpf_unit_support
     if [[ -n "$TARGET_USER" ]]; then
-      TARGET_GROUP="$(id -gn "$TARGET_USER")"
+      resolve_desktop_binding || exit 1
+      for root in "$NOLAND_STATE_ROOT" "$NOLAND_RUN_ROOT"; do
+        [[ ! -L "$root" ]] || exit 1
+        owner="$(stat -c %u "$root")"
+        if [[ "$owner" != 0 && "$owner" != "$TARGET_UID" ]]; then
+          echo "Agent state belongs to another desktop UID; refusing to reassign it." >&2
+          exit 1
+        fi
+      done
       # The agent applies restores directly into the interactive user's home.
       # Running as uid 0 without CAP_DAC_OVERRIDE cannot access mode-0700 user
       # directories, and granting that capability would unnecessarily broaden
       # the agent's filesystem access. Migrate its private state instead and
       # run it as the target user with only the eBPF capabilities below.
-      systemctl stop noland-state-agent.service >/dev/null 2>&1 || true
+      service_state="$(systemctl show -p ActiveState --value noland-state-agent.service)" || {
+        # Some systemd versions return 4 for a first installation.
+        [[ $? == 4 && "$service_state" == inactive ]] || exit 1
+      }
+      case "$service_state" in
+        active|inactive|failed) ;;
+        *) echo "State-agent is transitioning; retry when idle." >&2; exit 1 ;;
+      esac
+      if [[ "$service_state" == active ]]; then
+        # A preview can hold admission without a managed operation row. Keep
+        # the same kernel lock across stop, including the final health check.
+        python3 -I - "$NOLAND_STATE_ROOT" "$NOLAND_RUN_ROOT" <<'PY'
+import fcntl, json, os, socket, stat, subprocess, sys, uuid
+lock = sys.argv[1] + "/repository-admission.lock"
+flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+try:
+    fd = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o600)
+except FileExistsError:
+    fd = os.open(lock, flags)
+else:
+    owner = os.stat(sys.argv[1])
+    os.fchown(fd, owner.st_uid, owner.st_gid)
+if not stat.S_ISREG(os.fstat(fd).st_mode):
+    sys.exit("Invalid repository admission lock")
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("Repository work is active; retry installation when idle")
+def rpc(method, params):
+    request = {"method": method, "id": str(uuid.uuid4()), "params": params}
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(15)
+        client.connect(sys.argv[2] + "/state-agent.sock")
+        client.sendall(json.dumps(request).encode() + b"\n")
+        client.shutdown(socket.SHUT_WR)
+        frame = client.makefile("rb").readline(4194305)
+    if not frame.endswith(b"\n") or len(frame) > 4194304:
+        sys.exit("Invalid state-agent frame")
+    reply = json.loads(frame)
+    if reply.get("id") != request["id"] or "error" in reply:
+        sys.exit("Unconfirmed state-agent response")
+    return reply["result"]
+
+health = rpc("GetHealth", {})
+count = health.get("active_operations", health.get("unfinished_operations"))
+# Older daemons include interrupted history in unfinished_operations.
+if "active_operations" not in health and type(count) is int and count > 0:
+    rows = rpc("ListRecentOperations", {"projection": "matching", "limit": 1000}).get("operations")
+    if isinstance(rows, list) and len(rows) < 1000 and all(row.get("running") is False for row in rows):
+        count = 0
+if type(count) is not int or count != 0:
+    sys.exit("Cannot confirm idle state-agent; refusing restart")
+subprocess.run(["systemctl", "stop", "noland-state-agent.service"], check=True)
+PY
+      fi
       mkdir -p "$NOLAND_STATE_ROOT" "$NOLAND_RUN_ROOT"
-      chown -R "$TARGET_USER:$TARGET_GROUP" "$NOLAND_STATE_ROOT" "$NOLAND_RUN_ROOT"
+      chown -hR "$TARGET_USER:$TARGET_GROUP" "$NOLAND_STATE_ROOT" "$NOLAND_RUN_ROOT"
       sed \
         -e "s|^ExecStart=|User=$TARGET_USER\nGroup=$TARGET_GROUP\nExecStart=|" \
-        -e "s|Environment=NOLAND_HOME=/home/user|Environment=NOLAND_HOME=/home/$TARGET_USER|" \
+        -e "s|Environment=NOLAND_HOME=/home/user|Environment=NOLAND_HOME=$TARGET_HOME|" \
+        -e "s|^ReadWritePaths=.*|& $TARGET_HOME|" \
         "$SRC/systemd/noland-state-agent.service" > /etc/systemd/system/noland-state-agent.service
     else
       cp "$SRC/systemd/noland-state-agent.service" /etc/systemd/system/noland-state-agent.service
     fi
+    install -d /usr/local/lib/noland
+    install -m 0644 "$BPF_OBJECT" /usr/local/lib/noland/noland_observer.bpf.o
+    install -m 0755 "$agent_binary" "$BIN"
     systemctl daemon-reload
     systemctl enable noland-state-agent.service >/dev/null 2>&1 || true
     systemctl restart noland-state-agent.service >/dev/null 2>&1 || systemctl start noland-state-agent.service
@@ -197,6 +266,10 @@ chown -h root:root /opt/noland/state-agent
 SOCKET_PATH="$NOLAND_RUN_ROOT/state-agent.sock"
 for _ in $(seq 1 30); do
   if [[ -S "$SOCKET_PATH" ]]; then
+    if [[ -n "$TARGET_USER" ]] && ! desktop_binding_matches; then
+      echo "Running state-agent does not match the desktop account and home." >&2
+      exit 1
+    fi
     echo "STATE_AGENT_READY"
     exit 0
   fi

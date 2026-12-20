@@ -172,7 +172,12 @@ def ensure():
 
 if __name__ == "__main__":
     try:
-        ensure()
+        if sys.argv[1:] == ["--check"]:
+            print(json.dumps({"available": compatible()}))
+        elif not sys.argv[1:]:
+            ensure()
+        else:
+            raise RuntimeError("Unknown rclone prerequisite arguments")
     except Exception as error:
         print("Shared Storage requires rclone >= {}: {}".format(VERSION, error), file=sys.stderr)
         sys.exit(1)

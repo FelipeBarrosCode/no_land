@@ -18,6 +18,7 @@ pub(crate) fn commit_restored_paths(
     entries: &[RestoredPathAssociationInput],
     states: &[FileStateRecord],
     observed_generation: Option<i64>,
+    relocation: Option<(&str, &str)>,
     still_verified: &mut impl FnMut(&FileStateRecord) -> bool,
 ) -> Result<usize> {
     let paths: HashSet<_> = entries.iter().map(|e| e.canonical_path.as_str()).collect();
@@ -47,6 +48,32 @@ pub(crate) fn commit_restored_paths(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_err)?;
+    if let Some((original, local)) = relocation {
+        if !paths.contains(local)
+            || tx
+                .execute(
+                    "UPDATE apps SET canonical_executable=?1 WHERE app_id=?2
+             AND canonical_executable IN (?1,?3) AND NOT EXISTS
+             (SELECT 1 FROM apps WHERE canonical_executable=?1 AND app_id<>?2)",
+                    params![local, app_id.as_str(), original],
+                )
+                .map_err(db_err)?
+                != 1
+        {
+            return Err(StateError::Invalid(
+                "runtime executable ownership changed during restore".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO known_roots(app_id,kind,canonical_path) VALUES (?1,?2,?3)",
+            params![
+                app_id.as_str(),
+                crate::store::RUNTIME_BINDING_REQUIRED,
+                local
+            ],
+        )
+        .map_err(db_err)?;
+    }
     let generation: i64 = tx
         .query_row(
             "SELECT generation FROM capture_generations WHERE app_id=?1",

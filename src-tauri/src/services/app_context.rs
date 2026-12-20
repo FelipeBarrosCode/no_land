@@ -112,10 +112,46 @@ pub fn rental_fingerprint(offer: &OfferCandidate, state: &PersistedAppState) -> 
     noland_mcp::policy::fingerprint(&serde_json::json!({
         "offer":offer,"storageGb":state.server_preferences.storage_gb,"template":state.server_preferences.template_hash,
         "account":noland_mcp::policy::fingerprint(&state.credentials.vast_api_key),
+        "customSetupRevision":state.custom_setup.revision,
     }).to_string())
 }
 
 impl AppContext {
+    /// Resolve the desktop account bound to this machine, falling back to the
+    /// configured legacy account for machines created before identity persistence.
+    pub async fn desktop_username_for_instance(&self, instance_id: u64) -> String {
+        let state = self.state.read().await;
+        state
+            .provisioned_servers
+            .iter()
+            .find(|server| server.instance_id == instance_id)
+            .and_then(|server| server.desktop_username.clone())
+            .or_else(|| {
+                (state.instance.instance_id == Some(instance_id))
+                    .then(|| state.instance.desktop_username.clone())
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.config.audio_target_user.clone())
+    }
+
+    pub async fn desktop_username_for_active_instance(&self) -> String {
+        let state = self.state.read().await;
+        state
+            .instance
+            .desktop_username
+            .clone()
+            .or_else(|| {
+                state.instance.instance_id.and_then(|instance_id| {
+                    state
+                        .provisioned_servers
+                        .iter()
+                        .find(|server| server.instance_id == instance_id)
+                        .and_then(|server| server.desktop_username.clone())
+                })
+            })
+            .unwrap_or_else(|| self.config.audio_target_user.clone())
+    }
+
     pub fn new(
         config: AppConfig,
         state_store: Arc<dyn StateStore>,
@@ -293,5 +329,44 @@ impl AppContext {
 
     pub fn emit_shared_storage_restore_completed(&self, event: SharedStorageRestoreCompletedEvent) {
         let _ = self.shared_storage_restore_completed.send(event);
+    }
+}
+
+#[cfg(test)]
+mod desktop_username_tests {
+    use super::*;
+    use crate::{
+        models::app_state::ProvisionedServerState,
+        services::{app_config::AppConfig, state_store::JsonStateStore},
+    };
+
+    #[tokio::test]
+    async fn desktop_username_lookup_is_machine_scoped_and_legacy_safe() {
+        let root = tempfile::tempdir().unwrap();
+        let config = AppConfig::default();
+        let store = Arc::new(JsonStateStore::new(
+            root.path().join("state.json"),
+            config.state_schema_version,
+        ));
+        let mut state = PersistedAppState::default();
+        let mut server = ProvisionedServerState::new(42);
+        server.desktop_username = Some("profile_player".into());
+        state.provisioned_servers.push(server);
+        state.instance.instance_id = Some(42);
+        state.instance.desktop_username = Some("profile_player".into());
+        let context = AppContext::new(config, store, state);
+
+        assert_eq!(
+            context.desktop_username_for_instance(42).await,
+            "profile_player"
+        );
+        assert_eq!(
+            context.desktop_username_for_instance(99).await,
+            context.config.audio_target_user
+        );
+        assert_eq!(
+            context.desktop_username_for_active_instance().await,
+            "profile_player"
+        );
     }
 }

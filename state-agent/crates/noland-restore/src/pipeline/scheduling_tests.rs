@@ -67,12 +67,7 @@ fn synthetic(root: &Path, layout: &[Vec<usize>]) -> (RestorePlan, Vec<PackIndexE
 }
 
 fn jobs(plan: &RestorePlan, index: &[PackIndexEntry], eligible: &[usize]) -> Vec<PackJob> {
-    let needed = eligible
-        .iter()
-        .flat_map(|&index| &plan.manifest.files[index].chunks)
-        .map(|chunk| chunk.hash.clone())
-        .collect();
-    pack_jobs(plan, &plan.priority_plan(), index, &needed, |index| {
+    pack_jobs(plan, &plan.priority_plan(), index, None, |index| {
         eligible.binary_search(&index).is_ok()
     })
     .unwrap()
@@ -169,8 +164,7 @@ fn large_sparse_scheduling_workload() {
         .collect::<Vec<_>>();
     let (plan, index) = synthetic(&root, &layout);
     let eligible = scheduler::Eligibility::new(count, 0..count);
-    let needed = index.iter().map(|entry| entry.chunk_hash.clone()).collect();
-    let jobs = pack_jobs(&plan, &plan.priority_plan(), &index, &needed, |index| {
+    let jobs = pack_jobs(&plan, &plan.priority_plan(), &index, None, |index| {
         eligible.contains(index)
     })
     .unwrap();
@@ -346,6 +340,25 @@ fn bounded_graph_and_overflowing_coalesced_hints_fall_back_without_losing_jobs()
 }
 
 #[test]
+fn bitmap_and_fallback_select_one_record_for_repeated_chunk() {
+    let root = test_dir("bitmap-fallback");
+    let (plan, index) = synthetic(&root, &[vec![0, 0], vec![1], vec![0]]);
+    let precise = jobs(&plan, &index, &[0, 2]);
+    let needed = BTreeSet::from([plan.manifest.files[0].chunks[0].hash.clone()]);
+    let fallback = pack_jobs(&plan, &plan.priority_plan(), &index, Some(&needed), |_| {
+        true
+    })
+    .unwrap();
+    for selected in [precise, fallback] {
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].selected_chunk_references, 3);
+        assert_eq!(selected[0].entries.len(), 1);
+        assert!(needed.contains(&selected[0].entries[0].chunk_hash));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reused_preflight_files_do_not_supply_priority_or_pressure_even_with_shared_hashes() {
     let root = test_dir("scheduling-reused");
     let (mut plan, index) = synthetic(&root, &[vec![0, 1], vec![0, 2]]);
@@ -395,6 +408,25 @@ fn preflight_bitmap_is_compact_precise_and_has_a_hard_allocation_ceiling() {
         oversized.contains(123),
         "overflow retains baseline needed-hash filtering"
     );
+}
+
+#[tokio::test]
+async fn immediate_download_refills_do_not_bypass_an_admitted_failure() {
+    let polled = Mutex::new(Vec::new());
+    let error = run_weighted((0..32).map(|id| (id, 1)).collect(), 3, 3, |id| {
+        let polled = &polled;
+        async move {
+            polled.lock().unwrap().push(id);
+            if id == 1 {
+                return Err(StateError::Storage("peer failed".into()));
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("peer failed"));
+    assert_eq!(*polled.lock().unwrap(), [0, 1]);
 }
 
 #[test]
@@ -754,7 +786,8 @@ async fn baseline_and_dynamic_authenticated_retry_shared_repeated_and_reused_fil
             final_progress.verified_bytes,
             final_progress.assembled_bytes
         );
-        assert_eq!(report.io.readback_bytes, payloads[2].len() as u64);
+        // [4, 5, 4] extends its prefix through 5, leaving only the repeated 4.
+        assert_eq!(report.io.readback_bytes, payloads[2].len() as u64 / 3);
         assert_eq!(
             report.io.readback_out_of_order_bytes,
             report.io.readback_bytes
@@ -959,7 +992,8 @@ fn synthetic_baseline_dynamic_equivalence_reduces_eviction_readback_and_unfinish
         fs::remove_dir_all(root).unwrap();
     }
     assert_eq!(results[0].hash_state_evictions, 64);
-    assert_eq!(results[0].readback_bytes, 129 * 8);
+    // The three-chunk file survives pressure; all 64 victims have two chunks.
+    assert_eq!(results[0].readback_bytes, 64 * 2 * 8);
     assert_eq!(results[1].hash_state_evictions, 0);
     assert_eq!(results[1].readback_bytes, 0);
     assert_eq!(results[0].peak_unfinished_files, 192);

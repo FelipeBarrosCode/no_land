@@ -56,7 +56,11 @@ async fn prepare(
     noland_mcp::core::private_directory(&known).map_err(|e| e.to_string())?;
     remote
         .automation_command(
-            &helper(&remote, &context.config.audio_target_user, as_root),
+            &helper(
+                &remote,
+                &context.desktop_username_for_instance(id).await,
+                as_root,
+            ),
             &known.join(id.to_string()),
         )
         .map_err(|e| e.to_string())

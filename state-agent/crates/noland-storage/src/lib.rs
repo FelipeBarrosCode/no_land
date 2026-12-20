@@ -19,8 +19,9 @@ pub use adaptive::AdaptiveConcurrency;
 pub use commit::{
     commit_bundle, commit_bundle_with_index, commit_bundle_with_index_for_operation,
     commit_bundle_with_pack_index_for_operation, commit_checkpoint, commit_seal, load_catalog,
-    read_committed_manifest, read_pack_index, read_pack_index_for_operation,
-    update_catalog_with_bundle, upload_packs_for_operation, CatalogStore, PackUploadSession,
+    read_committed_manifest, read_committed_manifest_exact, read_pack_index,
+    read_pack_index_for_operation, update_catalog_with_bundle, upload_packs_for_operation,
+    CatalogStore, PackUploadSession,
 };
 pub use deletion::{bundle_is_deleted, delete_bundle, BundleDeletion};
 pub use fetch::{MetadataReadMetrics, MAX_SMALL_READ_BYTES};
@@ -45,11 +46,11 @@ pub use rclone::{
     RcloneCommandBuilder, RcloneStorage,
 };
 pub use reclamation::{
-    converge_application, execute_full_deletion, execute_full_deletion_observed,
-    load_full_deletion, pending_deletions, prepare_application_deletion, prepare_full_deletion,
-    prepare_full_deletion_selected, retired_pack_ids, BackupRetention, DeletionCommandMetrics,
-    DeletionObserver, DeletionPhaseMetrics, DeletionProgress, FullDeletionPlan,
-    PrevalidatedDeletion,
+    converge_application, converge_application_observed, execute_full_deletion,
+    execute_full_deletion_observed, load_full_deletion, pending_deletions,
+    prepare_application_deletion, prepare_full_deletion, prepare_full_deletion_selected,
+    retired_pack_ids, BackupRetention, DeletionCommandMetrics, DeletionObserver,
+    DeletionPhaseMetrics, DeletionProgress, FullDeletionPlan, PrevalidatedDeletion,
 };
 pub use rolling::{RollingUploadWindow, UploadReservation};
 pub use stream::StreamTransferDiagnostics;
@@ -289,8 +290,8 @@ pub trait SharedStorageProvider: Send + Sync {
             "provider does not support explicit deletion".into(),
         ))
     }
-    /// Only the full-deletion executor can construct this capability, after its
-    /// preflight barrier. It must still verify absence before counting completion.
+    /// Only the preflighted executor or authenticated claim owner can construct
+    /// this capability. They still verify absence before counting completion.
     async fn delete_prevalidated(&self, object: &PrevalidatedDeletion) -> Result<()> {
         self.delete_object(object.key()).await
     }
@@ -299,6 +300,11 @@ pub trait SharedStorageProvider: Send + Sync {
     }
     fn deletion_concurrency(&self) -> usize {
         4
+    }
+    /// Total control requests including read-only probes. Providers must
+    /// explicitly opt into extra read headroom beyond their deletion slots.
+    fn deletion_control_slots(&self) -> usize {
+        self.deletion_concurrency()
     }
     async fn remove_empty_bundle(
         &self,

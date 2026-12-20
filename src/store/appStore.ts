@@ -822,6 +822,24 @@ function applySharedStorageProgress(
     const action = state.backgroundStorageAction;
     if (action?.key === "instance.storage.delete") {
       if (!action.deletionPlan || !deletionProgressFor(action.deletionPlan, event)) return {};
+      if (action.deletionPlan.target === "remote_pc") {
+        const done = event.completedUnits!;
+        const total = event.totalUnits!;
+        return {
+          backgroundStorageAction: {
+            ...action,
+            stage: event.state,
+            label: event.state === "MONITORING_PAUSED" ? translate("storage.monitoringPaused")
+              : event.state === "RECONNECTING" && event.message ? event.message
+              : event.phase === "validating" ? translate("storage.delete.phase.validating")
+              : translate("storage.delete.working"),
+            detail: `${done.toLocaleString()} / ${total.toLocaleString()}`,
+            mode: "determinate",
+            progress: done / total * 100,
+            cancellable: false,
+          },
+        };
+      }
       const deletion = event.deletion!;
       const validating = deletion.phase === "validating";
       const verifying = deletion.phase === "verifying" && deletion.verified_objects != null;
@@ -2526,7 +2544,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       await runInstanceTask({
         key: "instance.storage.delete",
         label: translate("storage.delete.working"),
-        detail: translate("storage.delete.quotaNote"),
+        detail: preview.target === "cloud" ? translate("storage.delete.quotaNote") : undefined,
         instanceId,
         deletionPlan: { instanceId, planId: preview.planId, target: preview.target },
         background: true,

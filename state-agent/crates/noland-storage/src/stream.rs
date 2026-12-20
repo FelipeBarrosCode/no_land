@@ -8,7 +8,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncRead;
 
 use crate::{DownloadObserver, DownloadStreamConsumer};
 use noland_state_core::{Result, StateError};
@@ -404,6 +404,35 @@ async fn observed_wait<T>(
     }
 }
 
+/// Pipes often deliver much less than a decoder block. Drain only bytes
+/// already available, without a second wait or an extra read-ahead buffer.
+/// Return EOF/errors separately so bytes are accounted before terminating.
+async fn read_ready_block(
+    reader: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+) -> (usize, Option<std::io::Result<()>>) {
+    use std::{future::poll_fn, pin::Pin, task::Poll};
+    use tokio::io::ReadBuf;
+    poll_fn(|cx| {
+        let mut buf = ReadBuf::new(buffer);
+        for _ in 0..32 {
+            let before = buf.filled().len();
+            match Pin::new(&mut *reader).poll_read(cx, &mut buf) {
+                Poll::Pending if before == 0 => return Poll::Pending,
+                Poll::Pending => break,
+                Poll::Ready(Err(error)) => return Poll::Ready((before, Some(Err(error)))),
+                Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                    return Poll::Ready((before, Some(Ok(()))))
+                }
+                Poll::Ready(Ok(())) if buf.remaining() == 0 => break,
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        Poll::Ready((buf.filled().len(), None))
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_attempt(
     reader: &mut (impl AsyncRead + Unpin),
@@ -425,7 +454,7 @@ pub(crate) async fn read_attempt(
     loop {
         peers_observed.begin_read();
         let (read, receive) = observed_wait(
-            tokio::time::timeout(policy.idle_timeout, reader.read(&mut buffer)),
+            tokio::time::timeout(policy.idle_timeout, read_ready_block(reader, &mut buffer)),
             observer,
             diagnostics,
             true,
@@ -436,10 +465,11 @@ pub(crate) async fn read_attempt(
         .map_err(StreamReadFailure::Local)?;
         peers_observed.sample();
         diagnostics.network_wait_us = diagnostics.network_wait_us.saturating_add(micros(receive));
-        let count = read
-            .map_err(|_| StreamReadFailure::Idle)?
-            .map_err(|error| StreamReadFailure::Local(error.into()))?;
+        let (count, terminal) = read.map_err(|_| StreamReadFailure::Idle)?;
         if count == 0 {
+            if let Some(Err(error)) = terminal {
+                return Err(StreamReadFailure::Local(error.into()));
+            }
             return Ok(diagnostics.attempt_bytes);
         }
         if diagnostics.attempt_bytes == 0 {
@@ -465,6 +495,9 @@ pub(crate) async fn read_attempt(
         peers_observed.sample();
         diagnostics.consumer_us = diagnostics.consumer_us.saturating_add(micros(consumed));
         accepted.map_err(StreamReadFailure::Local)?;
+        if let Some(Err(error)) = terminal {
+            return Err(StreamReadFailure::Local(error.into()));
+        }
         if last_observation.elapsed() >= Duration::from_millis(500) {
             diagnostics.phase = "receiving".into();
             observe(observer, diagnostics).map_err(StreamReadFailure::Local)?;
@@ -486,6 +519,11 @@ pub(crate) async fn read_attempt(
             )
         {
             return Err(StreamReadFailure::SlowPeer);
+        }
+        // Account for the last payload in the same peer window even if its
+        // EOF was already available in this poll.
+        if terminal.is_some() {
+            return Ok(diagnostics.attempt_bytes);
         }
     }
 }
@@ -583,6 +621,40 @@ mod tests {
         assert_eq!(diagnostics.queued_transfer_requests, 0);
         assert_eq!(diagnostics.controller_epoch, 0);
         assert_eq!(diagnostics.attempt, 2);
+    }
+
+    #[tokio::test]
+    async fn ready_pipe_fragments_share_one_dispatch_without_hiding_a_trailing_error() {
+        struct Fragmented(u8);
+        impl AsyncRead for Fragmented {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.0 == 17 {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+                }
+                buf.put_slice(&[self.0; 4096]);
+                self.0 += 1;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut block = vec![0; 256 * 1024];
+        let (bytes, error) = read_ready_block(&mut Fragmented(0), &mut block).await;
+        assert_eq!(bytes, 17 * 4096);
+        assert_eq!(
+            error.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        let mut short = b"tail".as_slice();
+        assert!(matches!(
+            read_ready_block(&mut short, &mut [0; 8]).await,
+            (4, Some(Ok(())))
+        ));
+        for (i, chunk) in block[..bytes].chunks_exact(4096).enumerate() {
+            assert!(chunk.iter().all(|&x| x == i as u8));
+        }
     }
 
     #[tokio::test]

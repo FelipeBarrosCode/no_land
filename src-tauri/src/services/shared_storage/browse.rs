@@ -190,12 +190,15 @@ fn scope_binding(
         "machineId": server.and_then(|server| server.machine_id.as_deref())
             .or_else(|| current.and_then(|instance| instance.machine_id.as_deref())),
         "provider": context.config.vast_base_url,
-        "targetUser": context.config.audio_target_user,
+        "targetUser": server
+            .and_then(|server| server.desktop_username.as_deref())
+            .unwrap_or(&context.config.audio_target_user),
     }));
     (scope, revision)
 }
 
 struct FrozenBrowse {
+    picker_only: bool,
     docker: bool,
     target: BrowseTarget,
     instance_id: u64,
@@ -221,6 +224,7 @@ impl FrozenBrowse {
             (None, None)
         };
         Ok(Self {
+            picker_only: false,
             docker: super::docker_upload::selected_in_state(state, instance_id),
             target,
             instance_id,
@@ -241,6 +245,17 @@ pub async fn get_snapshot(
     target: BrowseTarget,
     refresh: bool,
 ) -> AppResult<SharedStorageBrowseSnapshot> {
+    get_projected_snapshot(context, instance_id, target, refresh, false).await
+}
+
+pub async fn get_projected_snapshot(
+    context: &AppContext,
+    instance_id: u64,
+    target: BrowseTarget,
+    refresh: bool,
+    picker_only: bool,
+) -> AppResult<SharedStorageBrowseSnapshot> {
+    let picker_only = picker_only && target == BrowseTarget::Cloud;
     let started = Instant::now();
     let cache = cache_for(context);
     let (scope, revision, frozen) = {
@@ -251,8 +266,14 @@ pub async fn get_snapshot(
             .transpose()?;
         (scope, revision, frozen)
     };
+    // Never serve a compact picker response to full-history callers.
+    let cache_key = if picker_only {
+        cache.binding(&("cloud-picker-v1", &scope))
+    } else {
+        scope.clone()
+    };
     if !refresh {
-        let snapshot = cache.peek(&scope);
+        let snapshot = cache.peek(&cache_key);
         tracing::info!(
             event = "shared_storage_browse_request",
             instance_id,
@@ -266,11 +287,12 @@ pub async fn get_snapshot(
         return Ok(snapshot);
     }
 
-    let frozen = frozen.expect("fresh request captures inputs");
+    let mut frozen = frozen.expect("fresh request captures inputs");
+    frozen.picker_only = picker_only;
     let owned_context = context.clone();
     let owned_scope = scope.clone();
     let owned_cache = cache.clone();
-    let outcome = cache.refresh(scope.clone(), revision, move |request_id| async move {
+    let outcome = cache.refresh(cache_key, revision, move |request_id| async move {
         let started = Instant::now();
         tracing::info!(
             event = "shared_storage_browse_request",
@@ -395,10 +417,10 @@ async fn load_frozen(
             let mut active = active.clone();
             super::faststore::authorize(&mut active, true).await?;
             let key = frozen.master.as_ref().expect("cloud key");
-            Some(super::agent_handoff::catalog_browse_params(
-                &active,
-                &hex::encode(key.0),
-            )?)
+            let mut params =
+                super::agent_handoff::catalog_browse_params(&active, &hex::encode(key.0))?;
+            params["picker_only"] = json!(frozen.picker_only);
+            Some(params)
         } else {
             None
         };
@@ -424,19 +446,21 @@ async fn load_frozen(
                 &remote,
                 &active,
                 std::str::from_utf8(&key_hex.0).expect("hex encoding"),
+                frozen.picker_only,
             )
             .await;
             let catalog = catalog?;
             parse_agent_catalog(&catalog)?;
-            Ok(catalog_to_entries(&catalog))
+            Ok(super::agent_handoff::project_catalog(
+                &catalog,
+                frozen.picker_only,
+            ))
         }
         BrowseTarget::RemotePc => {
-            SharedStorageManager::list_agent_apps(
-                context,
-                &remote,
-                &context.config.audio_target_user,
-            )
-            .await
+            let desktop_username = context
+                .desktop_username_for_instance(frozen.instance_id)
+                .await;
+            SharedStorageManager::list_agent_apps(context, &remote, &desktop_username).await
         }
     };
     tracing::info!(
@@ -522,7 +546,7 @@ async fn resolve_frozen_remote(
         ssh_host: host,
         ssh_port: instance.ssh_port,
         ssh_user: if frozen.ssh.ssh_username.trim().is_empty() {
-            context.config.audio_target_user.clone()
+            context.config.ssh_user.clone()
         } else {
             frozen.ssh.ssh_username.clone()
         },
@@ -593,7 +617,7 @@ async fn load_local_metadata(
         })?;
     let storage = noland_storage::RcloneStorage::try_from_session(&session, &config)
         .map_err(|_| AppError::State("The connected provider cannot create a metadata browse session. Reconnect it and retry.".into()))?;
-    let entries = load_provider_metadata(&storage, master).await?;
+    let entries = load_provider_metadata(&storage, master, frozen.picker_only).await?;
     let metrics = storage.operation_metrics();
     tracing::info!(
         event = "shared_storage_browse_stage",
@@ -614,6 +638,7 @@ async fn load_local_metadata(
 async fn load_provider_metadata(
     storage: &dyn noland_storage::SharedStorageProvider,
     master: &noland_crypto::MasterKey,
+    picker_only: bool,
 ) -> AppResult<Vec<SharedStorageObjectEntry>> {
     let (catalog, pending) = tokio::try_join!(
         async {
@@ -625,6 +650,15 @@ async fn load_provider_metadata(
                 .map_err(|_| AppError::State("Pending cloud deletion metadata could not be authenticated. Refresh again before selecting cloud options.".into()))
         },
     )?;
+    let mut catalog = catalog;
+    if picker_only {
+        for app in &mut catalog.apps {
+            let head = app
+                .latest_complete_bundle_id
+                .unwrap_or(app.latest_bundle_id);
+            app.bundles.retain(|bundle| bundle.bundle_id == head);
+        }
+    }
     let mut catalog = serde_json::to_value(catalog)?;
     catalog["pending_deletions"] = json!(pending
         .iter()
@@ -992,11 +1026,15 @@ mod tests {
         )
         .unwrap();
         let storage = noland_storage::LocalStorage::new(&root.0);
-        let entries = load_provider_metadata(&storage, &master).await.unwrap();
+        let entries = load_provider_metadata(&storage, &master, true)
+            .await
+            .unwrap();
         let selected = format!("/catalog/example/{bundle_id}");
         assert!(entries.iter().any(|entry| entry.path == selected));
         assert!(
-            load_provider_metadata(&storage, &wrong_key).await.is_err(),
+            load_provider_metadata(&storage, &wrong_key, true)
+                .await
+                .is_err(),
             "a wrong key must never become a successful empty catalog"
         );
 
@@ -1010,7 +1048,9 @@ mod tests {
         let deletions = root.0.join("deletions/bundles");
         std::fs::create_dir_all(&deletions).unwrap();
         std::fs::write(deletions.join(format!("{bundle_id}.enc")), sealed.envelope).unwrap();
-        let entries = load_provider_metadata(&storage, &master).await.unwrap();
+        let entries = load_provider_metadata(&storage, &master, false)
+            .await
+            .unwrap();
         assert!(!entries.iter().any(|entry| entry.path == selected));
     }
 }

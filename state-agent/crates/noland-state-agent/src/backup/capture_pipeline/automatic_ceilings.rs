@@ -22,6 +22,7 @@ fn current_budget(
 fn saved_state(jobs: &[(HashJob, Identity)], hashing: usize, packing: usize) -> State {
     State {
         streaming: false,
+        elastic: false,
         jobs: jobs.to_vec(),
         ranges: (0..jobs.len()).map(|index| (index, index + 1)).collect(),
         snapshot: None,

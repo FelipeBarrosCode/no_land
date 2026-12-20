@@ -24,10 +24,11 @@ test('source fallback includes the BPF and microphone build prerequisites', () =
   }
   assert.equal(plan.length, new Set(plan).size);
 });
-test('both provisioning paths install rclone and xclip', () => {
+test('both provisioning paths install xclip and prerequisites for verified rclone instead of distro rclone', () => {
   for (const prebuilt of [0, 1]) {
     const plan = packages(prebuilt);
-    assert.ok(plan.includes('rclone'));
+    assert.ok(!plan.includes('rclone'));
+    for (const name of ['curl', 'ca-certificates', 'python3']) assert.ok(plan.includes(name));
     assert.ok(plan.includes('xclip'));
   }
 });

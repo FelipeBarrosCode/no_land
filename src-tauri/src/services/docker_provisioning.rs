@@ -69,6 +69,7 @@ pub(crate) enum ProvisionStage {
     StartSunshine,
     StartRelay,
     PairMoonlight,
+    CustomSetup,
     Complete,
     InstallDefaultApps,
     InstallSharedStorage,
@@ -80,6 +81,14 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     let context = &job.context;
     let snapshot = &job.initial;
     let instance_id = job.instance_id;
+    let desktop_username = snapshot
+        .provisioned_servers
+        .iter()
+        .find(|server| server.instance_id == instance_id)
+        .and_then(|server| server.desktop_username.as_deref())
+        .unwrap_or("noland-stream");
+    super::platform_credentials::validate_desktop_username(desktop_username)
+        .map_err(AppError::InvalidInput)?;
     let instance = job
         .stage(ProvisionStage::VerifyRental, async {
             // Validate the local client before spending time changing the rental.
@@ -259,7 +268,7 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
                 &known_hosts,
                 instance_id,
                 "NOLAND_SUNSHINE_STARTUP_V1",
-                &desktop_command(&configuration, &edid, "replace-configure"),
+                &desktop_command(&configuration, &edid, "replace-configure", desktop_username),
                 Duration::from_secs(115),
             )
             .await?;
@@ -267,6 +276,30 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
         })
         .await?;
     job.stage(ProvisionStage::InstallSharedStorage, async {
+        job.check_authorization().await?;
+        // Keep the rental's pinned SSH transport and allocation check for the
+        // helper, including when the state-agent artifact is already installed.
+        let helper = format!(
+            r#"if ready=$(python3 -I -B - <<'NOLAND_RCLONE_PY'
+{}
+NOLAND_RCLONE_PY
+) && [ "$ready" = RCLONE_READY ]; then
+    printf 'NOLAND_RCLONE_V1 %s started\n' "$nonce"
+else
+    printf 'NOLAND_RCLONE_V1 %s rclone_failed\n' "$nonce"
+    exit 1
+fi"#,
+            super::shared_storage::RCLONE_INSTALLER
+        );
+        run_scoped_step(
+            &remote,
+            &known_hosts,
+            instance_id,
+            "NOLAND_RCLONE_V1",
+            &helper,
+            Duration::from_secs(240),
+        )
+        .await?;
         job.check_authorization().await?;
         let uploaded = upload_artifact(
             &remote,
@@ -286,7 +319,7 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     })
     .await?;
     job.stage(ProvisionStage::StartSunshine, async {
-        let startup = desktop_command(&configuration, &edid, "replace-start");
+        let startup = desktop_command(&configuration, &edid, "replace-start", desktop_username);
         run_scoped_step(
             &remote,
             &known_hosts,
@@ -381,13 +414,42 @@ async fn run(job: &jobs::Run, moonlight: &MoonlightManager) -> AppResult<()> {
     }
     paired?;
     stopped?;
+    if snapshot
+        .provisioned_servers
+        .iter()
+        .any(|s| s.instance_id == instance_id && !s.setup_steps.is_empty())
+    {
+        job.stage(ProvisionStage::CustomSetup, async {
+            // The allocation recorded before wait_for_rental can still have a pending SSH endpoint.
+            context
+                .update_state(|state| {
+                    if let Some(server) = state
+                        .provisioned_servers
+                        .iter_mut()
+                        .find(|s| s.instance_id == instance_id)
+                    {
+                        server.ssh_host.clone_from(&instance.ssh_host);
+                        server.ssh_port = instance.ssh_port;
+                    }
+                })
+                .await?;
+            if let Err(message) = super::custom_setup::automatic(context, instance_id).await {
+                job.update(|snapshot| snapshot.custom_setup_warning = Some(message))
+                    .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
     // Pairing/control access is not evidence of decoded video or delivered input.
     Ok(())
 }
 
-fn desktop_command(configuration: &str, edid: &str, phase: &str) -> String {
+fn desktop_command(configuration: &str, edid: &str, phase: &str, username: &str) -> String {
     let timeout = if phase == "replace-start" { 215 } else { 100 };
-    format!("timeout --kill-after=3s {timeout}s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
+    // argv[5] is the optional GPU bus ID. Leave it empty for single-GPU
+    // selection so the desktop username reaches argv[6].
+    format!("timeout --kill-after=3s {timeout}s python3 -I -B - \"$1\" '{configuration}' {phase} '{edid}' '' '{username}' <<'NOLAND_STARTUP_PY'\n{SUNSHINE_STARTUP}\nNOLAND_STARTUP_PY")
 }
 
 struct RelayCleanup(Option<super::docker_stream_transport::RelaySession>);
@@ -638,7 +700,7 @@ async fn run_scoped_step(
                 Some("managed_runtime_required") => Err(AppError::Provisioning("The expected managed NVIDIA Xorg desktop manifest was not found or did not match. Resume to revalidate desktop configuration before installing apps.".into())),
                 Some("wrong_rental") => Err(AppError::Provisioning("The application runtime belongs to a different rental or its ownership record changed. Existing data was retained; review the allocation and runtime manifests before resuming.".into())),
                 Some("proot_probe_failed" | "bottles_compatibility_failed") => Err(AppError::Provisioning("The non-root PRoot application compatibility probe failed. Check /opt/noland/runtime/default-apps/last-status.log; no native or sandbox-disabling fallback was attempted.".into())),
-                Some("account_changed") => Err(AppError::Provisioning("The managed desktop account no longer matches its manifest. Review the noland-stream UID, GID, home and nologin shell before resuming; the installer did not replace the account.".into())),
+                Some("account_changed") => Err(AppError::Provisioning("The managed desktop account no longer matches its manifest. Review its UID, GID, home and nologin shell before resuming; the installer did not replace the account.".into())),
                 Some("unsafe_path") => Err(AppError::Provisioning("A managed runtime or app path failed ownership, permissions or file-safety checks. Review /opt/noland/runtime before resuming; do not bypass these checks.".into())),
                 Some("busy") => Err(AppError::Provisioning("Another managed desktop or default-app operation holds the startup lock. Wait for it to finish, then Resume.".into())),
                 Some("flatpak_missing") => Err(AppError::Provisioning("The Flatpak prerequisite is missing at /usr/bin/flatpak. Resume to rerun container preparation; if it remains missing, check the prerequisite installation.".into())),
@@ -661,6 +723,7 @@ async fn run_scoped_step(
         }
         match result {
             Some("started") if status.success() && sent.is_ok() => Ok(()),
+            Some("rclone_failed") => Err(AppError::Provisioning("Could not prepare the verified Shared Storage rclone. Check access to downloads.rclone.org and wait for active transfers to finish, then Resume.".into())),
             Some("session_not_ready") => Err(AppError::Provisioning("The managed desktop, audio, or Sunshine service failed to start. Bounded service logs are retained under /opt/noland/runtime/control/ on the rental.".into())),
             Some("configuration_changed") => Err(AppError::Provisioning("The installed managed desktop has a different configuration. It was retained without restarting or overwriting the existing session.".into())),
             Some("missing_tools") => Err(AppError::Provisioning("The container desktop dependencies were not installed completely.".into())),
@@ -1233,6 +1296,16 @@ fn parse_setup_result(output: &[u8], nonce: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_startup_command_uses_the_frozen_profile_username() {
+        for phase in ["replace-configure", "replace-start"] {
+            let command = desktop_command("Y29uZmln", "ZWRpZA==", phase, "felipe");
+            assert!(command.lines().next().unwrap().ends_with(&format!(
+                "\"$1\" 'Y29uZmln' {phase} 'ZWRpZA==' '' 'felipe' <<'NOLAND_STARTUP_PY'"
+            )));
+        }
+    }
 
     #[test]
     fn artifact_precheck_requires_current_scoped_live_success() {

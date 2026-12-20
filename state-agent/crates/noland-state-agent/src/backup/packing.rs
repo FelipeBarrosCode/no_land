@@ -50,7 +50,7 @@ pub(super) fn plans(
         plans.extend(
             group_sources(chunks, target, max)?
                 .into_iter()
-                .map(|chunks| PackPlan {
+                .map(|(_, chunks)| PackPlan {
                     chunks,
                     target,
                     max,
@@ -60,11 +60,112 @@ pub(super) fn plans(
     Ok(plans)
 }
 
+/// Docker/hosted retries recapture instead of replaying a frozen lease. Keep
+/// parent and application chunks in separate packs, sharing one upload session.
+pub(crate) async fn upload_scoped_packs(
+    agent: &StateAgent,
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    operation: Uuid,
+    directory: &Path,
+    workers: usize,
+    sources: Vec<std::collections::BTreeMap<String, ChunkSource>>,
+) -> Result<(Vec<noland_pack::BuiltPack>, u64)> {
+    // A dropped future must join its writer before snapshot cleanup.
+    struct JoinOnDrop(Option<std::thread::JoinHandle<()>>);
+    impl Drop for JoinOnDrop {
+        fn drop(&mut self) {
+            if let Some(writer) = self.0.take() {
+                let _ = writer.join();
+            }
+        }
+    }
+    let tuning = provider.transfer_tuning().normalized();
+    let slots = tuning
+        .max_parallel_uploads
+        .min(tuning.max_bulk_files)
+        .clamp(1, 32);
+    let max = tuning.max_bulk_bytes.min(constants::PACK_MAX);
+    let target = constants::PACK_TARGET.min(max);
+    let codecs = tokio::sync::Semaphore::new(workers.clamp(1, slots));
+    let session = PackUploadSession::new(provider, Some(&agent.db), Some(operation));
+    let mut window = RollingUploadWindow::new(slots, tuning.max_bulk_bytes);
+    let mut completed = Vec::new();
+    let started = Instant::now();
+    for source in sources {
+        for (estimate, chunks) in group_sources(source, target, max)? {
+            if agent.operations.cancel_requested(operation) {
+                return Err(cancellation_error());
+            }
+            while !window.can_push(estimate) {
+                completed.push(window.next().await.ok_or_else(|| {
+                    StateError::Invalid("scoped pack exceeds transfer budget".into())
+                })??);
+            }
+            let position = completed.len() + window.len();
+            let session = &session;
+            let codecs = &codecs;
+            window.push(estimate, async move {
+                let permit = codecs.acquire().await.map_err(|_| cancellation_error())?;
+                let operations = agent.operations.clone();
+                let master = master.clone();
+                let directory = directory.to_owned();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let writer = JoinOnDrop(Some(std::thread::Builder::new().spawn(move || {
+                    let result = pack_chunk_files_with_limits(
+                        &directory,
+                        &master,
+                        chunks,
+                        |_| tx.is_closed() || operations.cancel_requested(operation),
+                        target,
+                        max,
+                    );
+                    let _ = tx.send(result);
+                })?));
+                let mut packs = rx
+                    .await
+                    .map_err(|_| StateError::Storage("scoped pack worker stopped".into()))??;
+                drop(writer);
+                drop(permit);
+                if agent.operations.cancel_requested(operation) {
+                    return Err(cancellation_error());
+                }
+                if packs.len() != 1 || packs[0].bytes > estimate {
+                    return Err(StateError::Integrity(
+                        "scoped pack exceeded reservation".into(),
+                    ));
+                }
+                let pack = packs.pop().expect("one pack");
+                let sealed_ms = started.elapsed().as_millis() as u64;
+                session
+                    .upload(&[(pack.pack_id.clone(), pack.path.clone())])
+                    .await?;
+                Ok((position, pack, sealed_ms))
+            })?;
+        }
+    }
+    while let Some(result) = window.next().await {
+        completed.push(result?);
+    }
+    completed.sort_by_key(|(position, _, _)| *position);
+    let last_seal = completed
+        .iter()
+        .map(|(_, _, ms)| *ms)
+        .max()
+        .unwrap_or_default();
+    Ok((
+        completed.into_iter().map(|(_, pack, _)| pack).collect(),
+        last_seal,
+    ))
+}
+
+type SourceGroup = (u64, Vec<(String, ChunkSource)>);
+
 fn group_sources(
-    chunks: Vec<(String, ChunkSource)>,
+    chunks: impl IntoIterator<Item = (String, ChunkSource)>,
     target: u64,
     max: u64,
-) -> Result<Vec<Vec<(String, ChunkSource)>>> {
+) -> Result<Vec<SourceGroup>> {
     if target == 0 || target > max {
         return Err(StateError::Invalid("invalid pack size limits".into()));
     }
@@ -84,14 +185,14 @@ fn group_sources(
         if !group.is_empty()
             && (bytes >= target || bytes.checked_add(record).is_none_or(|size| size > max))
         {
-            groups.push(std::mem::take(&mut group));
+            groups.push((bytes, std::mem::take(&mut group)));
             bytes = 24;
         }
         bytes += record;
         group.push((hash, source));
     }
     if !group.is_empty() {
-        groups.push(group);
+        groups.push((bytes, group));
     }
     Ok(groups)
 }
@@ -368,32 +469,25 @@ pub(super) fn read_receipt(
     )?))
 }
 
-pub(super) fn validate_receipt(
+pub(super) fn validate_receipt<'a>(
     agent: &StateAgent,
     operation: Uuid,
     directory: &Path,
-    plan: &PackPlan,
+    planned: impl Iterator<Item = &'a str>,
+    max: u64,
     pack: &BuiltPack,
 ) -> Result<()> {
-    let hashes = plan
-        .chunks
-        .iter()
-        .map(|(hash, _)| hash.as_str())
-        .collect::<BTreeSet<_>>();
-    let stored_hashes = pack
-        .entries
-        .iter()
-        .map(|entry| entry.chunk_hash.as_str())
-        .collect::<BTreeSet<_>>();
+    // Consume one distinct planned hash per entry. Legacy plans may contain
+    // aliases; duplicate receipt entries must still fail even at equal length.
+    let mut hashes = planned.collect::<std::collections::HashSet<_>>();
     if Uuid::parse_str(&pack.pack_id).is_err()
         || pack.path != directory.join(format!("{}.pack", pack.pack_id))
-        || pack.bytes > plan.max
-        || hashes != stored_hashes
+        || pack.bytes > max
         || pack.entries.len() != hashes.len()
         || pack
             .entries
             .iter()
-            .any(|entry| entry.pack_id != pack.pack_id)
+            .any(|entry| entry.pack_id != pack.pack_id || !hashes.remove(entry.chunk_hash.as_str()))
     {
         return Err(StateError::Integrity(
             "pack receipt does not match its captured plan".into(),
@@ -497,7 +591,14 @@ pub(super) async fn pack_and_upload_in_session(
             return Err(cancellation_error());
         }
         if let Some(pack) = read_receipt(&receipt(index), master, &aad(index))? {
-            validate_receipt(agent, operation, &directory, &plan, &pack)?;
+            validate_receipt(
+                agent,
+                operation,
+                &directory,
+                plan.chunks.iter().map(|(hash, _)| hash.as_str()),
+                plan.max,
+                &pack,
+            )?;
             if pack.bytes > upload_bytes {
                 return Err(StateError::Invalid(
                     "pack exceeds transfer byte budget".into(),
@@ -1230,6 +1331,49 @@ mod tests {
             .iter()
             .all(|count| *count <= 2));
         drop(agent);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_packs_overlap_and_preserve_source_order_and_receipts() {
+        let (root, agent, mut provider, master, operation, prepared) = pipeline_fixture();
+        provider.upload_budget = 2;
+        let sources = prepared
+            .packing
+            .unwrap()
+            .plans
+            .into_iter()
+            .map(|plan| plan.chunks.into_iter().collect())
+            .collect();
+        let directory = root.join("scoped");
+        let run = upload_scoped_packs(
+            &agent, &provider, &master, operation, &directory, 1, sources,
+        );
+        let release = async {
+            provider.third_started.notified().await;
+            provider.release_first.add_permits(1);
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, release) })
+                .await
+                .unwrap();
+        let (packs, _) = result.unwrap();
+        assert_eq!(packs.len(), 6);
+        assert_eq!(provider.peak.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
+        for (index, pack) in packs.iter().enumerate() {
+            let key = pack_key(&pack.pack_id);
+            assert!(agent.db.sync_journal_completed(operation, &key).unwrap());
+            assert_eq!(
+                noland_pack::extract_chunk(
+                    &root.join("remote").join(key),
+                    &pack.entries[0],
+                    &master
+                )
+                .unwrap(),
+                format!("captured pack {index}").as_bytes()
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -134,13 +134,14 @@ impl Target {
             .path()
             .parent()
             .ok_or(TransferError::RemoteUnavailable)?;
+        let saved_desktop_user = context.desktop_username_for_instance(instance_id).await;
         let (remote, known_hosts, desktop_user) = if docker {
             let remote =
                 crate::services::shared_storage::docker_upload::remote(context, instance_id)
                     .await
                     .map_err(|_| TransferError::RemoteUnavailable)?;
             let known_hosts = app_data.join(format!("docker-preflight-{instance_id}.known-hosts"));
-            (remote, known_hosts, "noland-stream".to_owned())
+            (remote, known_hosts, saved_desktop_user.clone())
         } else {
             let remote = crate::commands::build_remote_exec_for_instance(context, instance_id)
                 .await
@@ -151,7 +152,7 @@ impl Target {
             (
                 remote,
                 directory.join(instance_id.to_string()),
-                context.config.audio_target_user.clone(),
+                saved_desktop_user,
             )
         };
         Ok(Self {

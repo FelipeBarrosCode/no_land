@@ -34,6 +34,7 @@ pub mod orchestration;
 pub mod os_detection;
 mod package_manager;
 
+pub mod custom_setup;
 pub mod platform_credentials;
 pub mod post_wireguard_setup;
 pub mod provider_creation;

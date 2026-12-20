@@ -65,6 +65,8 @@ pub async fn ensure_state_agent(remote: &RemoteExec, target_user: &str) -> AppRe
 }
 
 async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) -> AppResult<()> {
+    crate::services::platform_credentials::validate_desktop_username(target_user)
+        .map_err(AppError::InvalidInput)?;
     // Recheck only after gaining exclusivity. A concurrent caller may already
     // have installed the exact sources while this caller was waiting.
     let health = call_agent_raw_unlocked(remote, "GetHealth", serde_json::json!({}))
@@ -78,12 +80,12 @@ async fn ensure_state_agent_exclusive(remote: &RemoteExec, target_user: &str) ->
     }) == Some(REQUIRED_AGENT_API_VERSION);
     // Reattach to compatible work before refreshing builds. Never restart a
     // daemon that still owns a capture, transfer, or restore transaction.
-    if compatible && (active || prebuilt_deployment_matches(remote).await?) {
+    if compatible && deployment_matches(remote, target_user, active).await? {
         return Ok(());
     }
     if active {
         return Err(AppError::Provisioning(
-            "Wait for active Shared Storage operations before updating the agent.".into(),
+            "Wait for active Shared Storage operations before changing the desktop account or updating the agent.".into(),
         ));
     }
 
@@ -214,7 +216,29 @@ fn legacy_list_has_active_work(recent: &serde_json::Value) -> bool {
 /// new agents without changing the RPC schema. Refresh the managed workspace
 /// when its architecture-specific build manifest differs from the app bundle
 /// or its ownership/permissions fail the lifecycle installer's trust checks.
-async fn prebuilt_deployment_matches(remote: &RemoteExec) -> AppResult<bool> {
+async fn deployment_matches(
+    remote: &RemoteExec,
+    target_user: &str,
+    active: bool,
+) -> AppResult<bool> {
+    let binding =
+        include_str!("../../../../state-agent/scripts/desktop-binding.sh").replace("\r\n", "\n");
+    let mut probe = format!(
+        "set -eu\n{binding}\nTARGET_USER={}\nNOLAND_STATE_ROOT=/var/lib/noland/state\nNOLAND_RUN_ROOT=/run/noland\nresolve_desktop_binding\ndesktop_binding_matches\n",
+        shell_escape(target_user)
+    );
+    // Reattach to active work even if the local source bundle has changed.
+    if !active {
+        probe.push_str(&prebuilt_deployment_probe()?);
+    }
+    let command = format!("{}bash -c {}", remote.sudo_prefix(), shell_escape(&probe));
+    Ok(ssh_command(remote, command, Duration::from_secs(20))
+        .await?
+        .status_code
+        == 0)
+}
+
+fn prebuilt_deployment_probe() -> AppResult<String> {
     let source = find_state_agent_source_dir()?;
     let fingerprint = state_agent_source_fingerprint(&source)?;
     let mut cases = String::new();
@@ -237,15 +261,7 @@ async fn prebuilt_deployment_matches(remote: &RemoteExec) -> AppResult<bool> {
     } else {
         String::new()
     };
-    let command = format!(
-        "{}sh -c {}",
-        remote.sudo_prefix(),
-        shell_escape(&format!("{TRUSTED_WORKSPACE_PROBE}\ntest \"$(cat /opt/noland/state-agent/.noland-source-fingerprint 2>/dev/null)\" = {}\n{manifest_probe}", shell_escape(&fingerprint)))
-    );
-    Ok(ssh_command(remote, command, Duration::from_secs(20))
-        .await?
-        .status_code
-        == 0)
+    Ok(format!("{TRUSTED_WORKSPACE_PROBE}\ntest \"$(cat /opt/noland/state-agent/.noland-source-fingerprint 2>/dev/null)\" = {}\n{manifest_probe}", shell_escape(&fingerprint)))
 }
 
 /// Content identity, not RPC compatibility or checkout timestamps. Only shipped
@@ -615,12 +631,10 @@ pub(crate) async fn call_agent_browse(
 }
 
 async fn browse_helper_available(remote: &RemoteExec) -> AppResult<bool> {
-    let script =
-        "import json,shutil; print(json.dumps({'available':shutil.which('rclone') is not None}))";
     let output = run_rpc_transport(
-        rpc_ssh_command(remote, &format!("python3 -c {}", shell_escape(script)))?,
-        RpcInput(Vec::new()),
-        Duration::from_secs(15),
+        rpc_ssh_command(remote, "python3 -I -B - --check")?,
+        RpcInput(super::RCLONE_INSTALLER.as_bytes().to_vec()),
+        Duration::from_secs(30),
     )
     .await?;
     parse_browse_helper_presence(&output)
@@ -748,6 +762,9 @@ fn rpc_deadlines(method: &str) -> (Duration, Duration) {
         | "CancelOperation" => (8, 15),
         "StartBackup" | "StartRestore" | "StartSeal" | "RetryOperation" => (30, 45),
         "ListApps" | "ListCloudCatalog" => (45, 60),
+        // Preview waits for authenticated repository-wide inventory and claim
+        // release. A timeout must never cause a replay of StartDeletion.
+        "PrepareDeletion" => (900, 930),
         _ => (300, 315),
     };
     (
@@ -792,6 +809,10 @@ fn rpc_ssh_command(remote: &RemoteExec, command: &str) -> AppResult<tokio::proce
         "ConnectTimeout=10",
         "-o",
         "ConnectionAttempts=1",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -871,6 +892,15 @@ async fn run_rpc_transport(
     .await;
     match result {
         Ok(Ok(((), stdout, _, status))) if status.success() => Ok(stdout),
+        Ok(Ok(((), _, stderr, _)))
+            if stderr
+                .windows(b"TimeoutError: timed out".len())
+                .any(|part| part == b"TimeoutError: timed out") =>
+        {
+            Err(AppError::Timeout(
+                "state-agent did not return a response before the remote socket deadline".into(),
+            ))
+        }
         Ok(Ok(_)) => Err(AppError::Command(
             "state-agent RPC SSH transport failed".into(),
         )),
@@ -1084,6 +1114,10 @@ mod tests {
             super::rpc_deadlines("StartSeal"),
             super::rpc_deadlines("StartBackup")
         );
+        let (preview, transport) = super::rpc_deadlines("PrepareDeletion");
+        assert!(preview > Duration::from_secs(300));
+        assert!(transport > preview);
+        assert!(super::rpc_deadlines("StartDeletion").1 < preview);
     }
 
     #[test]

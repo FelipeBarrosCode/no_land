@@ -64,7 +64,7 @@ impl RepositoryActivity {
     }
 }
 
-fn key(id: Uuid) -> RemoteKey {
+pub(crate) fn key(id: Uuid) -> RemoteKey {
     RemoteKey::new(format!("maintenance/activity/{id}.enc"))
 }
 
@@ -119,13 +119,21 @@ pub async fn clear_repository_activity(
     activity: &RepositoryActivity,
 ) -> Result<()> {
     let k = key(activity.claim_id);
-    if provider.stat(&k).await?.is_none() {
+    // Reuse the adapter's bounded exact-key stat for deletion control. It
+    // reaps a timed-out helper before returning; no extra probe is needed.
+    // Both observations precede deletion. Drain both commands even on timeout;
+    // an absent claim remains an idempotent release.
+    let (stat, bytes) = tokio::join!(
+        provider.stat_for_deletion(&k),
+        download_metadata(provider, &k, 16 * 1024),
+    );
+    if stat?.is_none() {
         return Ok(());
     }
     let current: RepositoryActivity = open_metadata(
         &derive_keys(master).catalog,
         b"repository-activity-v1",
-        download_metadata(provider, &k, 16 * 1024).await?,
+        bytes?,
     )?;
     current.validate()?;
     if current != *activity {
@@ -133,10 +141,14 @@ pub async fn clear_repository_activity(
             "repository activity belongs to another execution".into(),
         ));
     }
-    provider.delete_object(&k).await?;
+    // The claim was just authenticated and this owner verifies absence below.
+    // Use the same single-command delete as No Land's preflighted executor.
+    provider
+        .delete_prevalidated(&crate::PrevalidatedDeletion::activity(current.claim_id))
+        .await?;
     // An acknowledged delete is not proof that this exact execution's claim
     // disappeared. Never retry it or report release until absence is confirmed.
-    if provider.stat(&k).await?.is_some() {
+    if provider.stat_for_deletion(&k).await?.is_some() {
         return Err(StateError::Conflict(
             "repository activity cleanup requires same-instance recovery; acknowledged delete did not confirm claim absence".into(),
         ));
@@ -150,6 +162,20 @@ pub struct RepositoryGuard<'a> {
     activity: RepositoryActivity,
 }
 
+/// A checked candidate, not an active guard. No repository access is granted
+/// until its claim wins admission and the second pending-deletion check passes.
+pub struct RepositoryCandidate<'a> {
+    provider: &'a dyn SharedStorageProvider,
+    master: &'a MasterKey,
+    activity: RepositoryActivity,
+}
+
+impl<'a> RepositoryCandidate<'a> {
+    pub async fn acquire(self) -> Result<RepositoryGuard<'a>> {
+        RepositoryGuard::publish_claim(self.provider, self.master, self.activity).await
+    }
+}
+
 impl<'a> RepositoryGuard<'a> {
     pub async fn acquire(
         provider: &'a dyn SharedStorageProvider,
@@ -157,7 +183,7 @@ impl<'a> RepositoryGuard<'a> {
         operation_id: Uuid,
         owner: &str,
     ) -> Result<Self> {
-        Self::acquire_scoped(
+        Self::prepare_scoped(
             provider,
             master,
             operation_id,
@@ -165,6 +191,8 @@ impl<'a> RepositoryGuard<'a> {
             None,
             RepositoryAccess::Exclusive,
         )
+        .await?
+        .acquire()
         .await
     }
 
@@ -179,7 +207,21 @@ impl<'a> RepositoryGuard<'a> {
         instance_id: Uuid,
         access: RepositoryAccess,
     ) -> Result<Self> {
-        Self::acquire_scoped(
+        Self::prepare_for_instance(provider, master, operation_id, owner, instance_id, access)
+            .await?
+            .acquire()
+            .await
+    }
+
+    pub async fn prepare_for_instance(
+        provider: &'a dyn SharedStorageProvider,
+        master: &'a MasterKey,
+        operation_id: Uuid,
+        owner: &str,
+        instance_id: Uuid,
+        access: RepositoryAccess,
+    ) -> Result<RepositoryCandidate<'a>> {
+        Self::prepare_scoped(
             provider,
             master,
             operation_id,
@@ -190,14 +232,14 @@ impl<'a> RepositoryGuard<'a> {
         .await
     }
 
-    async fn acquire_scoped(
+    async fn prepare_scoped(
         provider: &'a dyn SharedStorageProvider,
         master: &'a MasterKey,
         operation_id: Uuid,
         owner: &str,
         instance_id: Option<Uuid>,
         access: RepositoryAccess,
-    ) -> Result<Self> {
+    ) -> Result<RepositoryCandidate<'a>> {
         let activity = RepositoryActivity {
             claim_id: Uuid::new_v4(),
             operation_id,
@@ -214,6 +256,20 @@ impl<'a> RepositoryGuard<'a> {
                 )));
             }
         }
+        Ok(RepositoryCandidate {
+            provider,
+            master,
+            activity,
+        })
+    }
+
+    async fn publish_claim(
+        provider: &'a dyn SharedStorageProvider,
+        master: &'a MasterKey,
+        activity: RepositoryActivity,
+    ) -> Result<Self> {
+        let access = activity.access;
+        let operation_id = activity.operation_id;
         let k = key(activity.claim_id);
         // Never check-then-overwrite an operation-named claim. A second retry
         // must see the first execution, not replace its protection in place.
@@ -231,10 +287,27 @@ impl<'a> RepositoryGuard<'a> {
             )
             .await?;
         let admitted = async {
-            let activities = repository_activities(provider, master).await?;
             let admitted = match access {
-                RepositoryAccess::Exclusive => activities.len() == 1 && activities[0] == activity,
+                RepositoryAccess::Exclusive => {
+                    // The only admissible key is known before listing. Read its
+                    // authenticated bytes concurrently with the full inventory.
+                    let prefix = RemoteKey::new("maintenance/activity");
+                    let (entries, bytes) = tokio::join!(
+                        provider.list_prefix(&prefix),
+                        download_metadata(provider, &k, 16 * 1024),
+                    );
+                    let entries = entries?;
+                    if entries.len() != 1 || entries[0].is_prefix || entries[0].key != k {
+                        false
+                    } else {
+                        let current: RepositoryActivity = open_metadata(
+                            &derive_keys(master).catalog, b"repository-activity-v1", bytes?,
+                        )?;
+                        current == activity
+                    }
+                }
                 RepositoryAccess::RestoreRead => {
+                    let activities = repository_activities(provider, master).await?;
                     activities.iter().filter(|other| **other == activity).count() == 1
                         && activities.iter().all(|other| {
                             other.access == RepositoryAccess::RestoreRead

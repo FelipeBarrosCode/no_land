@@ -314,7 +314,9 @@ pub fn planned_pack_download_count(
     pack_index: &[PackIndexEntry],
     target: RestoreTarget,
 ) -> Result<usize> {
-    Ok(plan_missing_pack_jobs(plan, pack_index, target)?.0.len())
+    Ok(plan_missing_pack_jobs(plan, pack_index, target, false)?
+        .0
+        .len())
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -338,10 +340,12 @@ pub async fn download_and_verify_to(
         ));
     }
 
-    let (jobs, chunks_reused) = plan_missing_pack_jobs(plan, pack_index, target)?;
+    // A journal covers all tiers, but only this target needs owned
+    // records. Check a reused local chunk once even in a journaled restore.
+    let (mut jobs, chunks_reused) =
+        plan_missing_pack_jobs(plan, pack_index, target, journal.is_some())?;
     if let Some(journal) = journal {
-        let (complete_jobs, _) = plan_missing_pack_jobs(plan, pack_index, RestoreTarget::Complete)?;
-        for job in &complete_jobs {
+        for job in &jobs {
             let remote_key = remote_pack_key(&job.pack_id);
             if journal
                 .db
@@ -365,6 +369,7 @@ pub async fn download_and_verify_to(
             }
         }
     }
+    jobs.retain(|job| !job.entries.is_empty());
     let progress_state = Arc::new(Mutex::new(DownloadProgressState::default()));
     let mut report = run_bounded(jobs, options.max_parallel_packs, |job| {
         process_pack(provider, master, plan, job, journal, progress_state.clone())
@@ -378,19 +383,25 @@ fn plan_missing_pack_jobs(
     plan: &RestorePlan,
     pack_index: &[PackIndexEntry],
     target: RestoreTarget,
+    journal_all: bool,
 ) -> Result<(Vec<PackJob>, usize)> {
     let priority_plan = plan.priority_plan();
-    let mut needed = BTreeMap::<String, RestorePriority>::new();
-    for planned in priority_plan.entries_for(target) {
+    let scope = if journal_all {
+        RestoreTarget::Complete
+    } else {
+        target
+    };
+    let mut needed = BTreeMap::<&str, (RestorePriority, Option<&PackIndexEntry>)>::new();
+    for planned in priority_plan.entries_for(scope) {
         for chunk in &plan.manifest.files[planned.manifest_index].chunks {
             needed
-                .entry(chunk.hash.clone())
-                .and_modify(|priority| *priority = (*priority).min(planned.priority))
-                .or_insert(planned.priority);
+                .entry(chunk.hash.as_str())
+                .and_modify(|(priority, _)| *priority = (*priority).min(planned.priority))
+                .or_insert((planned.priority, None));
         }
     }
 
-    let mut pack_sizes = BTreeMap::<String, u64>::new();
+    let mut pack_sizes = BTreeMap::<&str, u64>::new();
     for entry in pack_index {
         let record_end = entry
             .offset
@@ -398,27 +409,24 @@ fn plan_missing_pack_jobs(
             .saturating_add(entry.nonce.len() as u64)
             .saturating_add(u64::from(entry.ciphertext_len));
         pack_sizes
-            .entry(entry.pack_id.clone())
+            .entry(entry.pack_id.as_str())
             .and_modify(|size| *size = (*size).max(record_end))
             .or_insert(record_end);
+        // The former stable sort followed by map insertion selected the
+        // greatest (pack, offset), with the last record winning exact ties.
+        if let Some((_, selected)) = needed.get_mut(entry.chunk_hash.as_str()) {
+            if selected
+                .is_none_or(|old| (&entry.pack_id, entry.offset) >= (&old.pack_id, old.offset))
+            {
+                *selected = Some(entry);
+            }
+        }
     }
 
-    let mut indexed = pack_index.to_vec();
-    indexed.sort_by(|left, right| {
-        left.chunk_hash
-            .cmp(&right.chunk_hash)
-            .then_with(|| left.pack_id.cmp(&right.pack_id))
-            .then_with(|| left.offset.cmp(&right.offset))
-    });
-    let by_hash = indexed
-        .into_iter()
-        .map(|entry| (entry.chunk_hash.clone(), entry))
-        .collect::<BTreeMap<_, _>>();
-
-    let mut grouped = BTreeMap::<String, PackJob>::new();
+    let mut grouped = BTreeMap::<&str, PackJob>::new();
     let mut chunks_reused = 0usize;
-    for (chunk_hash, priority) in needed {
-        let entry = by_hash.get(&chunk_hash).cloned().ok_or_else(|| {
+    for (chunk_hash, (priority, selected)) in needed {
+        let entry = selected.ok_or_else(|| {
             StateError::NotFound(format!("pack index entry for chunk {chunk_hash}"))
         })?;
         if verified_file(
@@ -426,19 +434,21 @@ fn plan_missing_pack_jobs(
             entry.plaintext_len as u64,
             &entry.chunk_hash,
         ) {
-            chunks_reused = chunks_reused.saturating_add(1);
+            chunks_reused = chunks_reused.saturating_add(usize::from(target.includes(priority)));
             continue;
         }
         let job = grouped
-            .entry(entry.pack_id.clone())
+            .entry(entry.pack_id.as_str())
             .or_insert_with(|| PackJob {
                 pack_id: entry.pack_id.clone(),
                 priority,
                 entries: Vec::new(),
-                expected_size: pack_sizes.get(&entry.pack_id).copied().unwrap_or(0),
+                expected_size: pack_sizes.get(entry.pack_id.as_str()).copied().unwrap_or(0),
             });
         job.priority = job.priority.min(priority);
-        job.entries.push(entry);
+        if target.includes(priority) {
+            job.entries.push(entry.clone());
+        }
     }
 
     let mut jobs = grouped.into_values().collect::<Vec<_>>();
@@ -844,6 +854,57 @@ mod tests {
     use std::task::{Context, Wake, Waker};
 
     use super::*;
+
+    #[test]
+    fn journal_plans_later_tiers_without_downloading_them_or_changing_alias_choice() {
+        use crate::tests::{test_file, test_manifest, test_plan};
+        use noland_state_core::{PersistenceClass, SemanticRole};
+        let root = test_dir("tier-journal");
+        let plan = test_plan(
+            &root,
+            test_manifest(vec![
+                test_file(
+                    "game/save",
+                    PersistenceClass::PersistentState,
+                    SemanticRole::UserState,
+                    b"a",
+                ),
+                test_file(
+                    "game/cache",
+                    PersistenceClass::PersistentState,
+                    SemanticRole::Cache,
+                    b"b",
+                ),
+            ]),
+        );
+        let record = |bytes: &[u8], pack: &str, offset| PackIndexEntry {
+            chunk_hash: noland_cas::blake3_hex(bytes),
+            pack_id: pack.into(),
+            offset,
+            ciphertext_len: 32,
+            plaintext_len: 1,
+            compression: Default::default(),
+            nonce: vec![0; 24],
+        };
+        let index = [
+            record(b"a", "z", 100),
+            record(b"a", "a", 500),
+            record(b"b", "later", 20),
+            record(b"a", "z", 50),
+            record(b"c", "z", 600),
+        ];
+        let (jobs, reused) =
+            plan_missing_pack_jobs(&plan, &index, RestoreTarget::ReadyToLaunch, true).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].pack_id, "z");
+        assert_eq!(jobs[0].entries.len(), 1);
+        assert_eq!(jobs[0].entries[0].offset, 100);
+        assert_eq!(jobs[0].expected_size, 668);
+        assert_eq!(jobs[1].pack_id, "later");
+        assert!(jobs[1].entries.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn pack_cache_gc_prunes_lru_pack_and_marker_but_ignores_partials() {

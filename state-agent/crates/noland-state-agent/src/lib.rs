@@ -333,13 +333,18 @@ impl StateAgent {
         if let Some(steam) = &scan.steam {
             self.reconcile_completed_steam_installers(steam)?;
         }
+        let mut prefixes = path_reconciliation::PathKnowledge::default();
         for prefix in scan.wine_prefixes {
             let path = std::fs::canonicalize(&prefix.path).unwrap_or(prefix.path);
             if let Some(app_id) = &prefix.associated_app {
                 self.db
                     .add_known_root(app_id, "install", &path.to_string_lossy())?;
             }
-            self.roots.lock().wine_prefixes.insert(prefix.id, path);
+            let mut roots = self.roots.lock();
+            roots.wine_prefixes.remove(&prefix.id);
+            if prefix.associated_app.is_some() {
+                roots.wine_prefixes.insert(prefix.id, path);
+            }
         }
         for bottle in scan.bottles {
             let path = std::fs::canonicalize(&bottle.path).unwrap_or(bottle.path);
@@ -347,7 +352,12 @@ impl StateAgent {
                 self.db
                     .add_known_root(app_id, "install", &path.to_string_lossy())?;
             }
-            self.roots.lock().bottles_prefixes.insert(bottle.id, path);
+            prefixes.observe(&bottle.id, path, path_reconciliation::Evidence::Observed)?;
+            let mut roots = self.roots.lock();
+            roots.bottles_prefixes.remove(&bottle.id);
+            if let Ok(Some(path)) = prefixes.resolve(&bottle.id) {
+                roots.bottles_prefixes.insert(bottle.id, path.to_owned());
+            }
         }
         Ok(())
     }

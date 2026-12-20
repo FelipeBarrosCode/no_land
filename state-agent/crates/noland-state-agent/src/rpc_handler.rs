@@ -653,6 +653,15 @@ impl AgentRpc {
                     },
                     "bundle_id": bundle_id,
                 });
+                if let Some(choice) = request.params.get("steam_library_fingerprint") {
+                    let digest = choice
+                        .as_str()
+                        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(|| {
+                            StateError::Invalid("invalid Steam library fingerprint".into())
+                        })?;
+                    detail["steam_library_fingerprint"] = json!(digest);
+                }
                 let (operation_id, binding) = match submission::resolve(
                     &agent.db,
                     &request.params,
@@ -894,7 +903,20 @@ impl AgentRpc {
             "ListCloudCatalog" => {
                 let session = parse_session(&request.params)?;
                 let master = master_from_params(&request.params, agent)?;
-                crate::cloud_catalog::load(agent, &session, &master).await
+                let mut catalog = crate::cloud_catalog::load(agent, &session, &master).await?;
+                // Project the owned response after authentication and coalescing.
+                if request.params["picker_only"] == true {
+                    for app in catalog["apps"].as_array_mut().into_iter().flatten() {
+                        let head = app["latest_complete_bundle_id"]
+                            .as_str()
+                            .or_else(|| app["latest_bundle_id"].as_str())
+                            .map(str::to_owned);
+                        if let (Some(head), Some(bundles)) = (head, app["bundles"].as_array_mut()) {
+                            bundles.retain(|bundle| bundle["bundle_id"] == head);
+                        }
+                    }
+                }
+                Ok(catalog)
             }
             "GetStorageHealth" => {
                 if let Ok(session) = parse_session(&request.params) {

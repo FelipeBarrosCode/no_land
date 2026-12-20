@@ -49,15 +49,15 @@ export function Button({
       disabled={disabled || loading}
       {...rest}
     >
-      <span className={clsx("inline-flex items-center justify-center gap-2", loading && "opacity-0")}>
+      <span aria-hidden={loading || undefined} className={clsx("inline-flex min-w-0 items-center justify-center gap-2 text-center [overflow-wrap:anywhere] [&>svg]:shrink-0", loading && "invisible")}>
         {children}
       </span>
 
       {loading && (
-        <span className="absolute inset-0 flex items-center justify-center gap-2">
+        <span className="absolute inset-0 flex items-center justify-center gap-2 px-1 text-center [overflow-wrap:anywhere]">
           <span
             aria-hidden="true"
-            className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent"
+            className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
           />
           <span>{resolvedLoadingText}</span>
         </span>

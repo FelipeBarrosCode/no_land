@@ -127,6 +127,9 @@ pub struct LogicalRootMap {
     pub bottles_prefixes: BTreeMap<String, PathBuf>,
     pub app_install_roots: BTreeMap<String, PathBuf>,
     pub custom_roots: BTreeMap<String, PathBuf>,
+    /// Compiled from this restore's local discovery snapshot, never from RPC.
+    #[serde(skip)]
+    pub restore_rules: crate::path_reconciliation::RelativeRules,
 }
 
 /// Explicit session paths. Lexical mapping only; callers still verify remote

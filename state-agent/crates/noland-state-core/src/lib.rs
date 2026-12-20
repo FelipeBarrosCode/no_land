@@ -14,11 +14,13 @@ pub mod logical_path;
 pub mod manifest;
 pub mod metrics;
 pub mod operations;
+pub mod path_reconciliation;
 pub mod paths;
 pub mod persistence;
 pub mod policy;
 pub mod process;
 pub mod session;
+pub mod transfer_clock;
 
 pub use catalog::*;
 pub use classify::*;

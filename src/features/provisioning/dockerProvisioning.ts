@@ -4,7 +4,7 @@ import { invokeSafe } from "../../lib/tauri";
 import { useAppStore } from "../../store/appStore";
 import { dockerRentalError } from "../servers/useDockerTestOffers";
 
-export type DockerProvisionStage = "verifyRental" | "waitForSsh" | "selectRentalArtifacts" | "prepareContainer" | "installCompatibilityRuntime" | "prepareNvidia" | "uploadSunshine" | "installSunshine" | "uploadRelay" | "installRelay" | "configureDesktop" | "installSharedStorage" | "startSunshine" | "installAppRuntime" | "installDefaultApps" | "startRelay" | "pairMoonlight" | "complete";
+export type DockerProvisionStage = "verifyRental" | "waitForSsh" | "selectRentalArtifacts" | "prepareContainer" | "installCompatibilityRuntime" | "prepareNvidia" | "uploadSunshine" | "installSunshine" | "uploadRelay" | "installRelay" | "configureDesktop" | "installSharedStorage" | "startSunshine" | "installAppRuntime" | "installDefaultApps" | "startRelay" | "pairMoonlight" | "customSetup" | "complete";
 export type DockerJobStatus = "notStarted" | "running" | "stopRequested" | "cancelled" | "failed" | "interrupted" | "succeeded";
 export interface DockerProvisioningSnapshot {
   version: number;
@@ -19,6 +19,7 @@ export interface DockerProvisioningSnapshot {
   updatedAt: string;
   error: { code: string; message: string; retryable: boolean } | null;
   persistenceError: boolean;
+  customSetupWarning?: string;
 }
 
 type Allocation = { phase: "allocating" } | { phase: "accepted"; instanceId: string } | { phase: "failed"; error: string };

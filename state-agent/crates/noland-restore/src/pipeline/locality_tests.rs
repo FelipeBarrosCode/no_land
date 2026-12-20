@@ -33,6 +33,29 @@ fn database(plan: &RestorePlan) -> StateDb {
 }
 
 #[test]
+#[ignore = "isolated manifest priority planning and hint encoding"]
+fn priority_profile() {
+    let mut manifest = test_manifest(
+        (0..16384)
+            .map(|i| file(&format!("game/content/{:04}/asset-{i:06}", i % 97), &[b"x"]))
+            .collect(),
+    );
+    let mode = noland_state_core::RestoreMode::CompleteApplication;
+    let expected = crate::plan_restore_priorities(&manifest, mode);
+    for _ in 0..3 {
+        manifest.restore_plan = serde_json::Value::Null;
+        let start = Instant::now();
+        crate::embed_restore_plan(&mut manifest, mode);
+        let encode = start.elapsed();
+        let start = Instant::now();
+        let plan = crate::plan_restore_priorities(&manifest, mode);
+        let read = start.elapsed();
+        assert_eq!(plan, expected);
+        println!("priority encode={encode:?} read={read:?}");
+    }
+}
+
+#[test]
 fn shared_restore_plan_keeps_manifest_and_priority_allocations() {
     let root = test_dir("shared-restore-plan");
     let plan = test_plan(&root, test_manifest(vec![file("game/save", &[b"save"])]));
@@ -80,9 +103,13 @@ fn pack_schedule_follows_manifest_chunk_order_independently_of_pack_uuid() {
                 nonce: vec![0; 24],
             })
             .collect::<Vec<_>>();
-        let jobs = pack_jobs(&plan, &plan.priority_plan(), &index, &needed, |index| {
-            index < 2
-        })
+        let jobs = pack_jobs(
+            &plan,
+            &plan.priority_plan(),
+            &index,
+            Some(&needed),
+            |index| index < 2,
+        )
         .unwrap();
         assert_eq!(
             jobs.iter()
@@ -94,6 +121,203 @@ fn pack_schedule_follows_manifest_chunk_order_independently_of_pack_uuid() {
                 .collect::<Vec<_>>()
         );
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "isolated matched placement comparison; run without concurrent tests"]
+fn placement_lane_comparison() {
+    let payload = vec![7; 64 * 1024];
+    let hash = noland_cas::blake3_hex(&payload);
+    for lanes in [1, 4, 4, 1, 1, 4] {
+        let root = test_dir("lane-comparison");
+        let plan = test_plan(
+            &root,
+            test_manifest(
+                (0..256)
+                    .map(|i| file(&format!("game/{i}"), &[&payload]))
+                    .collect(),
+            ),
+        );
+        let roots = LogicalRootMap::from_home(root.join("home"));
+        let mut tx = RestoreTransaction::new(&plan, &roots, None);
+        let mut pipeline = Pipeline::new(&mut tx, 4, |_| Ok(())).unwrap();
+        pipeline.writes.limit = lanes;
+        let start = Instant::now();
+        pipeline.schedule_chunk(&hash, payload.clone()).unwrap();
+        let report = pipeline.finish().unwrap();
+        assert_eq!(report.restore.published_entries, 256);
+        tx.commit().unwrap();
+        eprintln!(
+            "lanes={lanes} elapsed={:?} assembly_peak={} publication_peak={}",
+            start.elapsed(),
+            report.io.peak_assembly_workers,
+            report.io.peak_publication_workers
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "isolated publication stall profile; no network or DB"]
+fn publication_wait_profile() {
+    profile_widths(&[0, 6, 6, 0, 0, 6], false);
+}
+
+#[test]
+#[ignore = "compare flush credits at a constant placement width"]
+fn sync_width_profile() {
+    profile_widths(&[1, 3, 6, 6, 1, 3, 3, 6, 1], false);
+}
+
+#[test]
+#[ignore = "fixed overlap versus adaptive staging, same sync ceiling"]
+fn adaptive_sync_profile() {
+    profile_widths(&[6; 6], true);
+}
+
+fn profile_widths(widths: &[usize], compare: bool) {
+    let payload = vec![7; 64 * 1024];
+    let hash = noland_cas::blake3_hex(&payload);
+    for (run, &width) in widths.iter().enumerate() {
+        let adaptive = compare && matches!(run, 1 | 2 | 5);
+        let root = test_dir("publication-profile");
+        let plan = test_plan(
+            &root,
+            test_manifest(
+                (0..1024)
+                    .map(|i| file(&format!("game/{}/{i}", i / 64), &[&payload]))
+                    .collect(),
+            ),
+        );
+        let roots = LogicalRootMap::from_home(root.join("home"));
+        let mut tx = RestoreTransaction::new(&plan, &roots, None);
+        let mut pipeline = Pipeline::with_verification_factory(
+            &mut tx,
+            4,
+            PipelineIoMetrics {
+                overlap_file_syncs: width != 0,
+                ..Default::default()
+            },
+            |workers, _| VerificationPool::shared(workers, 0, width),
+            |_| Ok(()),
+        )
+        .unwrap();
+        pipeline.governor.writes.fixed = !adaptive;
+        pipeline.writes.limit = 4;
+        let start = Instant::now();
+        pipeline.schedule_chunk(&hash, payload.clone()).unwrap();
+        let report = pipeline.finish().unwrap();
+        let elapsed = start.elapsed().as_micros();
+        assert_eq!(report.restore.published_entries, 1024);
+        let io = report.io;
+        assert_eq!(
+            io.publication_wait_us,
+            io.publication_capacity_wait_us + io.publication_drain_wait_us
+        );
+        assert!(io.publication_max_join_us <= io.publication_join_us);
+        assert!(io.publication_join_us <= io.publication_owner_us);
+        assert!(u128::from(io.publication_wait_us + io.publication_owner_us) <= elapsed);
+        let commit = Instant::now();
+        tx.commit().unwrap();
+        let commit_us = commit.elapsed().as_micros();
+        println!(
+            "PROFILE {}",
+            serde_json::json!({"adaptive":adaptive,"elapsed_us":elapsed, "commit_us":commit_us, "io":io})
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn one_worker_handles_decode_placement_verification_and_publication() {
+    let root = test_dir("one-shared-worker");
+    let plan = test_plan(&root, test_manifest(vec![file("game/a", &[b"x"])]));
+    let roots = LogicalRootMap::from_home(root.join("home"));
+    let mut tx = RestoreTransaction::new(&plan, &roots, None);
+    let mut pipeline =
+        Pipeline::with_io(&mut tx, 1, PipelineIoMetrics::default(), |_| Ok(())).unwrap();
+    let jobs = pipeline.verification.jobs.clone();
+    assert_eq!((jobs.width, jobs.sync_limit), (1, 0));
+    let (send, receive) = std::sync::mpsc::channel();
+    jobs.decode(move || send.send(std::thread::current().id()).unwrap());
+    let decoder = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Exercise the queued rather than the synchronous placement fast path.
+    pipeline.writes.limit = 2;
+    pipeline
+        .schedule_chunk(&noland_cas::blake3_hex(b"x"), vec![b'x'])
+        .unwrap();
+    pipeline.join_write().unwrap();
+    pipeline.flush_ready().unwrap();
+    let ids = jobs
+        .start(vec![None], 1, |id| {
+            *id = Some(std::thread::current().id());
+            Ok(())
+        })
+        .join()
+        .unwrap();
+    assert_eq!(ids, [Some(decoder)]);
+    let report = pipeline.finish().unwrap();
+    assert_eq!(report.io.peak_assembly_workers, 1);
+    assert_eq!(report.io.peak_verification_workers, 1);
+    assert_eq!(report.restore.published_entries, 1);
+    tx.commit().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn independent_writes_progress_while_two_publication_shards_are_held() {
+    use std::sync::mpsc;
+    let root = test_dir("publication-overlap");
+    let plan = test_plan(
+        &root,
+        test_manifest(
+            (0..4)
+                .map(|i| file(&format!("game/{i}"), &[b"x", b"x", b"y"]))
+                .collect(),
+        ),
+    );
+    let roots = LogicalRootMap::from_home(root.join("home"));
+    let mut tx = RestoreTransaction::new(&plan, &roots, None);
+    let mut pipeline = Pipeline::new(&mut tx, 4, |_| Ok(())).unwrap();
+    pipeline.writes.limit = 2;
+    let (started, rx) = mpsc::channel();
+    let (release, gates): (Vec<_>, Vec<_>) = (0..2)
+        .map(|_| {
+            let (tx, rx) = mpsc::channel();
+            (tx, (started.clone(), rx))
+        })
+        .unzip();
+    let batch = pipeline
+        .verification
+        .jobs
+        .start(gates, 2, |(started, gate)| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+    for _ in 0..2 {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let hash = noland_cas::blake3_hex(b"x");
+    pipeline.schedule_chunk(&hash, vec![b'x']).unwrap();
+    pipeline.schedule_chunk(&hash, vec![b'x']).unwrap();
+    while pipeline.writes.active > 0 {
+        pipeline.join_write().unwrap();
+    }
+    assert_eq!(pipeline.pending.len(), 4);
+    assert!(pipeline.pending.values().all(|file| file.received == 2));
+    for gate in release {
+        gate.send(()).unwrap();
+    }
+    batch.join().unwrap();
+    pipeline
+        .schedule_chunk(&noland_cas::blake3_hex(b"y"), vec![b'y'])
+        .unwrap();
+    let report = pipeline.finish().unwrap();
+    assert_eq!(report.restore.published_entries, 4);
+    assert!(report.io.peak_publication_workers >= 2);
+    tx.commit().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -343,6 +567,105 @@ fn aborted_publication_never_seeds_hashes_or_associations() {
         .unwrap()
         .is_empty());
     assert!(!root.join("home/.local/share/game/save").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_digest_is_per_payload_and_each_destination_must_match() {
+    for lanes in [1, 4] {
+        for mismatch in [false, true] {
+            let root = test_dir("shared-file-digest");
+            let mut files = vec![
+                file("game/a", &[b"one"]),
+                file("game/b", &[b"one"]),
+                file("game/c", &[b"one", b"one"]),
+                file("game/d", &[b"one", b"two"]),
+            ];
+            if mismatch {
+                files[1].file_hash = noland_cas::blake3_hex(b"bad");
+            }
+            let plan = test_plan(&root, test_manifest(files));
+            let roots = LogicalRootMap::from_home(root.join("home"));
+            let mut tx = RestoreTransaction::new(&plan, &roots, None);
+            let mut pipeline = Pipeline::new(&mut tx, 4, |_| Ok(())).unwrap();
+            pipeline.writes.limit = lanes;
+            for bytes in [b"one", b"one", b"two"] {
+                pipeline
+                    .schedule_chunk(&noland_cas::blake3_hex(bytes), bytes.to_vec())
+                    .unwrap();
+            }
+            let result = pipeline.finish();
+            if mismatch {
+                assert!(matches!(result, Err(StateError::Integrity(_))));
+                drop(tx);
+                assert!(!root.join("home/.local/share/game/a").exists());
+            } else {
+                let report = result.unwrap();
+                assert_eq!(report.io.shared_digest_hits, 1);
+                assert_eq!(report.io.readback_bytes, 0);
+                tx.commit().unwrap();
+                for (path, expected) in
+                    [("a", "one"), ("b", "one"), ("c", "oneone"), ("d", "onetwo")]
+                {
+                    assert_eq!(
+                        fs::read(root.join("home/.local/share/game").join(path)).unwrap(),
+                        expected.as_bytes()
+                    );
+                }
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[test]
+fn suffix_readback_still_checks_the_entire_file_digest() {
+    let root = test_dir("suffix-integrity");
+    let plan = test_plan(
+        &root,
+        test_manifest(vec![file("game/save", &[b"abc", b"def", b"ghi"])]),
+    );
+    let roots = LogicalRootMap::from_home(root.join("home"));
+    {
+        let mut tx = RestoreTransaction::new(&plan, &roots, None);
+        let mut pipeline = Pipeline::new(&mut tx, 1, |_| Ok(())).unwrap();
+        pipeline
+            .consume(&noland_cas::blake3_hex(b"abc"), b"abc")
+            .unwrap();
+        // Simulate a bad suffix at the assembly boundary, after pack decode.
+        pipeline
+            .consume(&noland_cas::blake3_hex(b"ghi"), b"bad")
+            .unwrap();
+        pipeline
+            .consume(&noland_cas::blake3_hex(b"def"), b"def")
+            .unwrap();
+        assert!(matches!(pipeline.finish(), Err(StateError::Integrity(_))));
+    }
+    assert!(!root.join("home/.local/share/game/save").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hash_pressure_preserves_large_files_and_does_not_charge_single_placements() {
+    let root = test_dir("mixed-hash-pressure");
+    let mut files = (0..MAX_ACTIVE_HASHERS)
+        .map(|i| file(&format!("game/{i:04}"), &[b"prefix", b"larger-tail"]))
+        .collect::<Vec<_>>();
+    files.push(file("game/tiny", &[b"tiny"]));
+    files.push(file("game/small", &[b"a", b"b"]));
+    let plan = test_plan(&root, test_manifest(files));
+    let roots = LogicalRootMap::from_home(root.join("home"));
+    let mut tx = RestoreTransaction::new(&plan, &roots, None);
+    let mut pipeline = Pipeline::new(&mut tx, 2, |_| Ok(())).unwrap();
+    for chunk in [b"prefix".as_slice(), b"tiny", b"a", b"b", b"larger-tail"] {
+        pipeline
+            .consume(&noland_cas::blake3_hex(chunk), chunk)
+            .unwrap();
+    }
+    let report = pipeline.finish().unwrap();
+    assert_eq!(report.io.hash_state_evictions, 1);
+    assert_eq!(report.io.readback_bytes, 2);
+    tx.commit().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 

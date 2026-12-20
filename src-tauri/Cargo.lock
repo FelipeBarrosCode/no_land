@@ -3100,6 +3100,7 @@ dependencies = [
  "ring",
  "roxmltree",
  "rsa",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

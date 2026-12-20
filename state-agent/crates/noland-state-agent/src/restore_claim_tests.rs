@@ -6,6 +6,93 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[tokio::test]
+#[ignore = "serial local mixed-file backup and clean restore profile"]
+async fn scaled_application_roundtrip() {
+    let root = crate::index_test_support::root("scaled-roundtrip");
+    let cloud = root.join("cloud");
+    let storage = LocalStorage::new(cloud.clone());
+    let master = MasterKey::generate();
+    let app = AppId::desktop("scaled-fixture");
+    let source = StateAgent::boot(AgentConfig::isolated(root.join("source"))).unwrap();
+    let target = StateAgent::boot(AgentConfig::isolated(root.join("target"))).unwrap();
+    source
+        .db
+        .upsert_app(&AppIdentity::new(app.clone(), "Scaled"))
+        .unwrap();
+    let install = source.config.home.join("Games/Scaled");
+    source
+        .db
+        .add_known_root(&app, "install", &install.to_string_lossy())
+        .unwrap();
+    let mut bytes = 0;
+    let mut paths = Vec::new();
+    for n in 0..512usize {
+        let path = format!("assets/{}/file-{n}.bin", n % 16);
+        let file = install.join(&path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let size = match n {
+            0..=3 => 4 << 20,
+            4..=67 => 128 << 10,
+            _ => 1024,
+        };
+        let seed = if n >= 400 { 400 } else { n };
+        let mut payload = vec![0; size];
+        blake3::Hasher::new()
+            .update(&seed.to_le_bytes())
+            .finalize_xof()
+            .fill(&mut payload);
+        std::fs::write(file, payload).unwrap();
+        bytes += size;
+        paths.push(path);
+    }
+    let start = std::time::Instant::now();
+    let manifest = crate::backup::run_backup(
+        &source,
+        &app,
+        BackupMode::CompleteApplication,
+        BackupPerformanceMode::Balanced,
+        &storage,
+        &master,
+        None,
+    )
+    .await
+    .unwrap();
+    let upload = start.elapsed();
+    assert_eq!(manifest.files.len(), paths.len());
+    let id = queued(&target, &app);
+    let session = crate::index_test_support::session(&cloud);
+    let start = std::time::Instant::now();
+    run_restore_with_provider(
+        &target,
+        &app,
+        manifest.bundle_id,
+        RestoreMode::CompleteApplication,
+        &session,
+        &master,
+        id,
+        &storage,
+        |_| Ok(LocalStorage::new(cloud)),
+    )
+    .await
+    .unwrap();
+    let download = start.elapsed();
+    let op = target.db.get_operation(id).unwrap().unwrap();
+    assert_eq!(op.state, "COMPLETED");
+    for path in paths {
+        assert!(
+            std::fs::read(install.join(&path)).unwrap()
+                == std::fs::read(target.config.home.join("Games/Scaled").join(path)).unwrap()
+        );
+    }
+    eprintln!(
+        "scaled bytes={bytes} upload={upload:?} restore={download:?} total={:?}",
+        upload + download
+    );
+    drop((source, target));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn terminal_restore_publication_waits_for_release_even_after_cancel_or_cleanup_failure() {
     use crate::repository::cleanup_tests::CredentialsProvider;
     use std::sync::atomic::{AtomicBool, Ordering};

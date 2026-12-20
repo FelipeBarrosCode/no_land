@@ -912,8 +912,6 @@ async fn upload(
             tracked.release_launch_lock();
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = workers;
     let previous_files = parent.as_ref().map(|parent| {
         parent
             .files
@@ -1147,7 +1145,7 @@ async fn upload(
         .collect::<Vec<_>>();
     drop(remote_chunks);
     verify_reused_packs(provider, &index).await?;
-    let mut packs = Vec::new();
+    let mut sources = Vec::new();
     if scope.hosted.is_some() {
         let runner = manifest
             .files
@@ -1169,22 +1167,11 @@ async fn upload(
         {
             index = existing;
         } else {
-            packs = noland_pack::pack_chunk_files(&pack_dir, master, runner_chunks, |_| false)?;
+            sources.push(runner_chunks);
         }
     }
-    packs.extend(noland_pack::pack_chunk_files(
-        &pack_dir,
-        master,
-        chunks,
-        |_| false,
-    )?);
-    index.extend(packs.iter().flat_map(|p| p.entries.clone()));
-    let pack_files = packs
-        .iter()
-        .map(|p| (p.pack_id.clone(), p.path.clone()))
-        .collect::<Vec<_>>();
-    let bytes = packs.iter().map(|p| p.bytes).sum::<u64>();
-    metrics.bytes_packed = bytes;
+    sources.push(chunks);
+    check_path_policies(agent, app_id, scope)?;
     metrics.packing_duration_ms = packing_started.elapsed().as_millis() as u64;
     noland_restore::embed_restore_plan(
         &mut manifest,
@@ -1219,15 +1206,22 @@ async fn upload(
         SyncDirection::Upload,
     )?;
     let upload_started = std::time::Instant::now();
-    let publication_packs = if let Some(title) = &scope.hosted {
-        noland_storage::upload_packs_for_operation(
-            provider,
-            &pack_files,
-            Some(&agent.db),
-            Some(op.operation_id),
-        )
-        .await?;
-        cancelled(agent, op.operation_id)?;
+    let (packs, last_seal_ms) = crate::backup::upload_scoped_packs(
+        agent,
+        provider,
+        master,
+        op.operation_id,
+        &pack_dir,
+        *workers,
+        sources,
+    )
+    .await?;
+    cancelled(agent, op.operation_id)?;
+    let bytes = packs.iter().map(|p| p.bytes).sum::<u64>();
+    metrics.bytes_packed = bytes;
+    metrics.packing_duration_ms = metrics.packing_duration_ms.saturating_add(last_seal_ms);
+    index.extend(packs.into_iter().flat_map(|p| p.entries));
+    if let Some(title) = &scope.hosted {
         let live = Scope::load(agent, app_id, mode)?;
         if live.hosted.as_ref() != Some(title)
             || live.roots != scope.roots
@@ -1237,16 +1231,13 @@ async fn upload(
                 "Hosted files changed during capture; retry the backup".into(),
             ));
         }
-        &[]
-    } else {
-        pack_files.as_slice()
-    };
+    }
     check_path_policies(agent, app_id, scope)?;
     noland_storage::commit_bundle_with_pack_index_for_operation(
         provider,
         master,
         &manifest,
-        publication_packs,
+        &[],
         Some(&index),
         Some(&agent.db),
         Some(op.operation_id),
@@ -1287,17 +1278,25 @@ async fn upload(
         } else {
             BackupRetention::ReplaceAll
         };
-        let cleanup = noland_storage::converge_application(
+        let report = crate::backup::finalization::Step::begin(
+            agent,
+            provider,
+            op.operation_id,
+            crate::backup::finalization::Stage::History,
+        );
+        let cleanup = noland_storage::converge_application_observed(
             provider,
             master,
             &manifest,
             op.operation_id,
             &crate::repository::owner(agent, master)?,
             retention,
+            Some(&report),
         )
         .await;
         crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);
         cleanup?;
+        report.finish();
     }
     metrics.commit_duration_ms = commit_started.elapsed().as_millis() as u64;
     // UI/index evidence is refreshed only after the immutable bundle is visible.

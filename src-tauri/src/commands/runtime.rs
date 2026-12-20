@@ -50,7 +50,8 @@ pub async fn get_instance_runtime_status(
         )
         .await?);
     }
-    Ok(runtime_manager::status(&remote, &context.config.audio_target_user).await?)
+    let user = context.desktop_username_for_instance(instance_id).await;
+    Ok(runtime_manager::status(&remote, &user).await?)
 }
 
 #[tauri::command]
@@ -76,7 +77,7 @@ pub async fn instance_runtime_action(
         .into());
     }
     let remote = super::build_remote_exec_for_instance(context.inner(), instance_id).await?;
-    let user = &context.config.audio_target_user;
+    let user = context.desktop_username_for_instance(instance_id).await;
     // Retained as a wire-compatible argument for older preview clients. Standard
     // installation now happens during provisioning, with no signed manifest.
     let _ = artifact_sha256;
@@ -84,8 +85,8 @@ pub async fn instance_runtime_action(
         if backend == ExecutionBackend::Docker {
             return Err(AppError::InvalidInput("Install the container runtime with the managed container installer before using runtime actions.".into()).into());
         }
-        runtime_manager::enable(&remote, user).await?;
-        return Ok(runtime_manager::run(&remote, user, &["create-shortcut"]).await?);
+        runtime_manager::enable(&remote, &user).await?;
+        return Ok(runtime_manager::run(&remote, &user, &["create-shortcut"]).await?);
     }
     let args = match action.as_str() {
         "plan" => vec!["plan"],
@@ -145,5 +146,5 @@ pub async fn instance_runtime_action(
         )
         .await?);
     }
-    Ok(runtime_manager::run(&remote, user, &args).await?)
+    Ok(runtime_manager::run(&remote, &user, &args).await?)
 }

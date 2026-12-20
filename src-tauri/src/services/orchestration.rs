@@ -43,21 +43,8 @@ use super::{
     wireguard::{WireGuardProvisionMode, WireGuardProvisionResult, WireGuardService},
 };
 
-use super::mic_receiver::MicReceiverProvisioner;
-
 #[derive(Debug, Clone)]
 pub struct OrchestrationService;
-
-fn microphone_receiver_provisioning_enabled() -> bool {
-    true
-}
-
-async fn provision_microphone_receiver(
-    remote: &RemoteExec,
-    target_user: &str,
-) -> AppResult<String> {
-    MicReceiverProvisioner::install(remote, target_user).await
-}
 
 async fn provision_desktop_runtime(
     app: &AppHandle,
@@ -770,19 +757,6 @@ async fn run_orchestration(
         initial_state.server_preferences.storage_gb
     );
 
-    let (env_user, env_pass) = {
-        let state = context.state.read().await;
-        (
-            state.credentials.app_username.clone(),
-            state.credentials.app_password.clone(),
-        )
-    };
-
-    let env_vars = serde_json::json!({
-        "-e USER": env_user,
-        "-e PASS": env_pass
-    });
-
     use super::provider_creation::ProviderCreationService;
     let creation = ProviderCreationService::prepare(
         &context,
@@ -792,6 +766,16 @@ async fn run_orchestration(
         initial_state.server_preferences.storage_gb,
     )
     .await?;
+    let env_user = creation
+        .launch_intent
+        .as_ref()
+        .and_then(|intent| intent.desktop_username.clone())
+        .ok_or_else(|| AppError::State("Approved rental has no desktop username".into()))?;
+    let env_pass = context.state.read().await.credentials.app_password.clone();
+    let env_vars = serde_json::json!({
+        "-e USER": env_user,
+        "-e PASS": env_pass
+    });
     let mut instance = ProviderCreationService::submit(&context, &creation, env_vars).await?;
     if instance.machine_id.is_none() {
         instance.machine_id = offer.machine_id.clone();
@@ -812,10 +796,15 @@ async fn run_orchestration(
     )
     .await;
 
+    let desktop_username = creation
+        .launch_intent
+        .as_ref()
+        .and_then(|intent| intent.desktop_username.clone());
     context
         .update_state(|state| {
             state.instance.instance_id = Some(instance.id);
             state.instance.execution_backend = instance.execution_backend();
+            state.instance.desktop_username = desktop_username.clone();
             state.instance.machine_id = instance.machine_id.clone();
             state.instance.feedback_session_id = None;
             state.instance.feedback_journal_ref = None;
@@ -962,7 +951,7 @@ async fn run_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = sanitize_ssh_user(&context.config.audio_target_user);
+    let target_user = context.desktop_username_for_instance(instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -1256,7 +1245,10 @@ async fn run_orchestration(
         }
         ensure_not_cancelled(&context)?;
 
-        let audio_latency = AudioLatencyService::from_config(&context.config);
+        let audio_latency = AudioLatencyService::from_config(
+            &context.config,
+            context.desktop_username_for_instance(instance.id).await,
+        );
         if server_step_is_completed(
             &context,
             instance.id,
@@ -1280,7 +1272,7 @@ async fn run_orchestration(
                 "Applying low-latency PipeWire/WirePlumber audio profile",
                 Some(format!(
                     "target_user={} profile={}",
-                    context.config.audio_target_user, context.config.audio_profile
+                    target_user, context.config.audio_profile
                 )),
                 false,
             )
@@ -1595,7 +1587,7 @@ async fn run_orchestration(
             })
             .await?;
         // The mutation guard protects remote WireGuard configuration only. Do not
-        // hold it through microphone setup, post-WireGuard initialization, or
+        // hold it through post-WireGuard initialization or
         // connection-manager evaluation: those flows may legitimately perform a
         // separate managed-tunnel operation, and the UI can expose tunnel setup
         // as soon as the config-ready state is emitted.
@@ -1622,74 +1614,8 @@ async fn run_orchestration(
     // mutations running while a retry or a server switch begins.
     let (_, (wireguard_result, wireguard_step_completed)) =
         join_lanes(display_setup, network_setup).await?;
-    let microphone_provisioning_enabled = microphone_receiver_provisioning_enabled();
-    emit_transition(
-        &app,
-        &context,
-        OrchestrationState::ConfiguringWireGuard,
-        if microphone_provisioning_enabled {
-            "Ensuring remote microphone receiver is installed"
-        } else {
-            "Skipping remote microphone receiver on this client"
-        },
-        Some(format!(
-            "target_user={} remote_bind_ip={}",
-            target_user, wireguard_result.server_ip
-        )),
-        false,
-    )
-    .await;
-
-    match measure(
-        "microphone",
-        provision_microphone_receiver(&remote, &target_user),
-    )
-    .await
-    {
-        Ok(install_output) => {
-            mark_server_step_completed(
-                &context,
-                instance.id,
-                ProvisionStepMarker::MicReceiverInstalled,
-                OrchestrationState::ConfiguringWireGuard,
-                &instance.status,
-                &instance.ssh_host,
-                instance.ssh_port,
-                Some(offer.id),
-            )
-            .await?;
-
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                if microphone_provisioning_enabled {
-                    "Remote microphone receiver ready"
-                } else {
-                    "Remote microphone receiver skipped"
-                },
-                Some(install_output),
-                false,
-            )
-            .await;
-        }
-        Err(error) => {
-            warn!(
-                instance_id = instance.id,
-                %error,
-                "Remote microphone receiver setup failed; continuing core provisioning"
-            );
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                "Remote microphone receiver unavailable; continuing provisioning",
-                Some(format!("Microphone setup can be retried later: {error}")),
-                false,
-            )
-            .await;
-        }
-    }
+    // KVM: provision the receiver only on explicit microphone activation.
+    // MicReceiverProvisioner::install(&remote, &target_user).await?;
     ensure_not_cancelled(&context)?;
 
     provision_desktop_runtime(&app, &context, &remote, &target_user).await;
@@ -2008,7 +1934,7 @@ async fn run_existing_instance_orchestration(
         }
     });
     let ssh_password = context.state.read().await.ssh.ssh_password.clone();
-    let target_user = sanitize_ssh_user(&context.config.audio_target_user);
+    let target_user = context.desktop_username_for_instance(instance.id).await;
     let mut remote = RemoteExec {
         ssh_user,
         ssh_host: instance.public_ip.clone(),
@@ -2294,7 +2220,10 @@ async fn run_existing_instance_orchestration(
         }
         ensure_not_cancelled(&context)?;
 
-        let audio_latency = AudioLatencyService::from_config(&context.config);
+        let audio_latency = AudioLatencyService::from_config(
+            &context.config,
+            context.desktop_username_for_instance(instance.id).await,
+        );
         if server_step_is_completed(
             &context,
             instance.id,
@@ -2318,7 +2247,7 @@ async fn run_existing_instance_orchestration(
                 "Applying low-latency PipeWire/WirePlumber audio profile",
                 Some(format!(
                     "target_user={} profile={}",
-                    context.config.audio_target_user, context.config.audio_profile
+                    target_user, context.config.audio_profile
                 )),
                 false,
             )
@@ -2655,74 +2584,8 @@ async fn run_existing_instance_orchestration(
     });
     let (_, (wireguard_result, wireguard_step_completed)) =
         join_lanes(display_setup, network_setup).await?;
-    let microphone_provisioning_enabled = microphone_receiver_provisioning_enabled();
-    emit_transition(
-        &app,
-        &context,
-        OrchestrationState::ConfiguringWireGuard,
-        if microphone_provisioning_enabled {
-            "Ensuring remote microphone receiver is installed"
-        } else {
-            "Skipping remote microphone receiver on this client"
-        },
-        Some(format!(
-            "target_user={} remote_bind_ip={}",
-            target_user, wireguard_result.server_ip
-        )),
-        false,
-    )
-    .await;
-
-    match measure(
-        "microphone",
-        provision_microphone_receiver(&remote, &target_user),
-    )
-    .await
-    {
-        Ok(install_output) => {
-            mark_server_step_completed(
-                &context,
-                instance.id,
-                ProvisionStepMarker::MicReceiverInstalled,
-                OrchestrationState::ConfiguringWireGuard,
-                &instance.status,
-                &instance.ssh_host,
-                instance.ssh_port,
-                offer_id,
-            )
-            .await?;
-
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                if microphone_provisioning_enabled {
-                    "Remote microphone receiver ready"
-                } else {
-                    "Remote microphone receiver skipped"
-                },
-                Some(install_output),
-                false,
-            )
-            .await;
-        }
-        Err(error) => {
-            warn!(
-                instance_id = instance.id,
-                %error,
-                "Remote microphone receiver setup failed; continuing core provisioning"
-            );
-            emit_transition(
-                &app,
-                &context,
-                OrchestrationState::ConfiguringWireGuard,
-                "Remote microphone receiver unavailable; continuing provisioning",
-                Some(format!("Microphone setup can be retried later: {error}")),
-                false,
-            )
-            .await;
-        }
-    }
+    // KVM: provision the receiver only on explicit microphone activation.
+    // MicReceiverProvisioner::install(&remote, &target_user).await?;
     ensure_not_cancelled(&context)?;
 
     provision_desktop_runtime(&app, &context, &remote, &target_user).await;
@@ -3660,16 +3523,10 @@ fn determine_resume_step(steps: &ProvisionedServerSteps) -> (OrchestrationState,
             OrchestrationState::ConfiguringMoonlight,
             "Resuming: Moonlight configured, need pairing".to_string(),
         )
-    } else if steps.mic_receiver_installed {
-        (
-            OrchestrationState::ConfiguringWireGuard,
-            "Resuming: Remote microphone receiver installed, continuing post-WireGuard setup"
-                .to_string(),
-        )
     } else if steps.wireguard_configured {
         (
             OrchestrationState::ConfiguringWireGuard,
-            "Resuming: WireGuard configured, installing remote microphone receiver".to_string(),
+            "Resuming: WireGuard configured, continuing desktop setup".to_string(),
         )
     } else if steps.low_latency_audio_configured {
         (
@@ -3748,6 +3605,7 @@ async fn hydrate_state_from_server_record(
     context
         .update_state(move |state| {
             state.instance.instance_id = Some(instance_id);
+            state.instance.desktop_username = record.desktop_username.clone();
             if include_instance_metadata {
                 state.instance.offer_id = offer_id;
                 state.instance.execution_backend = record.execution_backend;
@@ -3879,10 +3737,11 @@ async fn ensure_server_record(
     let status = status.to_string();
 
     // Get ssh_command from current instance state
-    let (ssh_command, hourly_price, compute_hourly_price, storage_hourly_price) = {
+    let (ssh_command, desktop_username, hourly_price, compute_hourly_price, storage_hourly_price) = {
         let snapshot = context.state.read().await;
         (
             snapshot.instance.ssh_command.clone(),
+            snapshot.instance.desktop_username.clone(),
             snapshot.instance.hourly_price,
             snapshot.instance.compute_hourly_price,
             snapshot.instance.storage_hourly_price,
@@ -3906,6 +3765,9 @@ async fn ensure_server_record(
             record.offer_id = offer_id.or(record.offer_id);
             if app_state.instance.instance_id == Some(instance_id) {
                 record.execution_backend = app_state.instance.execution_backend;
+                if desktop_username.is_some() {
+                    record.desktop_username = desktop_username.clone();
+                }
                 if app_state.instance.machine_id.is_some() {
                     record.machine_id = app_state.instance.machine_id.clone();
                 }
@@ -4335,7 +4197,17 @@ mod tests {
                     ..Default::default()
                 },
                 OrchestrationState::ConfiguringWireGuard,
-                "Resuming: WireGuard configured, installing remote microphone receiver",
+                "Resuming: WireGuard configured, continuing desktop setup",
+            ),
+            (
+                "V07-legacy-mic",
+                ProvisionedServerSteps {
+                    wireguard_configured: true,
+                    mic_receiver_installed: true,
+                    ..Default::default()
+                },
+                OrchestrationState::ConfiguringWireGuard,
+                "Resuming: WireGuard configured, continuing desktop setup",
             ),
             (
                 "V08",

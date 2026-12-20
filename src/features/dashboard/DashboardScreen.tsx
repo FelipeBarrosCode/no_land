@@ -55,6 +55,17 @@ import { SpendPanel } from "../spend/SpendPanel";
 import { useSpendSummary } from "../spend/useSpendSummary";
 import { tutorialSteps } from "../onboarding/tutorialSteps";
 
+function InstanceMicrophone({ instanceId }: { instanceId: number }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details onToggle={event => setOpen(event.currentTarget.open)}
+      className="rounded border border-[#3a4068] bg-[#10152f]/60 text-sm text-[#d7e6f7]">
+      <summary className="cursor-pointer px-3 py-2">{translate("generated.8967bd0544368ea6")}</summary>
+      {open && <MicControls instanceId={instanceId} />}
+    </details>
+  );
+}
+
 function healthStatusClass(status: "ok" | "warning" | "failed") {
   if (status === "failed") {
     return "border-[#ff8ca2] bg-[#361220] text-[#ffc1cf]";
@@ -489,6 +500,9 @@ export function DashboardScreen({
           <div className="flex flex-wrap items-center justify-end gap-2">
             <FeedbackProgramEntry />
             <SocialLinks />
+            <ArcadeSoundToggle />
+          </div>
+          <div className="grid w-full grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
             <Button
               variant={systemHealth?.ok === false ? "danger" : "secondary"}
               onClick={handleHealthClick}
@@ -508,10 +522,9 @@ export function DashboardScreen({
             <Button variant="ghost" onClick={() => navigate("/settings")}>
               {translate("generated.74a883a037bc227f")}
             </Button>
-            <Button variant="secondary" onClick={openServerPicker}>
+            <Button className="col-span-2 sm:col-span-1" variant="secondary" onClick={openServerPicker}>
               {translate("generated.7f67df7f92611db8")}
             </Button>
-            <ArcadeSoundToggle />
           </div>
         </header>
 
@@ -611,8 +624,8 @@ export function DashboardScreen({
 
         <section>
           <Card className="pixel-frame">
-            <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="font-display text-sm uppercase tracking-[0.12em] text-white">
                   {translate("generated.377987be4b69f067")}
                 </h3>
@@ -632,15 +645,11 @@ export function DashboardScreen({
                     </p>
                   )}
               </div>
-              <Button
-                variant="secondary"
-                onClick={() => void onLoadRentedInstances()}
-                disabled={busy}
-                loading={busy && !blockingAction}
-                loadingText={translate("generated.69d2daed978a7b05")}
-              >
-                {translate("generated.6324abb41281d96a")}
-              </Button>
+              {rentedInstances.some(instance => !instance.executionBackend) && (
+                <Button variant="ghost" disabled={busy} onClick={() => void onLoadRentedInstances()}>
+                  {translate("generated.6324abb41281d96a")}
+                </Button>
+              )}
             </div>
 
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -653,9 +662,9 @@ export function DashboardScreen({
                   return (
                 <Card
                   key={instance.instanceId}
-                  className={`border-2 ${isInactive ? "border-[#9a6536] bg-[#211a1a]" : "border-[#3a4068]"}`}
+                  className={`flex min-w-0 flex-col border-2 ${isInactive ? "border-[#9a6536] bg-[#211a1a]" : "border-[#3a4068]"}`}
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <h4 className="break-all font-display text-[11px] text-white">{instance.label}</h4>
                       {instance.executionBackend && (
@@ -664,7 +673,7 @@ export function DashboardScreen({
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                       {!(isActive && instance.executionBackend === "docker") && (
                         <StatusPill state={isInactive ? "Inactive" : isActive && instance.executionBackend === "kvm" ? "Ready" : "Waiting for instance"} />
                       )}
@@ -672,7 +681,7 @@ export function DashboardScreen({
                         variant="ghost"
                         aria-label={translate("dashboard.upload.for", { instance: instance.label })}
                         title={translate("generated.3a831e097826f713")}
-                        className="h-8 w-8 rounded border border-[#3a4068] p-0 font-mono text-lg leading-none"
+                        className="size-10 shrink-0 !p-0 font-mono text-lg leading-none"
                          disabled={busy || backgroundTransferRunning || !isActive}
                         onClick={() => setUploadInstanceId(instance.instanceId)}
                       >
@@ -682,7 +691,7 @@ export function DashboardScreen({
                         variant="ghost"
                         aria-label={translate("dashboard.terminal.for", { instance: instance.label })}
                         title={translate("generated.786dd1c4619c5886")}
-                        className="h-8 w-8 rounded border border-[#3a4068] p-0 font-mono text-lg leading-none"
+                        className="size-10 shrink-0 !p-0"
                         disabled={busy || !isActive || (instance.executionBackend === "docker" && (!instance.sshHost || !instance.sshPort))}
                         onClick={() => setTerminalInstanceId(instance.instanceId)}
                       >
@@ -694,7 +703,7 @@ export function DashboardScreen({
                         variant="ghost"
                         aria-label={translate("dashboard.moonlight.for", { instance: instance.label })}
                         title={translate("generated.8a7d65d36229a83f")}
-                        className="h-8 w-8 rounded border border-[#3a4068] p-0"
+                        className="size-10 shrink-0 !p-0"
                         disabled={busy}
                         onClick={() =>
                           setMoonlightOptionsInstanceId(instance.instanceId)
@@ -704,7 +713,7 @@ export function DashboardScreen({
                       </Button>
                     </div>
                   </div>
-                  <div className="mt-2 grid grid-cols-2 gap-2 text-[1rem] leading-[1.25] text-[#bfd3ee]">
+                  <div className="mt-2 grid grid-cols-2 gap-2 text-[1rem] leading-[1.25] text-[#bfd3ee] [overflow-wrap:anywhere]">
                     <p>{translate("generated.3ea36adcd1e02c94")} {instance.instanceId}</p>
                     <p>{translate("generated.755c8b2a9fb11446")} {instance.status}</p>
                     <p>{translate("generated.4728386bbdc046f4")} {instance.gpuName}</p>
@@ -808,8 +817,10 @@ export function DashboardScreen({
                       )}
                     </div>
                   )}
-                  <InstancePerformanceToggle instance={instance} />
-                  <div className="mt-3">
+                  <div className="mt-auto space-y-3 pt-3">
+                    <InstancePerformanceToggle instance={instance} />
+                    {isActive && instance.executionBackend === "kvm" && <InstanceMicrophone instanceId={instance.instanceId} />}
+                    <Button className="w-full" variant="ghost" onClick={() => navigate(`/settings?section=custom-setup&instance=${instance.instanceId}`)}>{translate("settings.setupHistory")}</Button>
                     <InstanceCardActions
                       instance={instance}
                       busy={busy}
@@ -824,11 +835,6 @@ export function DashboardScreen({
                       onSyncStorage={handleSyncStorage}
                     />
                   </div>
-                  {isActive && instance.executionBackend !== "docker" && (
-                    <div className="mt-3">
-                      <MicControls instanceId={instance.instanceId} />
-                    </div>
-                  )}
 
                 </Card>
                   );
