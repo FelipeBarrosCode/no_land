@@ -47,7 +47,7 @@ export function useStorageBrowse(open: boolean, instanceId: number | null, targe
     const forceRefresh = forceNextRefresh.current;
     forceNextRefresh.current = false;
     const request = startStorageBrowse(
-      refresh => getInstanceStorageBrowseSnapshot(instanceId, target, refresh),
+      refresh => getInstanceStorageBrowseSnapshot(instanceId, target, refresh, target === "cloud"),
       value => {
         if (!value.refreshing) window.clearTimeout(timeout);
         setView({ query, value });

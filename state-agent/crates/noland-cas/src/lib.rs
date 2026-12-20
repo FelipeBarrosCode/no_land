@@ -56,10 +56,18 @@ pub struct CompressionHint {
     pub entropy_bits_per_byte: f32,
 }
 
-pub fn compression_hint(data: &[u8]) -> CompressionHint {
-    const SAMPLE_SIZE: usize = 64 * 1024;
-    const MIN_COMPRESSION_SIZE: usize = 1024;
+const MIN_COMPRESSION_SIZE: usize = 1024;
+const SAMPLE_SIZE: usize = 64 * 1024;
+const ENTROPY_LIMIT: f32 = 7.5;
 
+/// Packing needs only the decision, not entropy diagnostics for known skips.
+pub fn should_compress(data: &[u8]) -> bool {
+    data.len() >= MIN_COMPRESSION_SIZE
+        && !has_compressed_magic(data)
+        && byte_entropy(&data[..data.len().min(SAMPLE_SIZE)]) < ENTROPY_LIMIT
+}
+
+pub fn compression_hint(data: &[u8]) -> CompressionHint {
     let sample = &data[..data.len().min(SAMPLE_SIZE)];
     if data.len() < MIN_COMPRESSION_SIZE {
         return CompressionHint {
@@ -79,7 +87,7 @@ pub fn compression_hint(data: &[u8]) -> CompressionHint {
     }
 
     let entropy = byte_entropy(sample);
-    let should_compress = entropy < 7.5;
+    let should_compress = entropy < ENTROPY_LIMIT;
     CompressionHint {
         should_compress,
         reason: if should_compress {
@@ -1448,6 +1456,21 @@ mod tests {
         assert!(is_small_file(SMALL_FILE_THRESHOLD));
         assert_eq!(small_file_bucket(SMALL_FILE_THRESHOLD + 1), None);
         assert!(!is_small_file(SMALL_FILE_THRESHOLD + 1));
+    }
+
+    #[test]
+    fn pack_decision_matches_diagnostic_hint() {
+        for len in [0, 1023, 1024, 65536, 65537] {
+            let mut bytes = (0..len).map(|i| i as u8).collect::<Vec<_>>();
+            for input in [&bytes[..], &vec![7; len][..]] {
+                assert_eq!(
+                    should_compress(input),
+                    compression_hint(input).should_compress
+                );
+            }
+            bytes.splice(..0, [0x1f, 0x8b]);
+            assert!(!should_compress(&bytes));
+        }
     }
 
     #[test]

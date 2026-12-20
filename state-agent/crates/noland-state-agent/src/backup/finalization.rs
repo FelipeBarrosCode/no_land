@@ -56,6 +56,7 @@ pub(crate) struct Step<'a> {
     started_at: String,
     io_before: StorageOperationMetrics,
     reads_before: MetadataReadMetrics,
+    last_history: std::sync::Mutex<Option<(String, Instant)>>,
     finished: bool,
 }
 
@@ -75,6 +76,7 @@ impl<'a> Step<'a> {
             started_at: Utc::now().to_rfc3339(),
             io_before: provider.operation_metrics(),
             reads_before: provider.metadata_read_metrics(),
+            last_history: std::sync::Mutex::new(None),
             finished: false,
         };
         step.report(step.begin_report());
@@ -116,6 +118,54 @@ impl<'a> Step<'a> {
         if let Some(pipeline) = details["streaming_pipeline"].as_object_mut() {
             pipeline.insert("waiting_on".into(), json!(self.stage.phase()));
         }
+        self.agent
+            .db
+            .set_operation_progress(self.operation, Some(&progress))
+    }
+
+    fn history(
+        &self,
+        phase: &str,
+        bundles: usize,
+        sample: Option<&noland_storage::DeletionProgress>,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let mut last = self.last_history.lock().unwrap_or_else(|e| e.into_inner());
+        if last
+            .as_ref()
+            .is_some_and(|(name, at)| name == phase && at.elapsed().as_millis() < 500)
+        {
+            return Ok(());
+        }
+        *last = Some((phase.to_owned(), now));
+        drop(last);
+        let Some(mut progress) = self.agent.db.get_operation_progress(self.operation)? else {
+            return Ok(());
+        };
+        let Some(stage) = progress
+            .detail_json
+            .pointer_mut("/finalization/stages/verifying_backup_history")
+        else {
+            return Ok(());
+        };
+        if stage["started_at"] != self.started_at || stage["outcome"] != "running" {
+            return Ok(());
+        }
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        if !stage["history"].is_object() {
+            stage["history"] = json!({"phase_start_ms": {}});
+        }
+        let history = &mut stage["history"];
+        history["phase"] = json!(phase);
+        if let Some(starts) = history["phase_start_ms"].as_object_mut() {
+            starts.entry(phase).or_insert(json!(elapsed));
+        }
+        if let Some(sample) = sample {
+            history["execution"] = json!(sample);
+        } else {
+            history["live_bundles"] = json!(bundles);
+        }
+        progress.updated_at = Utc::now();
         self.agent
             .db
             .set_operation_progress(self.operation, Some(&progress))
@@ -192,6 +242,17 @@ impl<'a> Step<'a> {
     }
 }
 
+impl noland_storage::DeletionObserver for Step<'_> {
+    fn planning(&self, phase: &'static str, bundles: usize) {
+        self.report(self.history(phase, bundles, None));
+    }
+
+    fn progress(&self, sample: &noland_storage::DeletionProgress) -> Result<()> {
+        self.report(self.history(&sample.phase, 0, Some(sample)));
+        Ok(())
+    }
+}
+
 impl Drop for Step<'_> {
     fn drop(&mut self) {
         if !self.finished {
@@ -255,7 +316,10 @@ mod tests {
     #[test]
     fn finalization_reports_stages_without_percentages_or_early_success() {
         let (root, agent, provider, id) = fixture();
-        Step::begin(&agent, &provider, id, Stage::History).finish();
+        let step = Step::begin(&agent, &provider, id, Stage::History);
+        noland_storage::DeletionObserver::planning(&step, "planning_inventory", 0);
+        noland_storage::DeletionObserver::planning(&step, "planning_packs", 3);
+        step.finish();
         let progress = agent.db.get_operation_progress(id).unwrap().unwrap();
         assert_eq!(progress.phase, "verifying_backup_history");
         assert_eq!(progress.fraction(), None);
@@ -269,6 +333,8 @@ mod tests {
             "verifying_backup_history"
         );
         let stage = &progress.detail_json["finalization"]["stages"]["verifying_backup_history"];
+        assert_eq!(stage["history"]["live_bundles"], 3);
+        assert!(stage["history"]["phase_start_ms"]["planning_inventory"].is_number());
         assert_eq!(stage["outcome"], "completed");
         assert!(stage["elapsed_ms"].as_u64().is_some());
         assert_eq!(stage["storage_io"]["bytes_uploaded"], 0);

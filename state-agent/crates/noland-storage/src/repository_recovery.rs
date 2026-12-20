@@ -1638,7 +1638,11 @@ mod tests {
     #[tokio::test]
     async fn real_targeted_recovery_preserves_reader_ciphertext_and_backup_data() {
         use crate::{RepositoryAccess, RepositoryGuard, SharedStorageProvider};
-        let root = std::env::temp_dir().join(format!("targeted-recovery-{}", Uuid::new_v4()));
+        // macOS TMPDIR can start with /var, a symlink rejected by SourcePath.
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("targeted-recovery-{}", Uuid::new_v4()));
         let target = reader_activity();
         let retained = reader_activity();
         let store = Arc::new(DiskStore {

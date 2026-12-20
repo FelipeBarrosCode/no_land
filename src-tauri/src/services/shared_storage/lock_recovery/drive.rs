@@ -14,6 +14,7 @@ use reqwest::{Client, Response};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -55,6 +56,34 @@ pub(super) struct DriveMetadata {
     pub root_id: String,
     maintenance_id: Option<String>,
     activity_id: Option<String>,
+    // Only this execution's newly published fence can use upload readback.
+    // Never grant this exception to a target, retained claim or resumed fence.
+    own_fence: OnceLock<PublishedFence>,
+}
+
+struct PublishedFence {
+    file: DriveFile,
+    envelope: Vec<u8>,
+    activity: RepositoryActivity,
+}
+
+impl PublishedFence {
+    fn matches(&self, listed: &DriveFile) -> Result<bool> {
+        if listed.id != self.file.id && listed.name != self.file.name {
+            return Ok(false);
+        }
+        if listed.id != self.file.id
+            || listed.name != self.file.name
+            || listed.parents != self.file.parents
+            || listed.mime_type != self.file.mime_type
+            || listed.size != self.file.size
+            || listed.trashed
+            || listed.version.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(invalid("recovery fence identity changed"));
+        }
+        Ok(true)
+    }
 }
 
 fn invalid(message: &str) -> StateError {
@@ -135,6 +164,7 @@ impl DriveMetadata {
             root_id: String::new(),
             maintenance_id: None,
             activity_id: None,
+            own_fence: OnceLock::new(),
         };
         // Do not GET files/root: drive.file intentionally grants access only
         // to app-created/selected files, not to root's own metadata.
@@ -267,6 +297,20 @@ impl DriveMetadata {
     }
 
     async fn read_activity(&self, file: &DriveFile) -> Result<RepositoryActivity> {
+        if let Some(fence) = self.own_fence.get() {
+            if fence.matches(file)? {
+                // files.list may still report the upload version. Require a
+                // stable pair of direct reads around the exact bytes we sent.
+                self.verify_upload(
+                    &fence.file,
+                    &fence.envelope,
+                    b"repository-activity-v1",
+                    &fence.activity,
+                )
+                .await?;
+                return Ok(fence.activity.clone());
+            }
+        }
         let expected = file
             .name
             .strip_suffix(".enc")
@@ -326,7 +370,7 @@ impl DriveMetadata {
         name: &str,
         aad: &[u8],
         value: &T,
-    ) -> Result<()> {
+    ) -> Result<(DriveFile, Vec<u8>)> {
         if !self.list(parent, Some(name)).await?.is_empty() {
             return Err(invalid(
                 "recovery metadata already exists; do not retry this execution",
@@ -371,6 +415,9 @@ impl DriveMetadata {
         let observed = self.list(parent, Some(name)).await?;
         if file.name != name
             || file.parents != [parent]
+            || file.trashed
+            || file.mime_type != "application/octet-stream"
+            || file.size.as_deref() != Some(envelope.len().to_string().as_str())
             || observed.len() != 1
             || observed[0].id != file.id
         {
@@ -378,14 +425,26 @@ impl DriveMetadata {
                 "recovery metadata publication could not be uniquely confirmed",
             ));
         }
+        self.verify_upload(&file, &envelope, aad, value).await?;
+        Ok((file, envelope))
+    }
+
+    async fn verify_upload<T: DeserializeOwned + PartialEq>(
+        &self,
+        file: &DriveFile,
+        envelope: &[u8],
+        aad: &[u8],
+        value: &T,
+    ) -> Result<()> {
         // A newly uploaded Drive file can gain a metadata-only version after
         // upload acknowledgement. Retry ONLY bounded reads of this exact ID,
         // requiring the exact uploaded ciphertext and value every time. Never
         // re-upload, adopt changed bytes, or relax existing-claim verification.
         for _ in 0..3 {
             let before = self.get_file(&file.id).await?;
-            if before.name != name
-                || before.parents != [parent]
+            if before.name != file.name
+                || before.parents != file.parents
+                || before.mime_type != file.mime_type
                 || before.trashed
                 || before.size.as_deref() != Some(envelope.len().to_string().as_str())
                 || before.version.as_deref().is_none_or(str::is_empty)
@@ -415,8 +474,10 @@ impl DriveMetadata {
             let after = self.get_file(&file.id).await?;
             if after.name != before.name
                 || after.parents != before.parents
+                || after.mime_type != before.mime_type
                 || after.size != before.size
                 || after.trashed
+                || after.version.as_deref().is_none_or(str::is_empty)
             {
                 return Err(invalid("new recovery metadata identity changed"));
             }
@@ -501,17 +562,28 @@ impl RecoveryMetadataStore for DriveMetadata {
     }
 
     async fn create_activity(&self, activity: &RepositoryActivity) -> Result<()> {
+        if self.own_fence.get().is_some() {
+            return Err(invalid("recovery fence already published"));
+        }
         let parent = self
             .activity_id
             .as_ref()
             .ok_or_else(|| invalid("activity folder disappeared"))?;
-        self.put_new(
-            parent,
-            &format!("{}.enc", activity.claim_id),
-            b"repository-activity-v1",
-            activity,
-        )
-        .await
+        let (file, envelope) = self
+            .put_new(
+                parent,
+                &format!("{}.enc", activity.claim_id),
+                b"repository-activity-v1",
+                activity,
+            )
+            .await?;
+        self.own_fence
+            .set(PublishedFence {
+                file,
+                envelope,
+                activity: activity.clone(),
+            })
+            .map_err(|_| invalid("recovery fence already published"))
     }
 
     async fn remove_activity(&self, expected: &RepositoryActivity) -> Result<()> {
@@ -567,12 +639,53 @@ impl RecoveryMetadataStore for DriveMetadata {
             receipt,
         )
         .await
+        .map(|_| ())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_listing_is_eligible_for_direct_readback_only_for_our_exact_fence() {
+        let id = Uuid::new_v4();
+        let fence = PublishedFence {
+            file: DriveFile {
+                id: "uploaded-id".into(),
+                name: format!("{id}.enc"),
+                mime_type: "application/octet-stream".into(),
+                size: Some("3".into()),
+                parents: vec!["activity".into()],
+                trashed: false,
+                version: Some("2".into()),
+            },
+            envelope: vec![1, 2, 3],
+            activity: RepositoryActivity {
+                claim_id: id,
+                operation_id: id,
+                owner: format!("recovery:{id}"),
+                access: Default::default(),
+                instance_id: None,
+            },
+        };
+        let mut listed = fence.file.clone();
+        listed.version = Some("1".into());
+        assert!(fence.matches(&listed).unwrap());
+        listed.id = "replacement".into();
+        assert!(fence.matches(&listed).is_err());
+        listed.name = format!("{}.enc", Uuid::new_v4());
+        assert!(!fence.matches(&listed).unwrap());
+        listed.id.clone_from(&fence.file.id);
+        assert!(fence.matches(&listed).is_err());
+        listed = fence.file.clone();
+        listed.parents.clear();
+        assert!(fence.matches(&listed).is_err());
+        listed = fence.file.clone();
+        listed.trashed = true;
+        assert!(fence.matches(&listed).is_err());
+    }
+
     #[test]
     fn queries_and_object_ids_cannot_escape_the_metadata_namespace() {
         assert_eq!(escaped_query("a'b\\c"), "a\\'b\\\\c");

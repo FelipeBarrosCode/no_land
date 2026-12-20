@@ -1,3 +1,6 @@
+pub(crate) const RCLONE_INSTALLER: &str =
+    include_str!("../../../scripts/ensure_shared_storage_rclone.py");
+
 pub mod agent_handoff;
 pub mod agent_runtime;
 pub(crate) mod analytics;

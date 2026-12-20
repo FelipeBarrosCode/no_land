@@ -106,8 +106,97 @@ test('remote bootstrap expands resources before checking or installing agents', 
   const unpack = script.indexOf('tar --no-same-owner --no-same-permissions -xzf "$PREBUILT/agents.tar.gz"');
   const verify = script.indexOf('sha256sum -c SHA256SUMS');
   const compatibility = script.indexOf('check_prebuilt_compatibility "$ARCH"');
-  const install = script.indexOf('install -m 0755 "$PREBUILT/noland-state-agent"');
+  const install = script.indexOf('install -m 0755 "$agent_binary"');
   assert.ok(unpack >= 0 && verify > unpack && compatibility > verify && install > compatibility);
+  assert.ok(script.indexOf('fcntl.flock(') > compatibility && script.indexOf('fcntl.flock(') < install);
+});
+
+test('desktop binding accepts custom homes and rejects unsafe or mismatched accounts', (t) => {
+  const home = fixture(t);
+  const binding = readFileSync(new URL('../state-agent/scripts/desktop-binding.sh', import.meta.url), 'utf8');
+  const run = (overrides = {}) => execFileSync('bash', ['-c', `
+set -eu
+getent() { echo "$ACCOUNT:x:$UID_FIELD:1000::$ACCOUNT_HOME:/bin/bash"; }
+id() { echo "$GROUP_FIELD"; }
+realpath() { echo "$RESOLVED"; }
+stat() { echo "$OWNER"; }
+${binding}
+resolve_desktop_binding
+printf '%s:%s:%s' "$TARGET_UID" "$TARGET_GROUP" "$TARGET_HOME"
+`], { encoding: 'utf8', env: { ...process.env, TARGET_USER: 'player_2', ACCOUNT: 'player_2',
+    ACCOUNT_HOME: home, RESOLVED: home, OWNER: '1001', UID_FIELD: '1001', GROUP_FIELD: 'players', ...overrides } });
+  assert.equal(run(), `1001:players:${home}`);
+  for (const bad of [{ ACCOUNT: 'player' }, { UID_FIELD: '0', OWNER: '0' },
+    { OWNER: '1002' }, { RESOLVED: '/elsewhere' }, { GROUP_FIELD: 'bad&group' },
+    { TARGET_USER: 'bad%user', ACCOUNT: 'bad%user' }]) assert.throws(() => run(bad));
+});
+
+test('reuse requires the running user, group, effective UID, state and socket owners and home', (t) => {
+  const root = fixture(t);
+  // Keep the Unix socket name relative on hosts with long temp paths.
+  execFileSync('python3', ['-I', '-c', 'import socket; s=socket.socket(socket.AF_UNIX); s.bind("state-agent.sock")'], { cwd: root });
+  const binding = readFileSync(new URL('../state-agent/scripts/desktop-binding.sh', import.meta.url), 'utf8');
+  const run = (overrides = {}) => execFileSync('bash', ['-c', `
+set -eu
+TARGET_USER=player_2 TARGET_UID=1001 TARGET_GROUP=players TARGET_HOME=/data/player
+NOLAND_STATE_ROOT=state NOLAND_RUN_ROOT=.
+systemctl() {
+  case "$3" in MainPID) echo 123;; User) echo "$SERVICE_USER";; Group) echo "$SERVICE_GROUP";; esac
+}
+awk() { echo "$EFFECTIVE"; }
+stat() { if [[ "$3" == state ]]; then echo "$STATE_OWNER"; else echo "$SOCKET_OWNER"; fi; }
+grep() { [[ "$3" == "NOLAND_HOME=$LIVE_HOME" && "$4" == /proc/123/environ ]]; }
+${binding}
+desktop_binding_matches
+`], { cwd: root, env: { ...process.env, SERVICE_USER: 'player_2', SERVICE_GROUP: 'players',
+    EFFECTIVE: '1001', STATE_OWNER: '1001', SOCKET_OWNER: '1001', LIVE_HOME: '/data/player', ...overrides } });
+  run();
+  for (const key of ['SERVICE_USER', 'SERVICE_GROUP', 'EFFECTIVE', 'STATE_OWNER', 'SOCKET_OWNER', 'LIVE_HOME']) {
+    assert.throws(() => run({ [key]: 'wrong' }), key);
+  }
+});
+
+test('bootstrap refuses an active preview, active transfer or ambiguous health before stop', () => {
+  const script = readFileSync(new URL('../state-agent/scripts/bootstrap-remote.sh', import.meta.url), 'utf8');
+  const guard = script.match(/<<'PY'\n([\s\S]*?)\nPY\n/u)?.[1];
+  assert.ok(guard);
+  execFileSync('python3', ['-I', '-c', `
+from unittest.mock import patch
+import fcntl, json, os, socket, subprocess, sys, tempfile
+guard = ${JSON.stringify(guard)}
+with tempfile.TemporaryDirectory() as root, patch.object(subprocess, "run") as stop, patch.object(socket, "socket") as sock:
+    sys.argv = ["guard", root, root]
+    client = sock.return_value.__enter__.return_value
+    def attempt(health, success=False, rows=None):
+        def response(limit):
+            msg = json.loads(client.sendall.call_args[0][0])
+            result = health if msg["method"] == "GetHealth" else {"operations": rows}
+            return (json.dumps({"id": msg["id"], "result": result}) + "\\n").encode()
+        client.makefile.return_value.readline.side_effect = response
+        ns = {}
+        try:
+            exec(guard, ns)
+            assert success
+        except SystemExit:
+            assert not success
+        finally:
+            if "fd" in ns: os.close(ns["fd"])
+    with open(root + "/repository-admission.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        attempt({"active_operations": 0})
+        client.sendall.assert_not_called()
+    for health in [{}, {"active_operations": False}, {"active_operations": 1}, {"unfinished_operations": 2}]:
+        attempt(health)
+    stop.assert_not_called()
+    attempt({"active_operations": 0}, True)
+    stop.assert_called_once_with(["systemctl", "stop", "noland-state-agent.service"], check=True)
+    stop.reset_mock()
+    attempt({"unfinished_operations": 1}, rows=[{"running": True}])
+    attempt({"unfinished_operations": 1}, rows=[{"running": False}] * 1000)
+    stop.assert_not_called()
+    attempt({"unfinished_operations": 1}, True, [{"running": False}])
+    stop.assert_called_once()
+`]);
 });
 
 test('VM bootstrap rejects a correctly checksummed bundle that requires newer glibc', (t) => {
@@ -179,6 +268,7 @@ ${probe.replace('link=/opt/noland/state-agent', `link="${link}"`)}
   assert.throws(() => run({ PROBE_OWNER: '501' }));
   assert.throws(() => run({ PROBE_UNTRUSTED: '/opt/noland/state-agent-123/prebuilt/x86_64/noland-lifecycle-agent' }));
   assert.throws(() => run({ PROBE_WRITABLE_PARENT: '/opt/noland' }));
-  assert.match(runtime, /shell_escape\(&format!\("\{TRUSTED_WORKSPACE_PROBE\}\\ntest .*\.noland-source-fingerprint.*\\n\{manifest_probe\}"/u);
+  assert.match(runtime, /format!\("\{TRUSTED_WORKSPACE_PROBE\}\\ntest .*\.noland-source-fingerprint.*\\n\{manifest_probe\}"/u);
+  assert.match(runtime, /resolve_desktop_binding\\ndesktop_binding_matches\\n[\s\S]+if !active \{\s+probe\.push_str\(&prebuilt_deployment_probe\(\)\?\);\s+\}[\s\S]+shell_escape\(&probe\)/u);
   assert.match(runtime, /shell_escape\(&fingerprint\)/u);
 });

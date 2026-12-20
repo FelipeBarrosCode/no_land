@@ -87,6 +87,8 @@
   "storage.browse.failed": "저장소 옵션을 새로 고치지 못했습니다. 게임과 백업은 변경되지 않았습니다. 연결을 확인한 뒤 재시도하세요.",
   "storage.games.upload": "게임 업로드",
   "storage.games.download": "게임 다운로드",
+  "storage.games.previousPage": "이전 페이지",
+  "storage.games.nextPage": "다음 페이지",
   "storage.operation.running": "클라우드 저장소 작업을 이미 모니터링하고 있습니다.",
   "storage.delete.preparing": "삭제 미리보기를 준비 중입니다. 확인하기 전에는 삭제되지 않습니다.",
   "storage.delete.failed": "삭제 작업을 확인해 주세요",

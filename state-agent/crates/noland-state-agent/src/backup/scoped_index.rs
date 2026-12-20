@@ -35,27 +35,6 @@ impl HintCache {
         self.entries.insert(hash.into(), entry.clone());
         entry
     }
-
-    fn remember_window(
-        &mut self,
-        hashes: &[&str],
-        mut window: HashMap<&str, Option<PackIndexEntry>>,
-    ) {
-        // Protect every hit in this window, including old FIFO entries, before
-        // inserting any misses. Otherwise prefetch can evict its own hits.
-        self.order
-            .retain(|hash| !window.contains_key(hash.as_str()));
-        for &hash in hashes {
-            // Removing the snapshot also deduplicates the eviction order.
-            if let Some(entry) = window.remove(hash) {
-                if !self.entries.contains_key(hash) {
-                    self.evict_if_full();
-                    self.entries.insert(hash.into(), entry);
-                }
-                self.order.push_back(hash.into());
-            }
-        }
-    }
 }
 
 pub(super) struct ScopedIndex {
@@ -99,49 +78,18 @@ impl ScopedIndex {
         Ok(self.cache.lock().remember(hash, entry))
     }
 
-    /// Warm one bounded window immediately before consuming its lookups.
-    ///
-    /// Do not prefetch a whole receipt and then iterate it: later windows can
-    /// evict earlier ones. These operation-local observations are upload hints,
-    /// never restore authority; repository retirement invalidation must precede
-    /// construction of the index, as it does for point lookups.
-    pub(super) fn prefetch(&self, hashes: &[&str]) -> Result<()> {
+    /// The ordered streaming consumer owns one window through any
+    /// plan flush. Across windows its seen set already covers hits and misses.
+    /// Do not duplicate these entries in the parallel point-lookup cache.
+    pub(super) fn window(&self, mut hashes: Vec<&str>) -> Result<HashMap<String, PackIndexEntry>> {
         if hashes.len() > PREFETCH_HASHES {
             return Err(StateError::Invalid(format!(
-                "scoped index prefetch window exceeds {PREFETCH_HASHES} hashes"
+                "scoped index window exceeds {PREFETCH_HASHES} hashes"
             )));
         }
-        if hashes.is_empty() {
-            return Ok(());
-        }
-        let mut window = HashMap::with_capacity(hashes.len());
-        let mut missing = Vec::with_capacity(hashes.len());
-        {
-            let cache = self.cache.lock();
-            for &hash in hashes {
-                if window.contains_key(hash) {
-                    continue;
-                }
-                match cache.entries.get(hash) {
-                    Some(entry) => {
-                        // Keep the hit even if another reader evicts it during
-                        // the unlocked read of this window's missing hashes.
-                        window.insert(hash, entry.clone());
-                    }
-                    None => {
-                        window.insert(hash, None);
-                        missing.push(hash);
-                    }
-                }
-            }
-        }
-        let mut entries = self.read(&missing)?;
-        for hash in missing {
-            // Absence and invalid receipts are cached just like positive hints.
-            window.insert(hash, entries.remove(hash));
-        }
-        self.cache.lock().remember_window(hashes, window);
-        Ok(())
+        hashes.sort_unstable();
+        hashes.dedup();
+        self.read(&hashes)
     }
 
     fn read(&self, hashes: &[&str]) -> Result<HashMap<String, PackIndexEntry>> {
@@ -152,17 +100,6 @@ impl ScopedIndex {
         self.batch_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         read_entries(&self.db, &self.binding, &self.key, self.observed_at, hashes)
-    }
-}
-
-impl RemoteChunkIndex {
-    /// Prefetch at most `PREFETCH_HASHES` hashes, then consume that window before
-    /// prefetching the next one. An already materialized index needs no reads.
-    pub(super) fn prefetch(&self, hashes: &[&str]) -> Result<()> {
-        match &self.scoped {
-            Some(index) => index.prefetch(hashes),
-            None => Ok(()),
-        }
     }
 }
 

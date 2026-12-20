@@ -64,7 +64,7 @@ fn assert_cache_consistent(index: &ScopedIndex) {
 }
 
 #[test]
-fn prefetch_warms_positive_and_cold_negative_hints_in_one_batch() {
+fn window_owns_one_snapshot_across_plan_flush_and_point_cache_eviction() {
     let index = fixture();
     let positive = entry(1);
     let negative = entry(2);
@@ -72,18 +72,16 @@ fn prefetch_warms_positive_and_cold_negative_hints_in_one_batch() {
         .db
         .upsert_remote_content_entry(&row(&index, &positive))
         .unwrap();
-    index
-        .prefetch(&[
+    let mut window = index
+        .window(vec![
             &positive.chunk_hash,
             &negative.chunk_hash,
             &positive.chunk_hash,
         ])
         .unwrap();
     assert_eq!(reads(&index), 1);
-    assert_eq!(index.cached_entries(), 2);
-
-    // Mutating the disposable DB makes any accidental per-hash read observable.
-    // These are operation-local hints, not fresh restore/presence assertions.
+    assert_eq!(window.len(), 1);
+    assert_eq!(index.cached_entries(), 0);
     index
         .db
         .remove_remote_content_entry(
@@ -96,52 +94,29 @@ fn prefetch_warms_positive_and_cold_negative_hints_in_one_batch() {
         .db
         .upsert_remote_content_entry(&row(&index, &negative))
         .unwrap();
-    assert_entry(index.get(&positive.chunk_hash).unwrap(), &positive);
-    assert!(index.get(&negative.chunk_hash).unwrap().is_none());
-    assert_eq!(reads(&index), 1);
-    assert_cache_consistent(&index);
-
-    let next_operation = ScopedIndex::new(
-        index.db.clone(),
-        index.binding.clone(),
-        index.key.clone(),
-        index.observed_at,
-    );
-    next_operation
-        .prefetch(&[&positive.chunk_hash, &negative.chunk_hash])
+    for id in 0..=CACHE_ENTRIES {
+        index.cache.lock().remember(&hash(id), None);
+    }
+    assert_entry(window.remove(&positive.chunk_hash), &positive);
+    assert!(window.is_empty());
+    let mut next = index
+        .window(vec![&positive.chunk_hash, &negative.chunk_hash])
         .unwrap();
-    assert!(next_operation.get(&positive.chunk_hash).unwrap().is_none());
-    assert_entry(next_operation.get(&negative.chunk_hash).unwrap(), &negative);
-}
-
-#[test]
-fn prefetch_deduplicates_and_does_not_reread_warm_or_empty_windows() {
-    let index = fixture();
-    let first = hash(1);
-    let second = hash(2);
-    let repeated = vec![first.as_str(); PREFETCH_HASHES];
-    index.prefetch(&repeated).unwrap();
-    assert_eq!(reads(&index), 1);
-    assert_eq!(index.cached_entries(), 1);
-    index.prefetch(&[]).unwrap();
-    index.prefetch(&repeated).unwrap();
-    assert_eq!(reads(&index), 1);
-    index.prefetch(&[&first, &second, &second]).unwrap();
-    assert_eq!(reads(&index), 2);
-    assert_eq!(index.cached_entries(), 2);
-    index.prefetch(&[&second, &first]).unwrap();
+    assert_entry(next.remove(&negative.chunk_hash), &negative);
+    assert!(next.is_empty());
     assert_eq!(reads(&index), 2);
     assert_cache_consistent(&index);
 }
 
 #[test]
-fn oversized_prefetch_is_rejected_before_reading_or_caching() {
+fn oversized_window_is_rejected_before_reading_and_empty_windows_skip_sqlite() {
     let index = fixture();
-    let hashes = vec!["duplicate"; PREFETCH_HASHES + 1];
-    assert!(index.prefetch(&hashes).is_err());
+    assert!(index
+        .window(vec!["duplicate"; PREFETCH_HASHES + 1])
+        .is_err());
+    assert!(index.window(Vec::new()).unwrap().is_empty());
     assert_eq!(reads(&index), 0);
     assert_eq!(index.cached_entries(), 0);
-    assert_cache_consistent(&index);
 }
 
 #[test]
@@ -149,54 +124,13 @@ fn large_receipts_consumed_by_windows_do_not_fall_back_to_point_reads() {
     let index = fixture();
     let hashes: Vec<_> = (0..CACHE_ENTRIES + 2 * PREFETCH_HASHES).map(hash).collect();
     for (batch, window) in hashes.chunks(PREFETCH_HASHES).enumerate() {
-        let refs: Vec<_> = window.iter().map(String::as_str).collect();
-        index.prefetch(&refs).unwrap();
+        assert!(index
+            .window(window.iter().map(String::as_str).collect())
+            .unwrap()
+            .is_empty());
         assert_eq!(reads(&index), batch + 1);
-        for hash in window {
-            assert!(index.get(hash).unwrap().is_none());
-        }
-        assert_eq!(reads(&index), batch + 1);
-        assert_cache_consistent(&index);
+        assert_eq!(index.cached_entries(), 0);
     }
-    assert_eq!(index.cached_entries(), CACHE_ENTRIES);
-    assert!(!index.cache.lock().entries.contains_key(&hashes[0]));
-    let before = reads(&index);
-    assert!(index.get(&hashes[0]).unwrap().is_none());
-    assert_eq!(reads(&index), before + 1);
-    assert_cache_consistent(&index);
-}
-
-#[test]
-fn mixed_window_keeps_oldest_cached_hit_resident_when_the_cache_is_full() {
-    let index = fixture();
-    let positive = entry(0);
-    index
-        .db
-        .upsert_remote_content_entry(&row(&index, &positive))
-        .unwrap();
-    let hashes: Vec<_> = (0..CACHE_ENTRIES).map(hash).collect();
-    for window in hashes.chunks(PREFETCH_HASHES) {
-        index
-            .prefetch(&window.iter().map(String::as_str).collect::<Vec<_>>())
-            .unwrap();
-    }
-    let mut window: Vec<_> = (CACHE_ENTRIES..CACHE_ENTRIES + PREFETCH_HASHES - 1)
-        .map(hash)
-        .collect();
-    // Put the old hit last: inserting misses must not evict it first.
-    window.push(positive.chunk_hash.clone());
-    let refs: Vec<_> = window.iter().map(String::as_str).collect();
-    let before = reads(&index);
-    index.prefetch(&refs).unwrap();
-    assert_eq!(reads(&index), before + 1);
-    for hash in &window[..window.len() - 1] {
-        assert!(index.get(hash).unwrap().is_none());
-    }
-    assert_entry(index.get(&positive.chunk_hash).unwrap(), &positive);
-    assert_eq!(reads(&index), before + 1);
-    assert!(!index.cache.lock().entries.contains_key(&hashes[1]));
-    assert_eq!(index.cached_entries(), CACHE_ENTRIES);
-    assert_cache_consistent(&index);
 }
 
 #[test]
@@ -221,12 +155,19 @@ fn prefetched_receipts_are_bound_to_repository_and_key() {
         index.observed_at,
     );
     for rejected in [&other_repository, &other_key] {
-        rejected.prefetch(&[&positive.chunk_hash]).unwrap();
-        assert!(rejected.get(&positive.chunk_hash).unwrap().is_none());
+        assert!(rejected
+            .window(vec![&positive.chunk_hash])
+            .unwrap()
+            .is_empty());
         assert_eq!(reads(rejected), 1);
     }
-    index.prefetch(&[&positive.chunk_hash]).unwrap();
-    assert_entry(index.get(&positive.chunk_hash).unwrap(), &positive);
+    assert_entry(
+        index
+            .window(vec![&positive.chunk_hash])
+            .unwrap()
+            .remove(&positive.chunk_hash),
+        &positive,
+    );
 }
 
 #[test]
@@ -281,14 +222,14 @@ fn prefetch_rejects_forged_expired_missing_and_mismatched_hints() {
     rows.push(fresh);
     index.db.upsert_remote_content_entries(&rows).unwrap();
     let refs: Vec<_> = rows.iter().map(|row| row.content_hash.as_str()).collect();
-    index.prefetch(&refs).unwrap();
+    let mut window = index.window(refs).unwrap();
     for (reason, row) in rejected {
         assert!(
-            index.get(&row.content_hash).unwrap().is_none(),
+            !window.contains_key(&row.content_hash),
             "accepted {reason} hint"
         );
     }
-    assert_entry(index.get(&positive.chunk_hash).unwrap(), &positive);
+    assert_entry(window.remove(&positive.chunk_hash), &positive);
     assert_eq!(reads(&index), 1);
     assert_cache_consistent(&index);
 }
@@ -314,47 +255,16 @@ fn retirement_invalidation_excludes_all_hints_in_a_retired_pack() {
             .unwrap(),
         2
     );
-    index
-        .prefetch(&[&retired.chunk_hash, &same_pack.chunk_hash, &live.chunk_hash])
+    let mut window = index
+        .window(vec![
+            &retired.chunk_hash,
+            &same_pack.chunk_hash,
+            &live.chunk_hash,
+        ])
         .unwrap();
-    assert!(index.get(&retired.chunk_hash).unwrap().is_none());
-    assert!(index.get(&same_pack.chunk_hash).unwrap().is_none());
-    assert_entry(index.get(&live.chunk_hash).unwrap(), &live);
+    assert_entry(window.remove(&live.chunk_hash), &live);
+    assert!(window.is_empty());
     assert_eq!(reads(&index), 1);
-}
-
-#[test]
-fn window_snapshot_restores_a_hit_evicted_while_missing_hashes_are_read() {
-    let index = fixture();
-    let positive = entry(1);
-    let missing = hash(2);
-    index
-        .cache
-        .lock()
-        .remember(&positive.chunk_hash, Some(positive.clone()));
-    let mut snapshot = HashMap::new();
-    snapshot.insert(
-        positive.chunk_hash.as_str(),
-        index.cache.lock().entries[&positive.chunk_hash].clone(),
-    );
-    snapshot.insert(missing.as_str(), None);
-    // Deterministically model other readers filling the cache during SQLite IO.
-    for id in 0..CACHE_ENTRIES {
-        index.cache.lock().remember(&hash(id + 100), None);
-    }
-    assert!(!index
-        .cache
-        .lock()
-        .entries
-        .contains_key(&positive.chunk_hash));
-    index
-        .cache
-        .lock()
-        .remember_window(&[&missing, &positive.chunk_hash], snapshot);
-    assert_entry(index.get(&positive.chunk_hash).unwrap(), &positive);
-    assert!(index.get(&missing).unwrap().is_none());
-    assert_eq!(reads(&index), 0);
-    assert_cache_consistent(&index);
 }
 
 #[test]
@@ -410,7 +320,7 @@ fn concurrent_point_fill_results_do_not_duplicate_eviction_order_entries() {
 }
 
 #[test]
-fn concurrent_prefetch_and_lookup_keep_positive_negative_cache_and_order_bounded() {
+fn concurrent_windows_and_lookup_keep_positive_negative_cache_and_order_bounded() {
     const WORKERS: usize = 8;
     const ROUNDS: usize = 24;
     let index = fixture();
@@ -434,7 +344,9 @@ fn concurrent_prefetch_and_lookup_keep_positive_negative_cache_and_order_bounded
                     );
                     hashes.push(positive.chunk_hash.clone());
                     let refs: Vec<_> = hashes.iter().map(String::as_str).collect();
-                    index.prefetch(&refs).unwrap();
+                    let mut window = index.window(refs).unwrap();
+                    assert_entry(window.remove(&positive.chunk_hash), positive);
+                    assert!(window.is_empty());
                     assert_entry(index.get(&positive.chunk_hash).unwrap(), positive);
                     for hash in &hashes[1..hashes.len() - 1] {
                         assert!(index.get(hash).unwrap().is_none());
@@ -444,15 +356,13 @@ fn concurrent_prefetch_and_lookup_keep_positive_negative_cache_and_order_bounded
             });
         }
     });
-    // Arbitrarily delayed concurrent readers may legitimately have their
-    // windows evicted by other threads before they consume them.
     assert!(reads(&index) >= WORKERS * ROUNDS);
     assert_eq!(index.cached_entries(), CACHE_ENTRIES);
     assert_cache_consistent(&index);
 }
 
 #[test]
-fn remote_chunk_index_forwards_prefetch_and_preserves_materialized_lookup() {
+fn remote_chunk_index_preserves_materialized_and_scoped_point_lookup() {
     let scoped = fixture();
     let positive = entry(1);
     scoped
@@ -463,20 +373,14 @@ fn remote_chunk_index_forwards_prefetch_and_preserves_materialized_lookup() {
         entries: HashMap::new(),
         scoped: Some(scoped),
     };
-    remote.prefetch(&[&positive.chunk_hash]).unwrap();
-    assert_entry(remote.lookup(&positive.chunk_hash).unwrap(), &positive);
-    assert_eq!(reads(remote.scoped.as_ref().unwrap()), 1);
-    assert!(remote
-        .prefetch(&vec![positive.chunk_hash.as_str(); PREFETCH_HASHES + 1])
-        .is_err());
+    for _ in 0..2 {
+        assert_entry(remote.lookup(&positive.chunk_hash).unwrap(), &positive);
+    }
     assert_eq!(reads(remote.scoped.as_ref().unwrap()), 1);
     let mut materialized = RemoteChunkIndex::empty();
     materialized
         .entries
         .insert(positive.chunk_hash.clone(), positive.clone());
-    materialized
-        .prefetch(&[&positive.chunk_hash, "missing"])
-        .unwrap();
     assert_entry(
         materialized.lookup(&positive.chunk_hash).unwrap(),
         &positive,

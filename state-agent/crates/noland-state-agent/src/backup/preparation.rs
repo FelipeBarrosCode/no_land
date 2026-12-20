@@ -16,6 +16,11 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    pub fn automatic_limits() -> bool {
+        std::env::var_os("NOLAND_HASH_WORKERS").is_none()
+            && std::env::var_os("NOLAND_PACK_WORKERS").is_none()
+    }
+
     pub fn detect(agent: &StateAgent, mode: BackupPerformanceMode) -> Result<Self> {
         let gameplay = agent.has_latency_sensitive_sessions()?;
         let resources = WorkerResources::detect();

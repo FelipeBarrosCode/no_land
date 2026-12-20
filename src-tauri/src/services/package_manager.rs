@@ -31,9 +31,9 @@ pub async fn prepare_provisioning_packages(remote: &RemoteExec) -> AppResult<()>
         "export NOLAND_PREBUILT_AGENTS={}\n{script}",
         u8::from(prebuilt)
     );
-    let remote = remote.clone();
+    let package_remote = remote.clone();
     let output = tokio::task::spawn_blocking(move || {
-        remote.ssh_with_stdin(
+        package_remote.ssh_with_stdin(
             "sudo bash -s",
             script.into_bytes(),
             Duration::from_secs(1200),
@@ -47,7 +47,10 @@ pub async fn prepare_provisioning_packages(remote: &RemoteExec) -> AppResult<()>
             output.stdout, output.stderr
         )));
     }
-    Ok(())
+    super::shared_storage::shared_storage_manager::SharedStorageManager::ensure_rclone_installed(
+        remote,
+    )
+    .await
 }
 
 /// Quiesce Ubuntu's periodic APT jobs and acquire the dpkg locks for provisioning.

@@ -87,6 +87,8 @@
   "storage.browse.failed": "ストレージの選択肢を更新できませんでした。ゲームやバックアップは変更されていません。接続を確認してから再試行してください。",
   "storage.games.upload": "ゲームをアップロード",
   "storage.games.download": "ゲームをダウンロード",
+  "storage.games.previousPage": "前のページ",
+  "storage.games.nextPage": "次のページ",
   "storage.operation.running": "クラウドストレージの操作をすでに監視しています。",
   "storage.delete.preparing": "削除内容を確認しています。承認するまで何も削除されません。",
   "storage.delete.failed": "削除操作の確認が必要です",

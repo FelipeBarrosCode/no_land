@@ -87,7 +87,7 @@ def main():
 
     def call(value):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(300 if value["method"] == "PrepareDeletion" else 60)
+            connection.settimeout(900 if value["method"] == "PrepareDeletion" else 60)
             connection.connect("/run/noland/state-agent.sock")
             pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if uid != user.pw_uid or Path(f"/proc/{pid}/exe").resolve() != binary:

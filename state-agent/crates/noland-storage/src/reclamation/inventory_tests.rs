@@ -1,4 +1,4 @@
-//! Each fresh inventory overlaps only one bundle's authenticated documents.
+//! Fresh inventories use bounded paired reads and preserve publication barriers.
 use super::{
     tests::{bundle, fixture, pack, target},
     *,
@@ -21,6 +21,7 @@ struct Rewrite {
 struct InventoryProbe {
     inner: LocalStorage,
     parallel: bool,
+    download_slots: usize,
     pair_reads: AtomicBool,
     pair: tokio::sync::Barrier,
     corrupt_index: bool,
@@ -42,6 +43,7 @@ impl InventoryProbe {
         Self {
             inner,
             parallel: true,
+            download_slots: 2,
             pair_reads: AtomicBool::new(false),
             pair: tokio::sync::Barrier::new(2),
             corrupt_index: false,
@@ -173,7 +175,11 @@ impl SharedStorageProvider for InventoryProbe {
 
     fn transfer_tuning(&self) -> noland_rclone_adapter::TransferTuning {
         noland_rclone_adapter::TransferTuning {
-            max_parallel_downloads: if self.parallel { 2 } else { 1 },
+            max_parallel_downloads: if self.parallel {
+                self.download_slots
+            } else {
+                1
+            },
             ..Default::default()
         }
     }
@@ -242,6 +248,31 @@ async fn bounded_inventory(
     tokio::time::timeout(Duration::from_secs(5), inventory(storage, master))
         .await
         .expect("inventory metadata reads must make progress")
+}
+
+#[tokio::test]
+async fn small_bundles_share_four_slots_and_match_serial_inventory() {
+    let (root, local, master) = fixture();
+    for id in 0..6 {
+        data_bundle(&root, &local, &master, &format!("parallel-{id}"), None).await;
+    }
+    let mut storage = InventoryProbe::new(local);
+    storage.download_slots = 4;
+    storage.pair = tokio::sync::Barrier::new(4);
+    storage.pair_reads.store(true, Ordering::SeqCst);
+    let parallel = bounded_inventory(&storage, &master).await.unwrap();
+    assert_eq!(storage.peak.load(Ordering::SeqCst), 4);
+    assert_eq!(storage.active.load(Ordering::SeqCst), 0);
+    assert_eq!(storage.finished.load(Ordering::SeqCst), 12);
+    storage.parallel = false;
+    storage.pair_reads.store(false, Ordering::SeqCst);
+    let serial = bounded_inventory(&storage, &master).await.unwrap();
+    assert_eq!(
+        crate::compact_json_hash(&parallel).unwrap(),
+        crate::compact_json_hash(&serial).unwrap()
+    );
+    storage.assert_read_only();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -345,14 +376,7 @@ async fn convergence_keeps_two_fresh_inventories_and_rejects_authenticated_repla
     for manifest in [&old, &replacement] {
         let prefix = bundle_dir(&manifest.app.app_id, manifest.bundle_id);
         assert_eq!(storage.count(&format!("{prefix}/index.enc")), 2);
-        assert_eq!(
-            storage.count(&format!("{prefix}/manifest.enc")),
-            if manifest.bundle_id == replacement.bundle_id {
-                3 // Replacement validation, then independently in both passes.
-            } else {
-                2
-            }
-        );
+        assert_eq!(storage.count(&format!("{prefix}/manifest.enc")), 2);
     }
     storage.assert_read_only();
     assert!(storage
@@ -368,6 +392,36 @@ async fn convergence_keeps_two_fresh_inventories_and_rejects_authenticated_repla
         .unwrap()
         .is_none());
     guard.release().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn receipt_rejects_resealed_manifest_with_unchanged_commit_after_preflight() {
+    let (root, local, master) = fixture();
+    let mut manifest = data_bundle(&root, &local, &master, "receipt-race", None).await;
+    let frozen = crate::compact_json_hash(&manifest).unwrap();
+    let deletion = target(&manifest);
+    manifest.app.display_name.push_str(" changed");
+    let replacement = manifest_rewrite(&master, &manifest);
+    local
+        .put_small_versioned(replacement.bytes, &replacement.key)
+        .await
+        .unwrap();
+    let result = crate::deletion::persist_bundle_deletion_receipt(
+        &local,
+        &master,
+        &deletion,
+        Uuid::new_v4(),
+        &frozen,
+        8 * 1024 * 1024,
+    )
+    .await;
+    assert!(matches!(result, Err(StateError::Conflict(_))));
+    assert!(
+        !crate::bundle_is_deleted(&local, &master, manifest.bundle_id)
+            .await
+            .unwrap()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

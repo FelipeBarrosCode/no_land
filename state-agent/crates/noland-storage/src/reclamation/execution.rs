@@ -2,13 +2,19 @@ use super::*;
 use crate::{RollingUploadWindow, StorageOperationMetrics};
 use std::{future::Future, time::Instant};
 
-/// Unforgeable outside this crate: the frozen plan and repository-wide preflight
-/// must be validated before the optimized provider path can remove an exact key.
+/// Unforgeable outside this crate: a preflighted plan or an authenticated
+/// activity claim whose owner independently verifies removal.
 pub struct PrevalidatedDeletion {
     key: RemoteKey,
 }
 
 impl PrevalidatedDeletion {
+    pub(crate) fn activity(claim: Uuid) -> Self {
+        Self {
+            key: crate::maintenance::key(claim),
+        }
+    }
+
     pub fn key(&self) -> &RemoteKey {
         &self.key
     }
@@ -68,6 +74,7 @@ pub struct DeletionPhaseMetrics {
 }
 
 pub trait DeletionObserver: Send + Sync {
+    fn planning(&self, _phase: &'static str, _bundles: usize) {}
     fn progress(&self, progress: &DeletionProgress) -> Result<()>;
 }
 
@@ -121,7 +128,7 @@ impl Reporter<'_> {
 /// A borrowed rolling window, not detached tasks or fixed waves. On failure stop
 /// admission and drain every admitted request before releasing repository access.
 /// Cancellation drops/reaps its child futures while the durable pending plan stays.
-async fn bounded<I, T, F, Fut, Done>(
+pub(crate) async fn bounded<I, T, F, Fut, Done>(
     items: I,
     concurrency: usize,
     work: F,
@@ -136,7 +143,9 @@ where
     Done: FnMut(T) -> Result<()> + Send,
 {
     let mut items = items.into_iter();
-    let mut window = RollingUploadWindow::new(concurrency.clamp(1, 4), 1);
+    // Read-only inventory can use eight slots. Destructive callers retain
+    // their independent four-worker admission limit below.
+    let mut window = RollingUploadWindow::new(concurrency.clamp(1, 8), 1);
     let mut exhausted = false;
     let mut error = None;
     loop {
@@ -169,31 +178,53 @@ async fn absent(provider: &dyn SharedStorageProvider, key: &RemoteKey) -> Result
 
 async fn delete_phase(
     provider: &dyn SharedStorageProvider,
-    objects: Vec<(RemoteKey, u64, bool)>,
+    objects: impl Iterator<Item = (RemoteKey, u64, bool)> + Send,
     reporter: &mut Reporter<'_>,
 ) -> Result<()> {
-    bounded(
-        objects,
-        reporter.progress.concurrency,
-        |(key, size, pack)| async move {
-            crate::deletion::validate_deletable_key(&key)?;
-            provider
-                .delete_prevalidated(&PrevalidatedDeletion { key: key.clone() })
-                .await?;
-            // A successful DELETE is not evidence of absence. Only count objects
-            // after this exact-key check; retain an independent final verification.
-            absent(provider, &key).await?;
-            Ok((size, pack))
-        },
-        |(size, pack)| {
-            reporter.progress.completed_objects += 1;
-            reporter.progress.completed_packs += u64::from(pack);
-            reporter.progress.verified_absent_bytes =
-                reporter.progress.verified_absent_bytes.saturating_add(size);
-            reporter.emit(true)
-        },
-    )
-    .await
+    let slots = provider.deletion_control_slots().clamp(1, 8);
+    let mut objects = objects.fuse();
+    let mut deletes = RollingUploadWindow::new(reporter.progress.concurrency, 1);
+    let mut checks = RollingUploadWindow::new(slots, 1);
+    let mut error = None;
+    loop {
+        // Transfer a reservation from DELETE to its exact-key probe. A slow
+        // probe need not pin a destructive slot, but it still consumes budget.
+        while error.is_none() && deletes.can_push(0) && deletes.len() + checks.len() < slots {
+            let Some((key, size, pack)) = objects.next() else {
+                break;
+            };
+            deletes.push(0, async move {
+                crate::deletion::validate_deletable_key(&key)?;
+                let object = PrevalidatedDeletion { key };
+                provider.delete_prevalidated(&object).await?;
+                Ok((object, size, pack))
+            })?;
+        }
+        if deletes.is_empty() && checks.is_empty() {
+            break;
+        }
+        // On failure admit nothing else. Even then, drain successful peers'
+        // probes before relinquishing the exclusive repository lease.
+        tokio::select! {
+            biased;
+            Some(result)=checks.next(), if !checks.is_empty() => {
+                if let Err(e)=result.and_then(|(size,pack):(u64,bool)|{
+                    reporter.progress.completed_objects+=1;
+                    reporter.progress.completed_packs+=u64::from(pack);
+                    reporter.progress.verified_absent_bytes=reporter.progress.verified_absent_bytes.saturating_add(size);
+                    reporter.emit(true)
+                }) {error.get_or_insert(e);}
+            }
+            Some(result)=deletes.next(), if !deletes.is_empty() => match result {
+                Ok((object,size,pack))=>checks.push(0,async move {
+                    absent(provider,object.key()).await?;
+                    Ok((size,pack))
+                })?,
+                Err(e)=>{error.get_or_insert(e);}
+            },
+        }
+    }
+    error.map_or(Ok(()), Err)
 }
 
 pub async fn execute_full_deletion_observed(
@@ -203,7 +234,8 @@ pub async fn execute_full_deletion_observed(
     observer: Option<&dyn DeletionObserver>,
 ) -> Result<()> {
     plan.validate()?;
-    let concurrency = provider.deletion_concurrency().clamp(1, 4);
+    let probes = provider.deletion_control_slots().clamp(1, 8);
+    let concurrency = provider.deletion_concurrency().clamp(1, 4).min(probes);
     let mut reporter = Reporter {
         progress: DeletionProgress {
             phase: "inventory".into(),
@@ -251,8 +283,12 @@ pub async fn execute_full_deletion_observed(
             return Ok(());
         }
     }
-    let current = inventory(provider, master).await?;
-    provider.check_full_deletion_support().await?;
+    let (current, support) = tokio::join!(
+        inventory(provider, master),
+        provider.check_full_deletion_support(),
+    );
+    let current = current?;
+    support?;
     if existing.is_none() && crate::compact_json_hash(&current)? != plan.inventory_hash {
         return Err(StateError::Conflict(
             "cloud backups changed since confirmation; preview again".into(),
@@ -273,22 +309,28 @@ pub async fn execute_full_deletion_observed(
         }
     }
     reporter.phase("validating")?;
-    let mut preflight = plan
-        .packs
-        .iter()
-        .map(|(id, size)| (RemoteKey::new(pack_key(id)), *size))
-        .collect::<Vec<_>>();
     // Use a fresh listing only as evidence of presence and size. Missing
     // entries still need exact checks, including when resuming a deletion.
-    if !preflight.is_empty() && provider.provider_kind() == Some(crate::ProviderKind::GoogleDrive) {
-        let listing = crate::list_remote_known(provider, &RemoteKey::new("packs")).await?;
-        preflight.retain(|(key, size)| listing.size(key) != Some(*size));
-        reporter.progress.validated_packs = (plan.packs.len() - preflight.len()) as u64;
+    let mut preflight = Vec::new();
+    if !packs.is_empty() && provider.provider_kind() == Some(crate::ProviderKind::GoogleDrive) {
+        let listing = listed_pack_sizes(provider, &packs, probes).await?;
+        for (id, size) in &plan.packs {
+            if listing.get(id) != Some(size) {
+                preflight.push((RemoteKey::new(pack_key(id)), *size));
+            }
+        }
+        reporter.progress.validated_packs = (packs.len() - preflight.len()) as u64;
         reporter.emit(true)?;
+    } else {
+        preflight.extend(
+            plan.packs
+                .iter()
+                .map(|(id, size)| (RemoteKey::new(pack_key(id)), *size)),
+        );
     }
     bounded(
         preflight,
-        concurrency,
+        probes,
         |(key, expected)| {
             let resumed = existing.is_some();
             async move {
@@ -348,51 +390,75 @@ pub async fn execute_full_deletion_observed(
         .await?;
     reporter.phase("publishing_deletions")?;
     let mut retired_ids = retired_pack_ids(provider, master).await?;
+    let previous_count = retired_ids.len();
     retired_ids.extend(plan.packs.keys().cloned());
     if retired_ids.len() > LIMIT_PACKS {
         return Err(StateError::Storage(
             "pack retirement index exceeds bounds".into(),
         ));
     }
-    let retired = RetiredPacks {
-        plan_id: plan.plan_id,
-        packs: retired_ids.clone(),
-    };
-    provider
-        .put_small_versioned(
-            Bytes::from(
-                seal_metadata(&derive_keys(master).catalog, b"retired-packs-v1", &retired)?
-                    .envelope,
-            ),
-            &retired_key("INDEX"),
-        )
-        .await?;
-    if retired_pack_ids(provider, master).await? != retired_ids {
-        return Err(StateError::Integrity(
-            "pack retirement index was not durably published".into(),
-        ));
+    if retired_ids.len() != previous_count {
+        let retired = RetiredPacks {
+            plan_id: plan.plan_id,
+            packs: retired_ids.clone(),
+        };
+        provider
+            .put_small_versioned(
+                Bytes::from(
+                    seal_metadata(&derive_keys(master).catalog, b"retired-packs-v1", &retired)?
+                        .envelope,
+                ),
+                &retired_key("INDEX"),
+            )
+            .await?;
+        if retired_pack_ids(provider, master).await? != retired_ids {
+            return Err(StateError::Integrity(
+                "pack retirement index was not durably published".into(),
+            ));
+        }
     }
-    for target in &plan.targets {
-        crate::deletion::persist_bundle_deletion_receipt(
-            provider,
-            master,
-            &target.deletion,
-            plan.plan_id,
+    // Targets have distinct receipt keys. Drain every admitted publication
+    // before unpublishing any marker; retries reconcile the same frozen plan.
+    // Keep speculative manifest ciphertext within 32 MiB. Enforce the
+    // download limit even if a remote object grows after preflight.
+    const SMALL: u64 = 8 * 1024 * 1024;
+    let (small, large): (Vec<_>, Vec<_>) = plan.targets.iter().partition(|t| {
+        let prefix = bundle_dir(&t.deletion.app_id, t.deletion.bundle_id);
+        plan.metadata
+            .get(&format!("{prefix}/manifest.enc"))
+            .is_some_and(|&size| size <= SMALL)
+    });
+    for (targets, width, limit) in [
+        (small, concurrency, SMALL),
+        (large, 1, crate::metadata::MAX_METADATA_ENVELOPE_BYTES),
+    ] {
+        bounded(
+            targets,
+            width,
+            |target| {
+                crate::deletion::persist_bundle_deletion_receipt(
+                    provider,
+                    master,
+                    &target.deletion,
+                    plan.plan_id,
+                    &plan.target_hashes[&target.deletion.bundle_id].0,
+                    limit,
+                )
+            },
+            |()| reporter.emit(true),
         )
         .await?;
-        reporter.emit(true)?;
     }
     // Publish all tombstones, then remove only the frozen commit markers before
     // any other metadata/packs. Each metadata object is deleted exactly once.
     reporter.phase("unpublishing")?;
-    let is_marker = |key: &str| key.ends_with(&format!("/{COMMITTED_MARKER}"));
+    let is_marker = |key: &str| key.rsplit('/').next() == Some(COMMITTED_MARKER);
     delete_phase(
         provider,
         plan.metadata
             .iter()
             .filter(|(key, _)| is_marker(key))
-            .map(|(key, size)| (RemoteKey::new(key), *size, false))
-            .collect(),
+            .map(|(key, size)| (RemoteKey::new(key), *size, false)),
         &mut reporter,
     )
     .await?;
@@ -402,8 +468,7 @@ pub async fn execute_full_deletion_observed(
         plan.metadata
             .iter()
             .filter(|(key, _)| !is_marker(key))
-            .map(|(key, size)| (RemoteKey::new(key), *size, false))
-            .collect(),
+            .map(|(key, size)| (RemoteKey::new(key), *size, false)),
         &mut reporter,
     )
     .await?;
@@ -412,21 +477,20 @@ pub async fn execute_full_deletion_observed(
         provider,
         plan.packs
             .iter()
-            .map(|(id, size)| (RemoteKey::new(pack_key(id)), *size, true))
-            .collect(),
+            .map(|(id, size)| (RemoteKey::new(pack_key(id)), *size, true)),
         &mut reporter,
     )
     .await?;
     reporter.phase("verifying")?;
-    let verification = plan
-        .metadata
-        .keys()
-        .cloned()
-        .chain(plan.packs.keys().map(|id| pack_key(id)))
-        .collect::<Vec<_>>();
+    let verification: Box<dyn Iterator<Item = String> + Send + '_> = Box::new(
+        plan.metadata
+            .keys()
+            .cloned()
+            .chain(plan.packs.keys().map(|id| pack_key(id))),
+    );
     bounded(
         verification,
-        concurrency,
+        probes,
         |key| async move { absent(provider, &RemoteKey::new(key)).await },
         |()| {
             reporter.progress.verified_objects += 1;
@@ -435,11 +499,17 @@ pub async fn execute_full_deletion_observed(
     )
     .await?;
     reporter.phase("finalizing")?;
-    for target in &plan.targets {
-        provider
-            .remove_empty_bundle(&target.deletion.app_id, target.deletion.bundle_id)
-            .await?;
-    }
+    bounded(
+        plan.targets.clone(),
+        concurrency,
+        |target| async move {
+            provider
+                .remove_empty_bundle(&target.deletion.app_id, target.deletion.bundle_id)
+                .await
+        },
+        |()| Ok(()),
+    )
+    .await?;
     provider
         .put_small_versioned(
             Bytes::from(

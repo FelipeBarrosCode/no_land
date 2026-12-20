@@ -194,60 +194,67 @@ pub(crate) fn prepare_local(agent: &StateAgent, params: &Value) -> Result<Deleti
             .map(|(_, _, p)| PathBuf::from(p))
             .filter(|p| owned_root(p, &home))
             .collect::<Vec<_>>();
-        for (record, association) in agent.db.associations_for_app(app)? {
-            let path = PathBuf::from(&record.canonical_path);
-            if crate::hosted::is_managed_path(agent, &path) {
-                skipped += 1;
-                continue;
-            }
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            let explicit = association.evidence.iter().any(|e| {
-                matches!(
-                    e.kind,
-                    EvidenceKind::ExplicitUserBinding | EvidenceKind::RestoredFromCommittedBundle
-                )
-            });
-            let is_owned = scope.as_ref().map_or_else(
-                || owned.iter().any(|r| path.starts_with(r)),
-                |s| s.contains(&path),
-            );
-            if !allowed_local(&path, &home)
-                || !(explicit || is_owned)
-                || scope.as_ref().is_some_and(|s| !s.contains(&path))
-                || agent
-                    .db
-                    .associations_for_path(record.path_id)?
-                    .iter()
-                    .any(|a| !apps.contains(&a.app_id))
-            {
-                skipped += 1;
-                continue;
-            }
-            let source = match SourcePath::new(&path) {
-                Ok(source) => source,
-                Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let metadata = match source.metadata() {
-                Ok(metadata) => metadata,
-                Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if !(metadata.is_file() || metadata.is_symlink()) {
-                continue;
-            }
-            local.push(LocalLeaf {
-                path,
-                path_id: record.path_id,
-                metadata,
-                parent: source.parent_identity()?,
-            });
-            if local.len() > 200_000 {
-                return Err(StateError::Invalid(
-                    "deletion selection is too large; select fewer applications".into(),
-                ));
+        let candidates = agent.db.associations_for_app(app)?;
+        for batch in candidates.chunks(900) {
+            let ids = batch
+                .iter()
+                .map(|(record, _)| record.path_id)
+                .collect::<Vec<_>>();
+            let ownership = agent.db.path_owners(&ids)?;
+            for (record, association) in batch {
+                let path = PathBuf::from(&record.canonical_path);
+                if crate::hosted::is_managed_path(agent, &path) {
+                    skipped += 1;
+                    continue;
+                }
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let explicit = association.evidence.iter().any(|e| {
+                    matches!(
+                        e.kind,
+                        EvidenceKind::ExplicitUserBinding
+                            | EvidenceKind::RestoredFromCommittedBundle
+                    )
+                });
+                let is_owned = scope.as_ref().map_or_else(
+                    || owned.iter().any(|r| path.starts_with(r)),
+                    |s| s.contains(&path),
+                );
+                if !allowed_local(&path, &home)
+                    || !(explicit || is_owned)
+                    || scope.as_ref().is_some_and(|s| !s.contains(&path))
+                    || ownership.get(&record.path_id).is_none_or(|owners| {
+                        !owners.contains(app) || owners.iter().any(|owner| !apps.contains(owner))
+                    })
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let source = match SourcePath::new(&path) {
+                    Ok(source) => source,
+                    Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let metadata = match source.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(StateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                if !(metadata.is_file() || metadata.is_symlink()) {
+                    continue;
+                }
+                local.push(LocalLeaf {
+                    path,
+                    path_id: record.path_id,
+                    metadata,
+                    parent: source.parent_identity()?,
+                });
+                if local.len() > 200_000 {
+                    return Err(StateError::Invalid(
+                        "deletion selection is too large; select fewer applications".into(),
+                    ));
+                }
             }
         }
     }
@@ -256,6 +263,13 @@ pub(crate) fn prepare_local(agent: &StateAgent, params: &Value) -> Result<Deleti
             "no exclusively owned application files are eligible for deletion".into(),
         ));
     }
+    // Freeze a stable parent-local order; never admit unpreviewed siblings.
+    local.sort_unstable_by(|a, b| {
+        a.path
+            .parent()
+            .cmp(&b.path.parent())
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let id = Uuid::new_v4();
     let preview = json!({"planId": id, "target":"remote_pc", "names": names,
         "items":local.len(), "bytes":local.iter().map(|l| l.metadata.len()).sum::<u64>(),
@@ -357,35 +371,64 @@ impl DeletionPlan {
         provider: Option<&dyn SharedStorageProvider>,
         master: Option<&MasterKey>,
     ) -> Result<()> {
-        if !self.local.is_empty() {
-            ensure_apps_stopped(agent, &self.apps)?;
-            // Revalidate the entire confirmed set before the first mutation.
-            for leaf in &self.local {
-                self.check_leaf(agent, leaf)?;
-            }
-        }
         let total = self.local.len() + self.cloud.as_ref().map_or(0, |p| p.targets.len());
         let mut progress = OperationProgress::new("deleting", 0);
         progress.total_units = Some(total as u64);
         progress.unit = Some("items".into());
         progress.detail_json = self.preview.clone();
         if self.cloud.is_none() {
+            progress.phase = "validating".into();
+            progress.unit = Some("checks".into());
             *agent.local_deletion_progress.lock() = Some((self.id, progress.clone()));
+            ensure_apps_stopped(agent, &self.apps)?;
+            // Keep the full preflight barrier. Validation is not deletion progress.
+            let mut checked = 0;
+            for batch in self.local.chunks(900) {
+                self.check_owners(agent, batch)?;
+                for leaf in batch {
+                    Self::check_path(leaf)?;
+                }
+                checked += batch.len();
+                progress.completed_units = checked as u64;
+                progress.detail_json["validatedItems"] = json!(checked);
+                progress.updated_at = chrono::Utc::now();
+                *agent.local_deletion_progress.lock() = Some((self.id, progress.clone()));
+                tokio::task::yield_now().await;
+            }
+            progress.phase = "deleting".into();
+            progress.unit = Some("items".into());
+            progress.completed_units = 0;
+            *agent.local_deletion_progress.lock() = Some((self.id, progress.clone()));
+            let width = noland_rclone_adapter::WorkerResources::detect()
+                .cpu_workers(
+                    noland_rclone_adapter::TransferWorkload::Balanced,
+                    8 * 1024 * 1024,
+                )
+                .min(4);
+            let mut groups = 0;
+            for batch in self.local.chunks(128) {
+                ensure_apps_stopped(agent, &self.apps)?;
+                self.check_owners(agent, batch)?;
+                let siblings = batch
+                    .chunk_by(|a, b| a.path.parent() == b.path.parent())
+                    .collect::<Vec<_>>();
+                groups += siblings.len();
+                let result = self.delete_window(agent, &siblings, width);
+                if agent.operations.cancel_requested(self.id) {
+                    // Return to the biased cancellation branch after joining
+                    // every admitted worker, before publishing a terminal state.
+                    tokio::task::yield_now().await;
+                    return Err(StateError::Storage("deletion cancelled".into()));
+                }
+                result?;
+                progress.completed_units += batch.len() as u64;
+                progress.detail_json["durableGroups"] = json!(groups);
+                progress.updated_at = chrono::Utc::now();
+                *agent.local_deletion_progress.lock() = Some((self.id, progress.clone()));
+                tokio::task::yield_now().await;
+            }
         } else {
             agent.db.set_operation_progress(self.id, Some(&progress))?;
-        }
-        for leaf in &self.local {
-            if progress.completed_units % 128 == 0 {
-                ensure_apps_stopped(agent, &self.apps)?;
-            }
-            let source = self.check_leaf(agent, leaf)?;
-            source.delete_leaf(&leaf.metadata)?;
-            progress.completed_units += 1;
-            if let Some((_, live)) = agent.local_deletion_progress.lock().as_mut() {
-                live.completed_units = progress.completed_units;
-                live.updated_at = chrono::Utc::now();
-            }
-            tokio::task::yield_now().await;
         }
         if let Some(full) = &self.cloud {
             let provider =
@@ -420,16 +463,78 @@ impl DeletionPlan {
         Ok(())
     }
 
-    fn check_leaf(&self, agent: &StateAgent, leaf: &LocalLeaf) -> Result<SourcePath> {
+    fn check_owners(&self, agent: &StateAgent, batch: &[LocalLeaf]) -> Result<()> {
+        let ids = batch.iter().map(|l| l.path_id).collect::<Vec<_>>();
+        let owners = agent.db.path_owners(&ids)?;
+        if ids.iter().any(|id| {
+            owners.get(id).is_none_or(|apps| {
+                apps.is_empty() || apps.iter().any(|app| !self.apps.contains(app))
+            })
+        }) {
+            return Err(StateError::Conflict(
+                "ownership changed since deletion preview".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn delete_window(
+        &self,
+        agent: &StateAgent,
+        groups: &[&[LocalLeaf]],
+        width: usize,
+    ) -> Result<()> {
+        // Borrow the plan: cancellation cannot leave detached unlink workers
+        // running after the transfer lease is released.
+        let next = std::sync::Mutex::new(groups.iter());
+        let failure = std::sync::Mutex::new(None);
+        let worker = || loop {
+            let Some(group) = next.lock().unwrap().next() else {
+                break;
+            };
+            if failure.lock().unwrap().is_some() || agent.operations.cancel_requested(self.id) {
+                break;
+            }
+            if let Err(error) = Self::delete_group(group) {
+                failure.lock().unwrap().get_or_insert(error);
+                break;
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..width.min(groups.len()) {
+                scope.spawn(worker);
+            }
+            worker();
+        });
+        if let Some(error) = failure.into_inner().unwrap() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn delete_group(group: &[LocalLeaf]) -> Result<()> {
+        let first = &group[0];
+        let parent = Self::check_path(first)?;
+        let leaves = group
+            .iter()
+            .map(|leaf| {
+                if leaf.parent != first.parent {
+                    return Err(StateError::Conflict("deletion parent changed".into()));
+                }
+                Ok((
+                    leaf.path
+                        .file_name()
+                        .ok_or_else(|| StateError::UnsafePath("invalid deletion leaf".into()))?,
+                    &leaf.metadata,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        parent.delete_siblings(&leaves)
+    }
+
+    fn check_path(leaf: &LocalLeaf) -> Result<SourcePath> {
         let source = SourcePath::new(&leaf.path)?;
-        if source.parent_identity()? != leaf.parent
-            || source.metadata()? != leaf.metadata
-            || agent
-                .db
-                .associations_for_path(leaf.path_id)?
-                .iter()
-                .any(|a| !self.apps.contains(&a.app_id))
-        {
+        if source.parent_identity()? != leaf.parent || source.metadata()? != leaf.metadata {
             return Err(StateError::Conflict(format!(
                 "{} changed since deletion preview",
                 leaf.path.display()
@@ -665,7 +770,7 @@ mod tests {
         plan.created = Instant::now() - Duration::from_secs(601);
         assert!(plan.validate("remote_pc", None).is_err());
         std::fs::write(&path, b"changed").unwrap();
-        assert!(plan.check_leaf(&agent, &plan.local[0]).is_err());
+        assert!(DeletionPlan::check_path(&plan.local[0]).is_err());
         let plan = prepare_local(&agent, &params(&app)).unwrap();
         let other = AppId::desktop("other-game");
         agent
@@ -679,8 +784,42 @@ mod tests {
             .remove(0);
         association.app_id = other;
         agent.db.upsert_association(&association).unwrap();
-        assert!(plan.check_leaf(&agent, &plan.local[0]).is_err());
+        assert!(plan.check_owners(&agent, &plan.local).is_err());
         assert!(path.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grouped_deletion_keeps_preflight_barrier_and_unconfirmed_siblings() {
+        let (root, agent, app, path) = fixture();
+        let parent = path.parent().unwrap();
+        for i in 0..384 {
+            let dir = parent.join(format!("part-{}", i / 48));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{i}.bin")), b"data").unwrap();
+        }
+        let plan = prepare_local(&agent, &params(&app)).unwrap();
+        assert_eq!(plan.local.len(), 385);
+        let last = plan.local.last().unwrap().path.clone();
+        std::fs::write(&last, b"changed after preview").unwrap();
+        assert!(plan.run(&agent, None, None).await.is_err());
+        assert!(path.exists());
+        let plan = prepare_local(&agent, &params(&app)).unwrap();
+        let survivor = parent.join("part-0/new.bin");
+        std::fs::write(&survivor, b"unconfirmed").unwrap();
+        let start = Instant::now();
+        plan.run(&agent, None, None).await.unwrap();
+        let live = agent.local_deletion_progress.lock();
+        let progress = &live.as_ref().unwrap().1;
+        assert_eq!(progress.completed_units, 385);
+        let groups = progress.detail_json["durableGroups"].as_u64().unwrap();
+        assert!(groups <= 12);
+        eprintln!(
+            "385 leaves in {groups} durable groups: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(std::fs::read(survivor).unwrap(), b"unconfirmed");
+        assert!(!path.exists() && !last.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -696,7 +835,7 @@ mod tests {
         let parent = path.parent().unwrap();
         std::fs::rename(parent, parent.with_extension("moved")).unwrap();
         symlink(&outside, parent).unwrap();
-        assert!(plan.check_leaf(&agent, &plan.local[0]).is_err());
+        assert!(DeletionPlan::check_path(&plan.local[0]).is_err());
         assert_eq!(
             std::fs::read(outside.join("game.bin")).unwrap(),
             b"outside data"

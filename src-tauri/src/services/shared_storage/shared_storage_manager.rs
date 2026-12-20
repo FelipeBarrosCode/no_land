@@ -888,13 +888,13 @@ impl SharedStorageManager {
 
     /// Require a compatible rclone, not merely a distro package on sudo's PATH.
     pub(crate) async fn ensure_rclone_installed(remote: &RemoteExec) -> AppResult<()> {
-        let script = include_str!("../../../scripts/ensure_shared_storage_rclone.py");
+        let script = super::RCLONE_INSTALLER;
         let prefix = if remote.is_root() {
             ""
         } else {
             "sudo -S -p '' "
         };
-        let command = format!("{}python3 -c '{}'", prefix, shell_escape(script));
+        let command = format!("{}python3 -I -B -c '{}'", prefix, shell_escape(script));
         // Passwords go only to sudo's stdin, never into logged SSH arguments.
         let input = if remote.is_root() {
             Vec::new()
@@ -1207,15 +1207,19 @@ aliases = [str(value).strip() for value in payload.get('aliases') or [] if str(v
 def normalize(value):
     return ''.join(ch.lower() for ch in value if ch.isalnum())
 
+# sudo -i runs this script with the destination desktop account's HOME.
+home = os.path.expanduser('~')
+if not os.path.isabs(home) or home == '/':
+    raise RuntimeError('Steam restore requires a desktop home directory')
+native_root = os.path.join(home, '.local/share/Steam')
 steam_roots = [
-    '/home/user/.steam/steam',
-    '/home/user/.steam/debian-installation',
-    '/home/user/.local/share/Steam',
-    '/home/user/.var/app/com.valvesoftware.Steam/data/Steam',
+    os.path.join(home, '.steam/steam'),
+    os.path.join(home, '.steam/debian-installation'),
+    native_root,
+    os.path.join(home, '.var/app/com.valvesoftware.Steam/data/Steam'),
 ]
 steamapps_dirs = []
 for root in steam_roots:
-    import os
     base = os.path.join(root, 'steamapps')
     if os.path.isdir(base):
         steamapps_dirs.append(base)
@@ -1264,7 +1268,7 @@ for steamapps in steamapps_dirs:
     if os.path.isfile(manifest) and os.path.getsize(manifest) > 0:
         sys.exit(0)
 
-target = steamapps_dirs[0] if steamapps_dirs else '/home/user/.local/share/Steam/steamapps'
+target = steamapps_dirs[0] if steamapps_dirs else os.path.join(native_root, 'steamapps')
 os.makedirs(os.path.join(target, 'common'), exist_ok=True)
 manifest = os.path.join(target, f'appmanifest_{app_id}.acf')
 with open(manifest, 'w', encoding='utf-8') as handle:

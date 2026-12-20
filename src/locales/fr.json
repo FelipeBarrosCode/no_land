@@ -87,6 +87,8 @@
   "storage.browse.failed": "Impossible d’actualiser les options de stockage. Aucun jeu ni aucune sauvegarde n’a été modifié. Vérifiez la connexion et réessayez.",
   "storage.games.upload": "Envoyer des jeux",
   "storage.games.download": "Télécharger des jeux",
+  "storage.games.previousPage": "Page précédente",
+  "storage.games.nextPage": "Page suivante",
   "storage.operation.running": "Une opération de stockage cloud est déjà en cours de suivi.",
   "storage.delete.preparing": "Préparation de l’aperçu. Rien ne sera supprimé sans votre confirmation.",
   "storage.delete.failed": "La suppression nécessite votre attention",

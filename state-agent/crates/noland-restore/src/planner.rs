@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use noland_state_core::{
     BundleManifest, ManifestFile, PersistenceClass, RestoreMode, SemanticRole,
@@ -75,13 +75,16 @@ pub fn plan_restore_priorities(
         .map(|(manifest_index, file)| RestorePlanEntry {
             manifest_index,
             priority: durable
-                .get(&(file.logical_root.clone(), file.relative_path.clone()))
+                .get(&(file.logical_root.as_str(), file.relative_path.as_str()))
                 .copied()
                 .unwrap_or_else(|| restore_priority(file)),
         })
         .collect::<Vec<_>>();
 
-    entries.sort_by(|left, right| {
+    // The original manifest index breaks every tie. No stable-sort
+    // scratch allocation or priority lookup is needed while ordering.
+    drop(durable);
+    entries.sort_unstable_by(|left, right| {
         let left_file = &manifest.files[left.manifest_index];
         let right_file = &manifest.files[right.manifest_index];
         left.priority
@@ -136,26 +139,28 @@ pub fn embed_restore_plan(manifest: &mut BundleManifest, mode: RestoreMode) {
     manifest.restore_plan = serde_json::json!({
         "version": 1,
         "source": "classification_v1",
-        "files": files,
-        "startup_prefetch": startup_prefetch,
-        "soon_prefetch": soon_prefetch,
     });
+    // Move the already encoded arrays rather than serializing them again.
+    manifest.restore_plan["files"] = serde_json::Value::Array(files);
+    manifest.restore_plan["startup_prefetch"] = serde_json::Value::Array(startup_prefetch);
+    manifest.restore_plan["soon_prefetch"] = serde_json::Value::Array(soon_prefetch);
 }
 
-fn durable_priorities(manifest: &BundleManifest) -> BTreeMap<(String, String), RestorePriority> {
-    manifest
+fn durable_priorities(manifest: &BundleManifest) -> HashMap<(&str, &str), RestorePriority> {
+    let files = manifest
         .restore_plan
         .get("files")
         .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| {
-            let logical_root = value.get("logical_root")?.as_str()?.to_string();
-            let relative_path = value.get("relative_path")?.as_str()?.to_string();
-            let priority = serde_json::from_value(value.get("priority")?.clone()).ok()?;
-            Some(((logical_root, relative_path), priority))
-        })
-        .collect()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut priorities = HashMap::with_capacity(files.len().min(manifest.files.len()));
+    priorities.extend(files.iter().filter_map(|value| {
+        let logical_root = value.get("logical_root")?.as_str()?;
+        let relative_path = value.get("relative_path")?.as_str()?;
+        let priority = RestorePriority::deserialize(value.get("priority")?).ok()?;
+        Some(((logical_root, relative_path), priority))
+    }));
+    priorities
 }
 
 pub fn restore_priority(file: &ManifestFile) -> RestorePriority {

@@ -8,10 +8,15 @@ interface ConfirmedDeletion {
 
 /** A late event can never attach to a different plan, PC, or restore operation. */
 export function deletionProgressFor(preview: ConfirmedDeletion, event: SharedStorageProgressEvent) {
-  if (preview.target !== "cloud" || event.kind !== "delete" ||
-      event.instanceId !== preview.instanceId || event.operationId !== preview.planId ||
-      !event.deletion) return null;
-  return event;
+  if (event.kind !== "delete" || event.instanceId !== preview.instanceId ||
+      event.operationId !== preview.planId) return null;
+  if (preview.target === "cloud") return event.deletion ? event : null;
+  if (event.deletion) return null;
+  const validating = event.phase === "validating" && event.unit === "checks";
+  const deleting = event.phase === "deleting" && event.unit === "items";
+  return (validating || deleting) && event.completedUnits != null &&
+    event.totalUnits != null && event.totalUnits > 0 &&
+    event.completedUnits >= 0 && event.completedUnits <= event.totalUnits ? event : null;
 }
 
 export function secondsSinceDeletionProgress(lastSuccess: string | null, now: number) {

@@ -5458,12 +5458,14 @@ pub async fn get_instance_storage_browse_snapshot(
     instance_id: u64,
     target: crate::services::shared_storage::browse::BrowseTarget,
     refresh: Option<bool>,
+    picker_only: Option<bool>,
 ) -> Result<crate::models::app_state::SharedStorageBrowseSnapshot, FrontendError> {
-    crate::services::shared_storage::browse::get_snapshot(
+    crate::services::shared_storage::browse::get_projected_snapshot(
         context.inner(),
         instance_id,
         target,
         refresh.unwrap_or(false),
+        picker_only.unwrap_or(false),
     )
     .await
     .map_err(crate::services::shared_storage::browse::frontend_error)

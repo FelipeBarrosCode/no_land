@@ -26,6 +26,12 @@ struct CountingStorage {
     catalog_checks: AtomicUsize,
     uncertain_delete: AtomicBool,
     drive_listing: Option<String>,
+    fail_receipt: AtomicBool,
+    receipt_peak: AtomicUsize,
+    overlap: Option<tokio::sync::Notify>,
+    pack_deletes: AtomicUsize,
+    active_deletes: AtomicUsize,
+    peak_deletes: AtomicUsize,
 }
 
 impl CountingStorage {
@@ -42,6 +48,12 @@ impl CountingStorage {
             catalog_checks: AtomicUsize::new(0),
             uncertain_delete: AtomicBool::new(false),
             drive_listing: None,
+            fail_receipt: AtomicBool::new(false),
+            receipt_peak: AtomicUsize::new(0),
+            overlap: None,
+            pack_deletes: AtomicUsize::new(0),
+            active_deletes: AtomicUsize::new(0),
+            peak_deletes: AtomicUsize::new(0),
         }
     }
 }
@@ -64,11 +76,17 @@ impl SharedStorageProvider for CountingStorage {
         self.inner.upload_immutable(local, key).await
     }
     async fn list_prefix(&self, key: &RemoteKey) -> Result<Vec<crate::RemoteEntry>> {
+        if key.as_str().starts_with("packs") {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("list:{}", key.as_str()));
+        }
         if key.as_str() == "deletions/bundles" {
             self.catalog_checks.fetch_add(1, Ordering::SeqCst);
         }
         let mut entries = self.inner.list_prefix(key).await?;
-        if key.as_str() == "packs" {
+        if key.as_str().starts_with("packs") {
             if let Some(omit) = &self.drive_listing {
                 entries.retain(|entry| entry.key.as_str() != omit);
             }
@@ -81,6 +99,15 @@ impl SharedStorageProvider for CountingStorage {
             .map(|_| crate::ProviderKind::GoogleDrive)
     }
     async fn put_small_versioned(&self, bytes: Bytes, key: &RemoteKey) -> Result<RemoteMeta> {
+        if key.as_str().starts_with("deletions/bundles/") {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.receipt_peak.fetch_max(active, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            if self.fail_receipt.swap(false, Ordering::SeqCst) {
+                return Err(StateError::Storage("injected receipt failure".into()));
+            }
+        }
         self.inner.put_small_versioned(bytes, key).await
     }
     async fn remove_empty_bundle(&self, app: &AppId, id: Uuid) -> Result<()> {
@@ -89,8 +116,26 @@ impl SharedStorageProvider for CountingStorage {
     async fn delete_object(&self, key: &RemoteKey) -> Result<()> {
         self.inner.delete_object(key).await
     }
+    fn deletion_control_slots(&self) -> usize {
+        if self.overlap.is_some() {
+            8
+        } else {
+            4
+        }
+    }
     async fn delete_prevalidated(&self, object: &PrevalidatedDeletion) -> Result<()> {
         let key = object.key();
+        if let Some(gate) = &self.overlap {
+            if key.as_str().starts_with("packs/") {
+                let active = self.active_deletes.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_deletes.fetch_max(active, Ordering::SeqCst);
+                if self.pack_deletes.fetch_add(1, Ordering::SeqCst) == 4 {
+                    gate.notify_waiters();
+                }
+                tokio::task::yield_now().await;
+                self.active_deletes.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.events
             .lock()
             .unwrap()
@@ -121,6 +166,14 @@ impl SharedStorageProvider for CountingStorage {
             .unwrap()
             .push(format!("stat:{}", key.as_str()));
         let result = self.inner.stat(key).await?;
+        if let Some(gate) = &self.overlap {
+            if result.is_none()
+                && key.as_str().starts_with("packs/")
+                && self.pack_deletes.load(Ordering::SeqCst) < 5
+            {
+                gate.notified().await;
+            }
+        }
         if result.is_none()
             && self.reappear.lock().unwrap().as_deref() == Some(key.as_str())
             && self.absent_stats.fetch_add(1, Ordering::SeqCst) > 0
@@ -150,6 +203,48 @@ impl DeletionObserver for Samples {
         self.0.lock().unwrap().push(sample.clone());
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn slow_absence_checks_release_delete_slots_without_widening_destructive_admission() {
+    let (root, local, master) = fixture();
+    let mut storage = CountingStorage::new(local);
+    storage.overlap = Some(tokio::sync::Notify::new());
+    let packs = (0..12)
+        .map(|id| pack(&root, &master, format!("window-{id}").as_bytes()))
+        .collect::<Vec<_>>();
+    let selected = bundle(
+        &storage,
+        &master,
+        "selection",
+        &packs.iter().collect::<Vec<_>>(),
+        None,
+    )
+    .await;
+    let plan = prepare_full_deletion(
+        &storage,
+        &master,
+        &[target(&selected)],
+        Uuid::new_v4(),
+        "fixture",
+    )
+    .await
+    .unwrap();
+    let guard = crate::RepositoryGuard::acquire(&storage, &master, plan.operation_id, "fixture")
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        execute_full_deletion(&storage, &master, &plan),
+    )
+    .await
+    .expect("four waiting probes must not block delete five")
+    .unwrap();
+    guard.release().await.unwrap();
+    assert_eq!(storage.peak_deletes.load(Ordering::SeqCst), 4);
+    assert_eq!(storage.peak.load(Ordering::SeqCst), 8);
+    assert_eq!(storage.pack_deletes.load(Ordering::SeqCst), 12);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -184,7 +279,14 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
     assert_eq!(storage.active.load(Ordering::SeqCst), 0);
     {
         let deleted = storage.deletes.lock().unwrap();
-        assert_eq!(deleted.len(), plan.metadata.len() + 115);
+        assert_eq!(
+            deleted
+                .keys()
+                .filter(|k| k.starts_with("maintenance/activity/"))
+                .count(),
+            1
+        );
+        assert_eq!(deleted.len(), plan.metadata.len() + 115 + 1);
         assert!(
             deleted.values().all(|count| *count == 1),
             "metadata must not be deleted twice"
@@ -246,6 +348,39 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
 }
 
 #[tokio::test]
+async fn small_preview_uses_exact_sizes_and_only_the_selected_drive_shard() {
+    let (root, local, master) = fixture();
+    let payload = pack(&root, &master, b"small selection");
+    let mut storage = CountingStorage::new(local);
+    let app = bundle(&storage, &master, "selected", &[&payload], None).await;
+    storage.events.lock().unwrap().clear();
+    let ids = BTreeSet::from([payload.pack_id.clone()]);
+    let sizes = selected_pack_sizes(&storage, ids.clone()).await.unwrap();
+    assert_eq!(sizes[&payload.pack_id], payload.bytes);
+    assert!(storage.events.lock().unwrap().is_empty());
+    storage.drive_listing = Some(String::new());
+    assert_eq!(
+        selected_pack_sizes(&storage, ids.clone()).await.unwrap(),
+        sizes
+    );
+    assert_eq!(
+        *storage.events.lock().unwrap(),
+        [format!("list:packs/{}", &payload.pack_id[..2])]
+    );
+    std::fs::remove_file(storage.inner.root.join(pack_key(&payload.pack_id))).unwrap();
+    assert!(prepare_full_deletion(
+        &storage,
+        &master,
+        &[target(&app)],
+        Uuid::new_v4(),
+        "fixture"
+    )
+    .await
+    .is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn drive_pack_listing_replaces_only_matching_preflight_stats() {
     let (root, local, master) = fixture();
     let listed = pack(&root, &master, b"present in listing");
@@ -269,6 +404,10 @@ async fn drive_pack_listing_replaces_only_matching_preflight_stats() {
         .iter()
         .position(|event| event.starts_with("delete:"))
         .unwrap();
+    assert!(!events[..first_delete].iter().any(|e| e == "list:packs"));
+    assert!(events[..first_delete]
+        .iter()
+        .any(|e| e.starts_with("list:packs/")));
     let pack_stats: Vec<_> = events[..first_delete]
         .iter()
         .filter(|event| event.starts_with("stat:packs/"))
@@ -357,6 +496,42 @@ async fn selection_reuse_still_rejects_a_catalog_manifest_commit_mismatch() {
         .to_string()
         .contains("catalog/manifest identity mismatch"));
     assert!(storage.deletes.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn partial_receipt_window_drains_before_any_delete_and_resumes_exact_plan() {
+    let (root, local, master) = fixture();
+    let storage = CountingStorage::new(local);
+    let mut targets = Vec::new();
+    for i in 0..6 {
+        let name = format!("receipt-{i}");
+        let p = pack(&root, &master, name.as_bytes());
+        targets.push(target(&bundle(&storage, &master, &name, &[&p], None).await));
+    }
+    let plan = prepare_full_deletion(&storage, &master, &targets, Uuid::new_v4(), "fixture")
+        .await
+        .unwrap();
+    let guard = crate::RepositoryGuard::acquire(&storage, &master, plan.operation_id, "fixture")
+        .await
+        .unwrap();
+    storage.fail_receipt.store(true, Ordering::SeqCst);
+    let error = execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("injected receipt failure"));
+    assert_eq!(storage.receipt_peak.load(Ordering::SeqCst), 4);
+    assert_eq!(storage.active.load(Ordering::SeqCst), 0);
+    assert!(storage.deletes.lock().unwrap().is_empty());
+    assert_eq!(
+        pending_deletions(&storage, &master).await.unwrap(),
+        vec![plan.clone()]
+    );
+    execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap();
+    assert!(completed(&storage, &master, plan.plan_id).await.unwrap());
+    guard.release().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 

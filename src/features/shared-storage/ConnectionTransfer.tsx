@@ -64,7 +64,7 @@ export function ConnectionTransfer({ busy, canCopy, hasFastStore, onImported }: 
           <p className="mt-1 text-sm text-gray-400">{translateSource("Copy cloud sign-ins and backup keys to another computer. Use the same app on both computers or switch between QuickSave and No Land.")}</p>
           {hasFastStore && <p className="text-sm text-gray-400">{translateSource("FastStore requires a separate sign-in.")}</p>}
         </div>
-        {!mode && <div className="flex flex-wrap gap-3">
+        {!mode && <div className="ml-auto flex flex-wrap justify-end gap-3">
           <Button variant="secondary" disabled={!canCopy || disabled} onClick={() => select("copy")}>{translateSource("Copy token")}</Button>
           <Button disabled={disabled} onClick={() => select("import")}>{translateSource("Import token")}</Button>
         </div>}
@@ -80,9 +80,9 @@ export function ConnectionTransfer({ busy, canCopy, hasFastStore, onImported }: 
             label={importing ? translateSource("Transfer passphrase") : translateSource("New transfer passphrase")}
             placeholder={translateSource("At least 12 characters")} />
         </div>
-        <div className="flex flex-wrap gap-3">
-          <Button type="submit" disabled={disabled} loading={pending}>{importing ? translateSource("Add connections") : translateSource("Encrypt and copy")}</Button>
+        <div className="flex flex-wrap justify-end gap-3">
           <Button type="button" variant="ghost" disabled={disabled} onClick={() => select(null)}>{translateSource("Cancel")}</Button>
+          <Button type="submit" disabled={disabled} loading={pending}>{importing ? translateSource("Add connections") : translateSource("Encrypt and copy")}</Button>
         </div>
       </form>}
       {message && <p role="status" className="text-sm text-neon-lime">{message}</p>}

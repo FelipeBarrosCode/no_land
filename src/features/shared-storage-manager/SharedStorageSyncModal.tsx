@@ -28,10 +28,16 @@ export function SharedStorageSyncModal({
 }: Props) {
   const browse = useStorageBrowse(open, instanceId, "cloud");
   const entries = browse.entries;
-  const [loading, setLoading] = useState(false);
+  const [working, setWorking] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const selected = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+  const [page, setPage] = useState(0);
+  const pageSize = 100;
   const [persistAnalytics, setPersistAnalytics] = useState(false);
   const [pendingAction, setPendingAction] = useState<BlockingActionState | null>(null);
+  const loading = working || !!pendingAction;
+  const actionDisabled = busy || loading || browse.preparingHelper || browse.refreshing ||
+    browse.snapshot?.freshness !== "fresh" || !!browse.error;
   const { games, pending, currentByGame } = useMemo(() => {
     const games = entries.filter(entry => entry.isDir && entry.parentPath === "/catalog")
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -47,6 +53,7 @@ export function SharedStorageSyncModal({
 
   useEffect(() => {
     setSelectedPaths([]);
+    setPage(0);
     setPersistAnalytics(false);
   }, [open, instanceId, browse.snapshot?.scope]);
 
@@ -73,7 +80,7 @@ export function SharedStorageSyncModal({
     <label key={entry.path} className="flex items-center gap-2 rounded border border-[#30365d] bg-[#11162a] px-2 py-1">
       <input
         type="checkbox"
-        checked={selectedPaths.includes(entry.path)}
+        checked={selected.has(entry.path)}
         onChange={() => toggleSelected(entry.path)}
         className="h-4 w-4"
       />
@@ -81,24 +88,23 @@ export function SharedStorageSyncModal({
     </label>
   );
   const downloadPaths = selectedPaths.flatMap(path => currentByGame.get(path) ?? []);
+  const pages = Math.max(1, Math.ceil(games.length / pageSize));
+  const currentPage = Math.min(page, pages - 1);
 
   return (
-    <ModalFrame panelClassName="glass-panel pixel-frame max-w-3xl">
-        <div className="shrink-0 flex items-center justify-between border-b-2 border-[#3e4270] px-5 py-4">
+    <ModalFrame labelledBy="storage-download-title" panelClassName="glass-panel pixel-frame max-w-3xl">
+        <div className="shrink-0 border-b-2 border-[#3e4270] px-5 py-4">
           <div>
-            <h2 className="font-display text-base text-white">{translate("storage.games.download")}</h2>
+            <h2 id="storage-download-title" className="font-display text-base text-white">{translate("storage.games.download")}</h2>
             <p className="text-[1.2rem] text-[#b4c8de]">{translate("storage.games.cloudSelection")}</p>
           </div>
-          <Button variant="ghost" onClick={onClose} disabled={busy || loading}>
-            {translate("generated.7d9eb7acb13e2462")}
-          </Button>
         </div>
 
         <ModalBody className="px-5 py-4">
           <StorageTransferProviderSelect
             disabled={instanceId === null || busy || loading || browse.preparingHelper}
           />
-          <StorageBrowseStatus {...browse} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
+          <StorageBrowseStatus {...browse} disabled={busy || loading} onRefresh={browse.reload} onPrepareHelper={browse.prepareHelper} />
           <StorageAnalyticsOption checked={persistAnalytics} disabled={busy || loading} onChange={setPersistAnalytics} />
           {loading || (!browse.snapshot && browse.refreshing) ? (
             pendingAction ? <BlockingLoaderOverlay action={pendingAction} inline className="max-w-none p-4" /> : <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.e27db4f54bd77cb7")}</p>
@@ -106,7 +112,12 @@ export function SharedStorageSyncModal({
             <p className="text-[1.2rem] text-[#b4c8de]">{translate("generated.3fc7d549afe2d3c0")}</p>
           ) : (
             <div className="space-y-3">
-              <div className="space-y-1">{games.map(renderChoice)}</div>
+              <div className="space-y-1">{games.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map(renderChoice)}</div>
+              {pages > 1 && <div className="flex items-center justify-center gap-3">
+                <Button variant="ghost" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>{translate("storage.games.previousPage")}</Button>
+                <span aria-live="polite">{currentPage + 1} / {pages}</span>
+                <Button variant="ghost" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>{translate("storage.games.nextPage")}</Button>
+              </div>}
               {pending.length > 0 && <div className="space-y-1">
                 <h3 className="text-sm text-[#b4c8de]">{translate("storage.delete.resume")}</h3>
                 {pending.map(renderChoice)}
@@ -115,17 +126,19 @@ export function SharedStorageSyncModal({
           )}
         </ModalBody>
 
-        <div className="shrink-0 flex items-center justify-between border-t-2 border-[#3e4270] px-5 py-4">
-          <p className="text-[1.1rem] text-[#9ec0e4]">{translate("generated.4c74fbd5d0a2bd1b")} {selectedPaths.length}</p>
-          <div className="flex items-center gap-2">
+        <footer className="storage-actions">
+          <div className="storage-selection">
+            <p aria-live="polite">{translate("generated.bef9d85df8ea13fe")} {selectedPaths.length}</p>
             <StorageDeleteAction instanceId={instanceId} target="cloud" selectedPaths={selectedPaths}
-              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error} onBusyChange={setLoading} onStarted={onClose} />
+              disabled={actionDisabled} onBusyChange={setWorking} onStarted={onClose} />
+          </div>
+          <div className="storage-confirm">
             <Button variant="ghost" onClick={onClose} disabled={busy || loading}>
               {translate("generated.19766ed6ccb2f4a3")}
             </Button>
             <Button
-              disabled={busy || loading || browse.preparingHelper || browse.refreshing || browse.snapshot?.freshness !== "fresh" || !!browse.error || downloadPaths.length === 0 || downloadPaths.length !== selectedPaths.length}
-              loading={busy}
+              disabled={actionDisabled || downloadPaths.length === 0 || downloadPaths.length !== selectedPaths.length}
+              loading={!!pendingAction}
               loadingText={`${translate("storage.games.download")}…`}
               onClick={async () => {
                 setPendingAction({
@@ -136,14 +149,17 @@ export function SharedStorageSyncModal({
                   progress: null,
                   startedAt: Date.now()
                 });
-                await onConfirmSync(downloadPaths, import.meta.env.DEV && persistAnalytics);
-                setPendingAction(null);
+                try {
+                  await onConfirmSync(downloadPaths, import.meta.env.DEV && persistAnalytics);
+                } finally {
+                  setPendingAction(null);
+                }
               }}
             >
               {translate("storage.games.download")}
             </Button>
           </div>
-        </div>
+        </footer>
     </ModalFrame>
   );
 }

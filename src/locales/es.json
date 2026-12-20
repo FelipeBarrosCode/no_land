@@ -87,6 +87,8 @@
   "storage.browse.failed": "No se pudieron actualizar las opciones de almacenamiento. No se modificaron juegos ni copias de seguridad. Comprueba la conexión y reintenta.",
   "storage.games.upload": "Subir juegos",
   "storage.games.download": "Descargar juegos",
+  "storage.games.previousPage": "Página anterior",
+  "storage.games.nextPage": "Página siguiente",
   "storage.operation.running": "Ya se está supervisando una operación de almacenamiento en la nube.",
   "storage.delete.preparing": "Preparando la vista previa. No se eliminará nada sin tu confirmación.",
   "storage.delete.failed": "La eliminación requiere atención",

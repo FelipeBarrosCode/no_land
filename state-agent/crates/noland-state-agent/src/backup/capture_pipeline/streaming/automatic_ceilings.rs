@@ -221,11 +221,11 @@ fn automatic_streaming_pools_use_admission_with_enough_actual_jobs() {
     for plan in plans {
         // Every admitted codec has independent real work; no throughput/timing
         // assertion or host-dependent CPU detector is involved.
-        assert!(codecs.sender.as_ref().unwrap().try_send(plan).is_ok());
+        assert!(codecs.queue.submit(plan).is_ok());
     }
-    codecs.sender.take();
     let mut sealed = HashSet::new();
-    while let Some(result) = codecs.receiver.blocking_recv() {
+    for _ in 0..64 {
+        let result = codecs.sealed.blocking_recv().unwrap();
         let (index, pack, _) = result.unwrap();
         assert_eq!(pack.entries.len(), 1);
         assert!(sealed.insert(index));

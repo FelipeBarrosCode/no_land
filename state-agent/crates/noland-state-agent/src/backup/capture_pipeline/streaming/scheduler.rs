@@ -153,6 +153,35 @@ impl Ready {
     }
 }
 
+/// Keep FIFO during capture unless the head would strand a free slot behind
+/// the byte reserve. Once sealed, start the longest remaining transfers first.
+pub(super) fn prioritize_ready<T>(
+    ready: &mut VecDeque<Ready>,
+    uploads: &noland_storage::RollingUploadWindow<'_, T>,
+    limits: &Limits,
+    prepare_more: bool,
+) {
+    if ready.len() < 2 || uploads.len() >= limits.slots {
+        return;
+    }
+    if !prepare_more && ready.len() > limits.slots - uploads.len() {
+        ready
+            .make_contiguous()
+            .sort_by_key(|item| std::cmp::Reverse(item.pack.bytes));
+    } else if ready[0].since.elapsed() >= Duration::from_secs(1) {
+        // Bound overtaking even when a continuous stream of small packs fits.
+        return;
+    }
+    if let Some(index) = ready
+        .iter()
+        .position(|item| limits.can_upload(uploads, 1, item.pack.bytes, prepare_more))
+    {
+        if index != 0 {
+            ready.make_contiguous()[..=index].rotate_right(1);
+        }
+    }
+}
+
 /// Inspect only the local ready prefix. Never await a codec to fill a group.
 pub(super) fn ready_group_len<T>(
     ready: &VecDeque<Ready>,
@@ -186,13 +215,10 @@ pub(super) fn reservation_snapshot<T>(
     local: &HashMap<usize, u64>,
     uploads: &noland_storage::RollingUploadWindow<'_, T>,
 ) -> (usize, u64) {
+    let (count, bytes) = uploads.usage();
     (
-        local.len() + uploads.len(),
-        local
-            .values()
-            .copied()
-            .sum::<u64>()
-            .saturating_add(uploads.bytes()),
+        local.len() + count,
+        local.values().copied().sum::<u64>().saturating_add(bytes),
     )
 }
 
@@ -207,7 +233,7 @@ pub(super) enum UploadEvent<T> {
 pub(super) async fn upload_event<T>(
     uploads: &mut noland_storage::RollingUploadWindow<'_, T>,
 ) -> UploadEvent<T> {
-    let before = (uploads.len(), uploads.bytes());
+    let before = uploads.usage();
     poll_fn(|cx| {
         let result = {
             let mut next = std::pin::pin!(uploads.next());
@@ -218,7 +244,7 @@ pub(super) async fn upload_event<T>(
             Poll::Ready(None) => Poll::Ready(UploadEvent::Completed(Err(StateError::Integrity(
                 "empty streaming upload window".into(),
             )))),
-            Poll::Pending if before != (uploads.len(), uploads.bytes()) => {
+            Poll::Pending if before != uploads.usage() => {
                 Poll::Ready(UploadEvent::CapacityReleased)
             }
             Poll::Pending => Poll::Pending,
@@ -255,6 +281,32 @@ impl WaitTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_head_allows_a_fitting_pack_then_tail_prioritizes_large_packs() {
+        let limits = Limits::new(2, 100 << 20, 20 << 20);
+        let mut uploads = noland_storage::RollingUploadWindow::<()>::new(2, 100 << 20);
+        uploads.push(70 << 20, std::future::pending()).unwrap();
+        let mut ready = VecDeque::from([18_u64, 4, 8].map(|size| {
+            Ready::new(
+                size as usize,
+                BuiltPack {
+                    pack_id: size.to_string(),
+                    path: Default::default(),
+                    bytes: size << 20,
+                    entries: Vec::new(),
+                    checksum: String::new(),
+                },
+            )
+        }));
+        prioritize_ready(&mut ready, &uploads, &limits, true);
+        assert_eq!(ready[0].index, 4);
+        prioritize_ready(&mut ready, &uploads, &limits, false);
+        assert_eq!(
+            ready.iter().map(|r| r.index).collect::<Vec<_>>(),
+            [18, 8, 4]
+        );
+    }
 
     #[test]
     fn partial_builder_flushes_at_one_second_or_eof_but_never_when_empty() {
