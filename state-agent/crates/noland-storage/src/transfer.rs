@@ -220,11 +220,18 @@ pub async fn list_remote_known(
     let entries = provider.list_prefix(prefix).await?;
     // Preserve duplicate-size conflicts rather than silently trusting whichever
     // listing entry happened to arrive last (some backends allow duplicate names).
-    for entry in entries.into_iter().filter(|entry| !entry.is_prefix) {
-        known.remember(&[RemoteMeta {
-            key: entry.key,
-            size: entry.size,
-        }])?;
+    {
+        let mut map = known.entries.write().unwrap_or_else(|e| e.into_inner());
+        for entry in entries.into_iter().filter(|entry| !entry.is_prefix) {
+            known.validate_scope(&entry.key)?;
+            if map.get(&entry.key).is_some_and(|size| *size != entry.size) {
+                return Err(StateError::Conflict(format!(
+                    "immutable inventory changed: {}",
+                    entry.key.as_str()
+                )));
+            }
+            map.insert(entry.key, entry.size);
+        }
     }
     Ok(known)
 }

@@ -73,19 +73,44 @@ impl State {
     }
 
     pub fn new(
-        mut jobs: Vec<HashJob>,
+        jobs: Vec<HashJob>,
         snapshot: Option<PathBuf>,
         budget: preparation::Budget,
     ) -> Result<Self> {
-        // Stable path order preserves chunk locality across batches and retries.
-        jobs.sort_by(|a, b| a.source.cmp(&b.source));
-        let jobs = jobs
+        let mut jobs = jobs
             .into_iter()
             .map(|job| Ok((Identity::read(&job)?, job)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .map(|(identity, job)| (job, identity))
             .collect::<Vec<_>>();
+        // Sort before freezing ranges. A resumed State uses its persisted
+        // indices verbatim, including states written by older clients.
+        jobs.sort_unstable_by(|(a, ai), (b, bi)| {
+            let tier = |job: &HashJob| {
+                noland_restore::priority_for(
+                    job.association.semantic_role,
+                    job.association.persistence_class,
+                )
+            };
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| {
+                    if a.logical.logical_root == b.logical.logical_root {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        a.logical
+                            .logical_root
+                            .as_token()
+                            .cmp(&b.logical.logical_root.as_token())
+                    }
+                })
+                .then_with(|| {
+                    packing::locality(ai.size, &a.logical.relative_path)
+                        .cmp(&packing::locality(bi.size, &b.logical.relative_path))
+                })
+                .then_with(|| a.source.cmp(&b.source))
+        });
         let mut ranges = Vec::new();
         let mut start = 0;
         while start < jobs.len() {
@@ -315,16 +340,8 @@ fn start(
             if results.len() != jobs.len() || cancelled() {
                 return Err(cancellation_error());
             }
-            results.sort_by(|a, b| {
-                (
-                    &a.manifest_file.logical_root,
-                    &a.manifest_file.relative_path,
-                )
-                    .cmp(&(
-                        &b.manifest_file.logical_root,
-                        &b.manifest_file.relative_path,
-                    ))
-            });
+            results
+                .sort_unstable_by(|a, b| packing::file_order(&a.manifest_file, &b.manifest_file));
             lease.sync_all()?;
             let batch = Batch {
                 range,
@@ -382,7 +399,14 @@ pub(super) async fn run(
         .max(1);
     let per_batch_slots = (upload_slots / max_batches).max(1);
     let session =
-        noland_storage::PackUploadSession::new(provider, Some(&agent.db), Some(operation));
+        noland_storage::PackUploadSession::new(provider, Some(&agent.db), Some(operation))
+            .with_staged_packs(
+                agent
+                    .config
+                    .paths
+                    .packs
+                    .join(prepared.manifest.bundle_id.to_string()),
+            );
     let mut uploads = noland_storage::RollingUploadWindow::new(max_batches, tuning.max_bulk_bytes);
     let mut capture = if state.ranges.is_empty() {
         None

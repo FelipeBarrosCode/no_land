@@ -5,6 +5,7 @@ mod adaptive;
 mod commit;
 mod deletion;
 mod fetch;
+pub mod link;
 mod local;
 mod maintenance;
 mod metadata;
@@ -206,6 +207,11 @@ pub trait DownloadObserver: Send + Sync {
 /// from an interrupted attempt may already have been accepted by the restore.
 #[async_trait]
 pub trait DownloadStreamConsumer: Send + Sync {
+    /// Absolute (offset, length) for one bounded request. Never forwarded to
+    /// a backend that has not opted into range delivery.
+    fn byte_range(&self) -> Option<(u64, u64)> {
+        None
+    }
     async fn restart(&self) -> Result<()>;
     async fn write(&self, bytes: &[u8]) -> Result<()>;
     async fn finish(&self) -> Result<()>;
@@ -213,6 +219,16 @@ pub trait DownloadStreamConsumer: Send + Sync {
 
 #[async_trait]
 pub trait SharedStorageProvider: Send + Sync {
+    fn append_only_repository(&self) -> bool { false }
+    async fn prepare_upload(&self, _bytes: u64) -> Option<link::Profile> {
+        None
+    }
+    fn upload_feedback(&self) -> Option<link::Profile> {
+        None
+    }
+    async fn prepare_download(&self, _bytes: u64) -> Option<link::Profile> {
+        None
+    }
     async fn health_check(&self) -> Result<Health>;
     async fn ensure_root(&self) -> Result<()>;
     async fn stat(&self, key: &RemoteKey) -> Result<Option<RemoteMeta>>;

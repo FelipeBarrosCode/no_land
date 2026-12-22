@@ -74,6 +74,13 @@ enum Action {
         #[arg(long)]
         app_id: String,
     },
+    /// Share desktop files with this app on subsequent launches.
+    DesktopFiles {
+        #[arg(long)]
+        app_id: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
     /// Import a fully writable app, or configure legacy selected save/cache paths.
     ConfigureWrites {
         #[arg(long)]
@@ -214,6 +221,9 @@ fn run() -> Result<()> {
             make_executable,
         } => print_json(&engine::register_selected(&store, &file, make_executable)?),
         Action::Launch { app_id } => print_json(&engine::launch(&store, &app_id)?),
+        Action::DesktopFiles { app_id, enabled } => {
+            print_json(&engine::set_desktop_files(&store, &app_id, enabled)?)
+        }
         Action::ConfigureWrites {
             app_id,
             writable_path,

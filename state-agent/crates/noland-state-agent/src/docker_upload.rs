@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
-use noland_cas::{CasLease, ChunkFileReader, ChunkSource, ChunkStreamResult, LocalCas};
+use noland_cas::{CasLease, ChunkSource, ChunkStreamResult};
+#[cfg(target_os = "linux")]
+use noland_cas::{ChunkFileReader, LocalCas};
 use noland_crypto::MasterKey;
 use noland_pack::PackIndexEntry;
 use noland_state_core::*;
 use noland_storage::{
-    load_catalog, read_committed_manifest, BackupRetention, RemoteKey, SharedStorageProvider,
+    load_catalog, read_committed_manifest, BackupRetention, SharedStorageProvider,
 };
 use uuid::Uuid;
 
@@ -344,7 +346,6 @@ fn excluded(agent: &StateAgent, session: &LogicalSessionPaths, path: &Path) -> b
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum CapturedContent {
-    Staged(PathBuf),
     Chunked {
         summary: ChunkStreamResult,
         header: Option<[u8; 20]>,
@@ -669,23 +670,46 @@ pub(crate) async fn prepare_upload(
         }
         validate_runtime_capture(agent, app_id, mode, &scope, &snapshot)?;
         if let Some(title) = &scope.hosted {
-            let required = |path: PathBuf| {
-                snapshot
+            // Validate the same sealed capture that the pack workers read.
+            // Only the small registration needs its entire contents.
+            let required = |path: PathBuf| -> Result<(u64, Vec<u8>)> {
+                let summary = snapshot
                     .files
                     .iter()
                     .find(|file| file.source == path)
                     .and_then(|file| match &file.content {
-                        CapturedContent::Staged(path) => Some(path.as_path()),
+                        CapturedContent::Chunked { summary, .. } => Some(summary),
                         _ => None,
                     })
                     .ok_or_else(|| {
                         StateError::Invalid("Required hosted file was excluded from capture".into())
-                    })
+                    })?;
+                let chunk = summary
+                    .chunks
+                    .first()
+                    .ok_or_else(|| StateError::Invalid("Empty hosted anchor".into()))?;
+                let source = snapshot
+                    .chunks
+                    .get(&chunk.hash)
+                    .ok_or_else(|| StateError::Integrity("Missing hosted anchor".into()))?;
+                let mut bytes = Vec::new();
+                noland_cas::ChunkSourceReader::default().read_verified(
+                    source,
+                    &chunk.hash,
+                    &mut bytes,
+                )?;
+                Ok((summary.size, bytes))
             };
-            title.validate_runner(required(title.runner())?)?;
-            title.validate_staged_registration(required(title.registration_path())?)?;
+            let (size, header) = required(title.runner())?;
+            title.validate_runner_header(size, &header)?;
+            drop(header);
+            let (size, registration) = required(title.registration_path())?;
+            if size != registration.len() as u64 {
+                return Err(StateError::Invalid("Oversized hosted registration".into()));
+            }
+            title.validate_captured_registration(&registration)?;
             if mode == BackupMode::CompleteApplication {
-                title.validate_disc(required(title.disc())?)?;
+                title.validate_disc_header(&required(title.disc())?.1)?;
             }
         }
         check_path_policies(agent, app_id, &scope)?;
@@ -747,13 +771,13 @@ pub(crate) async fn run_backup(
 /// Match only committed pack locations in the selected repository. Missing or
 /// truncated objects invalidate the incremental upload before it sends packs.
 async fn verify_reused_packs(
-    provider: &dyn SharedStorageProvider,
+    session: &noland_storage::PackUploadSession<'_>,
     index: &[PackIndexEntry],
 ) -> Result<()> {
     if index.is_empty() {
         return Ok(());
     }
-    let mut required = HashMap::<&str, u64>::new();
+    let mut required = BTreeMap::<&str, u64>::new();
     for entry in index {
         let end = entry.record_end()?;
         required
@@ -761,21 +785,7 @@ async fn verify_reused_packs(
             .and_modify(|size| *size = (*size).max(end))
             .or_insert(end);
     }
-    let inventory = noland_storage::list_remote_known(provider, &RemoteKey::new("packs")).await?;
-    for (id, end) in required {
-        if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
-            return Err(StateError::Integrity("Invalid reused pack ID".into()));
-        }
-        if inventory
-            .size(&RemoteKey::new(pack_key(id)))
-            .is_none_or(|size| size < end)
-        {
-            return Err(StateError::Integrity(
-                "Incremental upload cannot reuse missing or truncated packs from the previous backup".into(),
-            ));
-        }
-    }
-    Ok(())
+    session.verify_extents(&required).await
 }
 
 async fn upload(
@@ -924,11 +934,6 @@ async fn upload(
             })
             .collect::<BTreeMap<_, _>>()
     });
-    let cas = scope
-        .hosted
-        .as_ref()
-        .map(|_| LocalCas::new(agent.config.paths.cache.join("cas/chunks")))
-        .transpose()?;
     let mut chunks = std::mem::take(&mut snapshot.chunks);
     let mut reused_chunks = BTreeSet::new();
     phase(
@@ -942,7 +947,6 @@ async fn upload(
     )?;
     let hashing_started = std::time::Instant::now();
     let parent_path = scope.hosted.as_ref().map(Title::runner);
-    let mut chunker = ChunkFileReader::default();
     for file in &snapshot.files {
         cancelled(agent, op.operation_id)?;
         let root_token = file.logical.logical_root.as_token();
@@ -975,7 +979,6 @@ async fn upload(
             metrics.num_files_skipped_fast_identity += 1;
             continue;
         }
-        let staged_summary;
         let summary = match &file.content {
             CapturedContent::Chunked { summary, .. } => {
                 for chunk in &summary.chunks {
@@ -994,21 +997,6 @@ async fn upload(
                     }
                 }
                 summary
-            }
-            CapturedContent::Staged(staged) => {
-                staged_summary = chunker.chunk_file(staged, |chunk, payload| {
-                    cancelled(agent, op.operation_id)?;
-                    if chunks.contains_key(&chunk.hash) {
-                        return Ok(());
-                    }
-                    let stored = cas
-                        .as_ref()
-                        .expect("hosted capture CAS")
-                        .put_prehashed(&chunk.hash, payload)?;
-                    chunks.insert(chunk.hash.clone(), stored.path.into());
-                    Ok(())
-                })?;
-                &staged_summary
             }
             CapturedContent::Reused(_) => unreachable!("inherited file handled above"),
         };
@@ -1144,7 +1132,12 @@ async fn upload(
         })
         .collect::<Vec<_>>();
     drop(remote_chunks);
-    verify_reused_packs(provider, &index).await?;
+    let session =
+        noland_storage::PackUploadSession::new(provider, Some(&agent.db), Some(op.operation_id));
+    let inventory_started = std::time::Instant::now();
+    verify_reused_packs(&session, &index).await?;
+    op.detail_json["reuse_check_us"] =
+        serde_json::json!(inventory_started.elapsed().as_micros() as u64);
     let mut sources = Vec::new();
     if scope.hosted.is_some() {
         let runner = manifest
@@ -1161,7 +1154,7 @@ async fn upload(
                 let path = chunks.remove(&chunk.hash)?;
                 Some((chunk.hash.clone(), path))
             })
-            .collect::<BTreeMap<_, _>>();
+            .collect::<Vec<_>>();
         if let Some(existing) =
             hosted::reuse_parent_packs(provider, master, &catalog, runner).await?
         {
@@ -1170,7 +1163,20 @@ async fn upload(
             sources.push(runner_chunks);
         }
     }
-    sources.push(chunks);
+    // The BTreeMap is a dedup lookup, not a physical pack order. Keep hosted
+    // parents separate and take each new hash only at its first file offset.
+    let mut files = manifest.files.iter().collect::<Vec<_>>();
+    files.sort_unstable_by(|a, b| crate::backup::file_order(a, b));
+    let mut ordered = Vec::with_capacity(chunks.len());
+    for file in files {
+        for chunk in &file.chunks {
+            if let Some(source) = chunks.remove(&chunk.hash) {
+                ordered.push((chunk.hash.clone(), source));
+            }
+        }
+    }
+    ordered.extend(chunks);
+    sources.push(ordered);
     check_path_policies(agent, app_id, scope)?;
     metrics.packing_duration_ms = packing_started.elapsed().as_millis() as u64;
     noland_restore::embed_restore_plan(
@@ -1209,6 +1215,7 @@ async fn upload(
     let (packs, last_seal_ms) = crate::backup::upload_scoped_packs(
         agent,
         provider,
+        &session,
         master,
         op.operation_id,
         &pack_dir,
@@ -1233,6 +1240,7 @@ async fn upload(
         }
     }
     check_path_policies(agent, app_id, scope)?;
+    let metadata_started = std::time::Instant::now();
     noland_storage::commit_bundle_with_pack_index_for_operation(
         provider,
         master,
@@ -1244,6 +1252,8 @@ async fn upload(
     )
     .await?;
     metrics.bytes_uploaded = bytes;
+    op.detail_json["bundle_metadata_us"] =
+        serde_json::json!(metadata_started.elapsed().as_micros() as u64);
     metrics.num_files_uploaded = manifest.files.len() as u64;
     metrics.upload_duration_ms = upload_started.elapsed().as_millis() as u64;
     metrics.num_manifest_writes = 1;
@@ -1372,10 +1382,13 @@ async fn upload(
             .upsert_explicit_path_associations(app_id, batch, evidence_kind)?;
     }
     agent.db.upsert_file_states(&file_states)?;
-    for tombstone in &manifest.tombstones {
-        agent
-            .db
-            .remove_file_state(app_id, &tombstone.logical_root, &tombstone.relative_path)?;
+    for batch in manifest.tombstones.chunks(2048) {
+        agent.db.remove_file_states(
+            app_id,
+            batch
+                .iter()
+                .map(|t| (t.logical_root.as_str(), t.relative_path.as_str())),
+        )?;
     }
     let generation = hosted_generation
         .as_ref()
@@ -1420,7 +1433,7 @@ async fn upload(
 mod tests {
     use super::*;
     use crate::AgentConfig;
-    use noland_storage::{read_pack_index, LocalStorage};
+    use noland_storage::{read_pack_index, LocalStorage, RemoteKey};
 
     struct Fixture {
         root: PathBuf,
@@ -1762,6 +1775,42 @@ mod tests {
         std::fs::rename(&f.data, f.data.with_extension("original")).unwrap();
         std::os::unix::fs::symlink(f.data.with_extension("original"), &f.data).unwrap();
         assert!(restore_roots(&f.agent, &manifest).is_err());
+    }
+
+    #[tokio::test]
+    async fn docker_pack_offsets_follow_logical_files_after_deduplication() {
+        let f = Fixture::new();
+        let master = MasterKey::generate();
+        for i in 0..12 {
+            std::fs::write(f.data.join(format!("save-{i:02}")), [i % 8; 512]).unwrap();
+        }
+        let manifest = f
+            .backup(&master, BackupMode::CompleteApplication)
+            .await
+            .unwrap();
+        let storage = LocalStorage::new(f.root.join("repository"));
+        let mut index = read_pack_index(&storage, &master, &f.app, manifest.bundle_id)
+            .await
+            .unwrap();
+        let mut files = manifest.files.iter().collect::<Vec<_>>();
+        files.sort_by(|a, b| crate::backup::file_order(a, b));
+        let mut seen = BTreeSet::new();
+        let expected = files
+            .iter()
+            .flat_map(|file| &file.chunks)
+            .filter(|chunk| seen.insert(&chunk.hash))
+            .map(|chunk| &chunk.hash)
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 9); // eight saves plus the fixture executable
+        assert!(index.iter().all(|entry| entry.pack_id == index[0].pack_id));
+        index.sort_by_key(|entry| entry.offset);
+        assert_eq!(
+            index
+                .iter()
+                .map(|entry| &entry.chunk_hash)
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[tokio::test]

@@ -253,7 +253,19 @@ fn prior_evidence_lookup_work_is_bounded_as_the_app_grows() {
             }
         }
         assert_eq!(count, BATCH);
-        stmt.get_status(rusqlite::StatementStatus::VmStep)
+        let evidence = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        let mut stmt = conn.prepare(&blocked_sql(BATCH)).unwrap();
+        let mut keys = vec![text(app.as_str())];
+        for state in &states[..BATCH] {
+            keys.extend([text(&state.logical_root), text(&state.relative_path)]);
+        }
+        assert!(stmt
+            .query(params_from_iter(keys.into_iter().map(SqlValue)))
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_none());
+        (evidence, stmt.get_status(rusqlite::StatementStatus::VmStep))
     };
     let small = lookup_work();
     db.commit_restored_paths(
@@ -265,12 +277,14 @@ fn prior_evidence_lookup_work_is_bounded_as_the_app_grows() {
     )
     .unwrap();
     let large = lookup_work();
-    eprintln!("prior-evidence VM steps: 512 associations={small}, 16384 associations={large}");
-    assert!(small > 0);
+    eprintln!(
+        "evidence and trust VM steps: 512 associations={small:?}, 16384 associations={large:?}"
+    );
+    assert!(small.0 > 0 && small.1 > 0);
     // Counts VM instructions, not wall time. An app-first nested-loop plan grows
     // with all app associations for each batch; indexed input-first probes do not.
     assert!(
-        large <= small.saturating_mul(2),
-        "unbounded lookup work: {small} -> {large}"
+        large.0 <= small.0.saturating_mul(2) && large.1 <= small.1.saturating_mul(2),
+        "unbounded lookup work: {small:?} -> {large:?}"
     );
 }

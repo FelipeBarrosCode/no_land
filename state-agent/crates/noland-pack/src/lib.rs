@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 const MAGIC: &[u8; 4] = b"NLPK";
 const VERSION: u32 = 2;
-const PACK_HEADER_LEN: u64 = 4 + 4 + 16;
+pub const PACK_HEADER_LEN: u64 = 4 + 4 + 16;
 const RECORD_HEADER_LEN: u64 = 4 + 4 + 4 + NONCE_LEN as u64;
 // XChaCha20-Poly1305 appends a 16-byte authentication tag to each v1 record.
 const AEAD_TAG_LEN: u64 = noland_crypto::TAG_LEN as u64;
@@ -237,6 +237,10 @@ impl PackWriter {
 
 #[derive(Default)]
 struct ChunkCompressor {
+    weak_runs: u8,
+    skipped: u8,
+    elapsed: std::time::Duration,
+    saved: u64,
     context: Option<zstd::bulk::Compressor<'static>>,
     buffer: Vec<u8>,
 }
@@ -249,6 +253,18 @@ impl ChunkCompressor {
         if !should_compress(plaintext) {
             return Ok((PackCompression::None, plaintext));
         }
+        // A repetitive header can fool the prefix entropy test. After two
+        // poor outcomes, sample the middle before spending a full encode.
+        // Re-probe every eighth eligible chunk and reset on useful savings.
+        if self.weak_runs >= 2 && plaintext.len() >= 256 << 10 && self.skipped < 7 {
+            let middle = plaintext.len() / 2;
+            if !should_compress(&plaintext[middle..middle + (32 << 10)]) {
+                self.skipped += 1;
+                return Ok((PackCompression::None, plaintext));
+            }
+        }
+        self.skipped = 0;
+        let started = std::time::Instant::now();
         if self.context.is_none() {
             // Keep the v2 format and measured/default level 1 unchanged.
             self.context = Some(zstd::bulk::Compressor::new(1)?);
@@ -263,12 +279,44 @@ impl ChunkCompressor {
             .expect("compression context")
             .compress_to_buffer(plaintext, &mut self.buffer[..])
             .map_err(|error| StateError::msg(format!("chunk compression failed: {error}")))?;
+        self.elapsed += started.elapsed();
+        let saved = plaintext.len().saturating_sub(length);
+        self.saved += saved as u64;
+        self.weak_runs = if saved < plaintext.len() / 32 {
+            self.weak_runs.saturating_add(1)
+        } else {
+            0
+        };
         if length >= plaintext.len() {
             Ok((PackCompression::None, plaintext))
         } else {
             Ok((PackCompression::Zstd, &mut self.buffer[..length]))
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn poor_compression_rechecks_the_body_and_recovers() {
+    let mut compressor = ChunkCompressor::default();
+    let mut data = vec![0u8; 1 << 20];
+    let mut seed = 21u32;
+    for byte in &mut data {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (seed >> 24) as u8;
+    }
+    // Low byte entropy in the prefix but little sustained savings.
+    data[..16384].fill(0);
+    for _ in 0..3 {
+        compressor.compress(&mut data).unwrap();
+    }
+    assert_eq!(compressor.skipped, 1);
+    data.fill(42);
+    assert_eq!(
+        compressor.compress(&mut data).unwrap().0,
+        PackCompression::Zstd
+    );
+    assert_eq!(compressor.weak_runs, 0);
 }
 
 impl Drop for PackWriter {
@@ -361,9 +409,39 @@ pub fn pack_chunk_files_with_limits<S: Into<ChunkSource>>(
     dest_dir: &Path,
     master: &MasterKey,
     chunks: impl IntoIterator<Item = (String, S)>,
+    known: impl FnMut(&str) -> bool,
+    target: u64,
+    max: u64,
+) -> Result<Vec<BuiltPack>> {
+    pack_sources(
+        dest_dir,
+        master,
+        chunks
+            .into_iter()
+            .map(|(hash, source)| (hash, source.into())),
+        known,
+        target,
+        max,
+        &mut CodecStats::default(),
+    )
+}
+
+#[derive(Default)]
+pub struct CodecStats {
+    pub compression: std::time::Duration,
+    pub saved: u64,
+    pub verified_bytes: u64,
+}
+
+/// Accept borrowed capture sources so a durable plan need not clone its paths.
+pub fn pack_sources<S: std::borrow::Borrow<ChunkSource>>(
+    dest_dir: &Path,
+    master: &MasterKey,
+    chunks: impl IntoIterator<Item = (String, S)>,
     mut known: impl FnMut(&str) -> bool,
     target: u64,
     max: u64,
+    stats: &mut CodecStats,
 ) -> Result<Vec<BuiltPack>> {
     if target == 0 || target > max || max < PACK_HEADER_LEN {
         return Err(StateError::msg("invalid pack size limits"));
@@ -378,9 +456,11 @@ pub fn pack_chunk_files_with_limits<S: Into<ChunkSource>>(
             continue;
         }
 
-        let source = source.into();
-        let ciphertext_len = source
-            .len()?
+        // The verified reader enforces the chunk cap and checks the open
+        // handle before and after reading. Size the record from those bytes.
+        reader.read_verified(source.borrow(), &hash, &mut payload)?;
+        stats.verified_bytes += payload.len() as u64;
+        let ciphertext_len = (payload.len() as u64)
             .checked_add(AEAD_TAG_LEN)
             .ok_or_else(|| StateError::msg("chunk length exceeds pack format"))?;
         let record_len = RECORD_HEADER_LEN
@@ -392,7 +472,6 @@ pub fn pack_chunk_files_with_limits<S: Into<ChunkSource>>(
         {
             return Err(StateError::msg("chunk exceeds pack hard maximum"));
         }
-        reader.read_verified(&source, &hash, &mut payload)?;
 
         let should_seal = current.as_ref().is_some_and(|pack| {
             pack.bytes >= target
@@ -410,6 +489,8 @@ pub fn pack_chunk_files_with_limits<S: Into<ChunkSource>>(
             None => current.insert(PackWriter::create(dest_dir, master)?),
         };
         pack.write_chunk(hash, &mut payload)?;
+        stats.compression += std::mem::take(&mut pack.compressor.elapsed);
+        stats.saved += std::mem::take(&mut pack.compressor.saved);
         debug_assert!(pack.bytes <= max);
     }
 
@@ -617,6 +698,28 @@ pub struct PackStreamDecoder {
 }
 
 impl PackStreamDecoder {
+    /// Bind a fresh decoder to an exact record interval in this immutable pack.
+    pub fn begin_range(&mut self, header: &[u8], start: u64, end: u64) -> Result<()> {
+        if self.failed
+            || self.cursor != 0
+            || header.len() != PACK_HEADER_LEN as usize
+            || self.entries.first().map(|e| e.offset) != Some(start)
+            || self
+                .entries
+                .last()
+                .map(PackIndexEntry::record_end)
+                .transpose()?
+                != Some(end)
+        {
+            return Err(StateError::Integrity(
+                "invalid pack range boundaries".into(),
+            ));
+        }
+        validate_pack_header(header, &self.pack_id)?;
+        self.header.extend_from_slice(header);
+        self.cursor = start;
+        Ok(())
+    }
     pub fn new(pack_id: &str, mut entries: Vec<PackIndexEntry>) -> Result<Self> {
         entries.sort_by_key(|entry| entry.offset);
         let mut end = PACK_HEADER_LEN;

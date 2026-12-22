@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -60,7 +61,14 @@ class MaintenanceTests(unittest.TestCase):
         root, images, config, source, commands = self.fixture()
         unrelated = images / '.other-owned-stage'
         unrelated.mkdir()
-        result = maintenance.maintain('install', source.name, ['libopenal1'], None)
+        old_mask = os.umask(0o077)
+        try:
+            result = maintenance.maintain('install', source.name, ['libopenal1'], None)
+        finally:
+            os.umask(old_mask)
+        for path in ['etc/resolv.conf', 'etc/apt/sources.list.d/noland-maintenance.sources',
+                     'etc/noland-runtime-complete']:
+            self.assertEqual((images / result['imageId'] / path).stat().st_mode & 0o777, 0o644)
         self.assertTrue(result['changed'])
         self.assertEqual((source / 'original-file').read_text(), 'unchanged')
         self.assertEqual((source / 'etc/noland-runtime-complete').read_text(), 'old-receipt')
@@ -90,6 +98,15 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result, {'imageId': source.name, 'changed': False})
         self.assertEqual((config / 'image.json').read_bytes(), receipt)
         self.assertEqual(list(images.iterdir()), [source])
+
+    def test_older_images_gain_picker_and_folder_opener_on_update(self):
+        _, _, _, source, commands = self.fixture()
+        maintenance.maintain('update', source.name, [], None)
+        install = next(cmd for cmd in commands if 'install' in cmd)
+        for package in ('zenity', 'xdg-utils', 'file', 'thunar', 'libglib2.0-bin'):
+            self.assertIn(package, install)
+        base = (Path(__file__).resolve().parents[2] / 'runtime-images/ubuntu24/packages.txt')
+        self.assertFalse(set(maintenance.DESKTOP_PACKAGES) - set(base.read_text().splitlines()))
 
 
 if __name__ == '__main__':

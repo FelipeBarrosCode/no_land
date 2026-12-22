@@ -224,7 +224,14 @@ impl SharedStorageManager {
         static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _guard = SETUP.lock().await;
         let started = Instant::now();
-        let active = Self::resolve_profile(context, profile_id).await?;
+        let selected = {
+            let state = context.state.read().await;
+            Self::profile_from_state(&state, profile_id)?
+        };
+        if selected.profile.provider == StorageProvider::FastStore {
+            return Ok(super::bucket_access::test_faststore(selected).await);
+        }
+        let active = Self::resolve_profile(context, Some(&selected.profile.id)).await?;
         let profile = &active.profile;
         let provider = super::rclone_adapter::map_provider(&profile.provider)?;
         let destination = super::rclone_adapter::storage_source(
@@ -608,11 +615,19 @@ impl SharedStorageManager {
         context: &AppContext,
         profile_id: Option<&str>,
     ) -> AppResult<ActiveSharedStorageProfile> {
+        Self::resolve_for_transfer(context, profile_id, false).await
+    }
+
+    pub(crate) async fn resolve_for_transfer(
+        context: &AppContext,
+        profile_id: Option<&str>,
+        backup: bool,
+    ) -> AppResult<ActiveSharedStorageProfile> {
         let mut active = {
             let state = context.state.read().await;
             Self::profile_from_state(&state, profile_id)?
         };
-        super::faststore::authorize(&mut active, false).await?;
+        super::faststore::authorize(&mut active, !backup).await?;
         active.credentials = Self::refresh_oauth_if_needed(
             context,
             &active.profile,

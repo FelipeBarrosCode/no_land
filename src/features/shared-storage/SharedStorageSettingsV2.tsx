@@ -14,6 +14,7 @@ import type {
 } from "../../lib/types";
 import { Dropdown, DropdownOption } from "../../components/ui/Dropdown";
 import { QuickSaveAccountCard } from "./QuickSaveAccountCard";
+import { FastStoreBackupSetup } from "./FastStoreBackupSetup";
 import { ConnectionTransfer } from "./ConnectionTransfer";
 
 interface Props {
@@ -209,6 +210,10 @@ export function SharedStorageSettingsV2({
 
   async function handleDestinationAction(profile: ProfileReference) {
     try {
+      if (profile.provider === "fast_store") {
+        await onTestConnection(profile.id, false);
+        return;
+      }
       if (profile.provider === "google_drive") {
         await onTestConnection(profile.id, !profile.destinationReady);
         return;
@@ -287,11 +292,12 @@ All data is encrypted before upload and can only be decrypted with your reposito
                 </p>
                 <p className="mt-2 break-all text-xs text-gray-400">{[profile.bucket, profile.prefix].filter(Boolean).join("/")}</p>
                 <p className={profile.destinationReady ? "mt-2 text-xs text-green-400" : "mt-2 text-xs text-amber-300"}>
-                  {profile.destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
+                  {profile.provider === "fast_store" ? translateSource("FastStore staging") : profile.destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
                 </p>
+                {profile.provider === "fast_store" && <FastStoreBackupSetup profileId={profile.id} disabled={busy || selectedProvider !== null} />}
                 <div className="mt-auto grid grid-cols-2 gap-3 pt-4">
                   <Button className="col-span-2" variant="secondary" onClick={() => handleDestinationAction(profile)} disabled={busy || selectedProvider !== null}>
-                    {profile.destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
+                    {profile.provider === "fast_store" ? translateSource("Test bucket listing") : profile.destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
                   </Button>
                   {profile.active ? (
                     <span className="self-center text-center text-xs uppercase tracking-wide text-neon-lime">{translateSource("Default provider")}</span>
@@ -326,7 +332,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
             <div className="flex items-center justify-between">
               <span className="text-sm text-gray-400">{translate("generated.920e413c7d411b61")}</span>
               <span className={destinationReady ? "text-sm text-green-400" : "text-sm text-amber-300"}>
-                {destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
+                {connectedProfile.provider === "fast_store" ? translateSource("FastStore staging") : destinationReady ? translateSource("Destination verified") : translateSource("Destination setup required")}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -359,7 +365,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
                 ? "bg-red-900/30 border-red-500/50 text-red-300"
                 : "bg-green-900/30 border-green-500/50 text-green-300"
             }`}>
-              {profileTestResult.error || translateSource("Destination checks passed")}
+              {profileTestResult.error || (connectedProfile.provider === "fast_store" ? translateSource("Bucket listing succeeded. Uploads were not tested.") : translateSource("Destination checks passed"))}
               {profileTestResult.latencyMs != null && (
                 <span className="ml-2 text-gray-400">
                   ({profileTestResult.latencyMs}{translate("generated.abe01774f0229206")}
@@ -375,6 +381,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
             </p>
           </div>
 
+          {connectedProfile.provider === "fast_store" && <FastStoreBackupSetup key={connectedProfile.id} profileId={connectedProfile.id} disabled={busy} />}
           {!destinationReady && <p className="mb-3 text-sm text-gray-300">
             {translateSource("Create or verify the destination before starting a backup. Google Drive verification checks the configured folder and repository subfolders directly.")}
           </p>}
@@ -392,7 +399,7 @@ All data is encrypted before upload and can only be decrypted with your reposito
               onClick={() => handleDestinationAction(connectedProfile)}
               disabled={busy}
             >
-              {destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
+              {connectedProfile.provider === "fast_store" ? translateSource("Test bucket listing") : destinationReady ? translateSource("Verify backup access again") : translateSource("Create or verify storage destination")}
             </Button>
             <Button variant="ghost" className="text-red-400" onClick={() => onDisconnect(connectedProfile.id)} disabled={busy}>
               {translate("generated.acfc5be785a9bb3d")}

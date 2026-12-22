@@ -88,6 +88,216 @@ fn snapshot(stats: &Stats) -> PipelineIoMetrics {
 }
 
 #[test]
+fn busy_file_yields_to_independent_placement_and_drains_before_finalize() {
+    let root = test_dir("assembly-lookahead");
+    let (plan, index) = synthetic(&root, &[vec![0, 1, 2], vec![3]]);
+    let roots = LogicalRootMap::from_home(root.join("home"));
+    let mut tx = RestoreTransaction::new(&plan, &roots, None);
+    let mut pipe = Pipeline::with_io(&mut tx, 4, Default::default(), |_| Ok(())).unwrap();
+    pipe.writes.limit = 4;
+    let (send, mut rx) = tokio::sync::mpsc::channel(4);
+    let mut held = VecDeque::new();
+    pipe.schedule_chunk(&index[0].chunk_hash, 0u64.to_le_bytes().to_vec())
+        .unwrap();
+    for i in 1..=3 {
+        assert!(send
+            .try_send(AssemblyMessage::Chunk(
+                index[i].chunk_hash.clone(),
+                (i as u64).to_le_bytes().to_vec(),
+                decode::Fence::fixture()
+            ))
+            .is_ok());
+    }
+    assert!(send.try_send(AssemblyMessage::Finalize).is_ok());
+    let Some(AssemblyMessage::Chunk(hash, bytes, fence)) =
+        pipe.next_placement(&mut held, &mut rx).unwrap()
+    else {
+        panic!("no independent write")
+    };
+    assert_eq!(hash, index[3].chunk_hash);
+    assert_eq!(held.len(), 2);
+    pipe.schedule_record(&hash, bytes, Some(fence)).unwrap();
+    loop {
+        match pipe.next_placement(&mut held, &mut rx).unwrap() {
+            Some(AssemblyMessage::Chunk(hash, bytes, fence)) => {
+                pipe.schedule_record(&hash, bytes, Some(fence)).unwrap()
+            }
+            Some(AssemblyMessage::Finalize) => break,
+            _ => panic!("lost finalize"),
+        }
+    }
+    assert!(held.is_empty());
+    let report = pipe.finish().unwrap();
+    tx.commit().unwrap();
+    assert_eq!(report.io.assembly_bypasses, 1);
+    assert_eq!(report.io.readback_bytes, 0);
+    assert_eq!(report.restore.published_entries, 2);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn gap_hints_prefer_only_the_missing_queued_pack() {
+    let root = test_dir("gap-order");
+    let (plan, index) = synthetic(&root, &[vec![0, 1, 2, 4], vec![0, 3]]);
+    for (cursor, expected) in [(Some(8), 1), (Some(0), 3), (None, 3)] {
+        let mut scheduler = Scheduler::new(
+            jobs(&plan, &index, &[0, 1]),
+            &plan,
+            [0, 1].into_iter(),
+            Mode::FileAware,
+            scheduler::WORKING_BYTES,
+            Arc::default(),
+        );
+        let feedback = scheduler.feedback().unwrap();
+        assert_eq!(number(scheduler.next().unwrap()), 0);
+        feedback.observe(1, false, false);
+        feedback.observe_gap(0, false, false, Some(8));
+        feedback.observe_gap(0, false, false, cursor);
+        assert_eq!(number(scheduler.next().unwrap()), expected);
+        assert_eq!(drain(&mut scheduler).len(), 3);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reverse_order_checks_digest_even_after_budget_fallback() {
+    for budget in [0, 4096, 65536] {
+        for corrupt in [false, true] {
+            let root = test_dir("gap-integrity");
+            let (plan, _) = synthetic(&root, &[vec![0, 1, 2, 3, 4]]);
+            let roots = LogicalRootMap::from_home(root.join("home"));
+            let mut tx = RestoreTransaction::new(&plan, &roots, None);
+            let mut pipeline = Pipeline::with_io(
+                &mut tx,
+                2,
+                PipelineIoMetrics {
+                    reorder_budget_bytes: budget,
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+            for i in (0u64..5).rev() {
+                let bytes = i.to_le_bytes();
+                let hash = noland_cas::blake3_hex(&bytes);
+                pipeline
+                    .consume(&hash, if corrupt && i == 4 { &[9; 8] } else { &bytes })
+                    .unwrap();
+            }
+            let result = pipeline.finish();
+            if corrupt {
+                assert!(matches!(result, Err(StateError::Integrity(_))));
+            } else {
+                let io = result.unwrap().io;
+                assert!(io.reorder_peak_bytes <= budget);
+                if budget == 65536 {
+                    assert_eq!((io.reorder_recovered_bytes, io.readback_bytes), (32, 0));
+                    assert_eq!(io.inline_verified_bytes, 40);
+                } else {
+                    assert!(io.readback_bytes > 0);
+                    assert_eq!(io.reorder_budget_exhaustions, 1);
+                }
+                tx.commit().unwrap();
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[test]
+fn split_leaf_restore_verifies_inline_or_reads_back_the_whole_file() {
+    let chunks = vec![vec![1; 700_001], vec![2; 11], vec![3; 512_003]];
+    let size = chunks.iter().map(Vec::len).sum::<usize>() as u64;
+    for budget in [512, 65_536] {
+        let root = test_dir("split-leaf");
+        let plan = test_plan(&root, test_manifest(vec![file("game/blob", &chunks)]));
+        let roots = LogicalRootMap::from_home(root.join("home"));
+        let mut tx = RestoreTransaction::new(&plan, &roots, None);
+        let mut pipeline = Pipeline::with_io(
+            &mut tx,
+            2,
+            PipelineIoMetrics {
+                reorder_budget_bytes: budget,
+                ..Default::default()
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        for i in [0, 2, 1] {
+            pipeline
+                .consume(&noland_cas::blake3_hex(&chunks[i]), &chunks[i])
+                .unwrap();
+        }
+        let io = pipeline.finish().unwrap().io;
+        assert!(io.tree_hash.peak_bytes <= budget);
+        if budget == 512 {
+            assert_eq!(io.tree_hash.fallbacks, 1);
+            assert_eq!(io.readback_bytes, size);
+        } else {
+            assert_eq!(io.tree_hash.disordered_verified_bytes, size);
+            assert_eq!(io.readback_bytes, 0);
+        }
+        tx.commit().unwrap();
+        assert_eq!(
+            fs::read(root.join("home/.local/share/game/blob")).unwrap(),
+            chunks.concat()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "isolated 32 MiB reorder benchmark"]
+fn benchmark_disordered_windows() {
+    let chunks: Vec<_> = (0..32u8).map(|n| vec![n; 1024 * 1024]).collect();
+    for budget in [0, 32 * 1024 * 1024] {
+        let root = test_dir("reorder-bench");
+        let plan = test_plan(&root, test_manifest(vec![file("game/blob", &chunks)]));
+        let roots = LogicalRootMap::from_home(root.join("home"));
+        let mut tx = RestoreTransaction::new(&plan, &roots, None);
+        let mut pipeline = Pipeline::with_io(
+            &mut tx,
+            2,
+            PipelineIoMetrics {
+                reorder_budget_bytes: budget,
+                ..Default::default()
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        pipeline.writes.limit = 2;
+        let start = Instant::now();
+        for window in plan.manifest.files[0].chunks.chunks(8) {
+            for chunk in window.iter().rev() {
+                let index = plan.manifest.files[0]
+                    .chunks
+                    .iter()
+                    .position(|c| c.hash == chunk.hash)
+                    .unwrap();
+                pipeline
+                    .schedule_chunk(&chunk.hash, chunks[index].clone())
+                    .unwrap();
+            }
+        }
+        let io = pipeline.finish().unwrap().io;
+        tx.commit().unwrap();
+        println!(
+            "budget={budget} elapsed={:?} peak={} readback={} recovered={}",
+            start.elapsed(),
+            io.reorder_peak_bytes,
+            io.readback_bytes,
+            io.reorder_recovered_bytes
+        );
+        assert_eq!(io.readback_bytes == 0, budget != 0);
+        assert_eq!(
+            fs::read(root.join("home/.local/share/game/blob")).unwrap(),
+            chunks.concat()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn dynamic_closes_shared_partial_before_opening_more_work_with_deterministic_ties() {
     for _ in 0..8 {
         let root = test_dir("scheduling-order");
@@ -157,10 +367,24 @@ fn distinct_hashes_in_the_same_pack_share_one_file_incidence() {
 #[test]
 #[ignore = "opt-in 186k-file/360-pack metadata-only scheduling workload"]
 fn large_sparse_scheduling_workload() {
+    // A typical mostly single-pack inventory fits. A pathological all-split
+    // inventory must fall back rather than growing the graph beyond budget.
+    for split in [12_000, 186_664] {
+        sparse_workload(split);
+    }
+}
+
+fn sparse_workload(split: usize) {
     let root = test_dir("scheduling-large-sparse");
     let count = 186_664;
     let layout = (0..count)
-        .map(|index| vec![index % 360, (index + 1) % 360])
+        .map(|index| {
+            if index < split {
+                vec![index % 360, (index + 1) % 360]
+            } else {
+                vec![index % 360]
+            }
+        })
         .collect::<Vec<_>>();
     let (plan, index) = synthetic(&root, &layout);
     let eligible = scheduler::Eligibility::new(count, 0..count);
@@ -174,11 +398,11 @@ fn large_sparse_scheduling_workload() {
         jobs,
         &plan,
         eligible.iter(),
-        Mode::FileAware,
+        Mode::Coordinated,
         scheduler::GRAPH_BYTES,
         Arc::clone(&stats),
     );
-    assert!(scheduled.feedback().is_some());
+    assert_eq!(scheduled.feedback().is_some(), split < count);
     assert_eq!(
         drain(&mut scheduled)
             .into_iter()
@@ -187,8 +411,9 @@ fn large_sparse_scheduling_workload() {
         360
     );
     let io = snapshot(&stats);
-    assert_eq!(io.scheduling_files, count as u64);
-    assert_eq!(io.scheduling_edges, count as u64 * 2);
+    let tracked = if split < count { split as u64 } else { 0 };
+    assert_eq!(io.scheduling_files, tracked);
+    assert_eq!(io.scheduling_edges, tracked * 2);
     assert_eq!(io.scheduling_incidence_visits, io.scheduling_edges);
     assert!(io.scheduling_build_peak_bytes <= scheduler::GRAPH_BYTES);
     assert!(io.scheduling_preflight_bytes < 24 * 1024);
@@ -263,7 +488,7 @@ fn fair_dispatch_bounds_bypass_without_a_priority_completion_barrier() {
         jobs(&plan, &index, &eligible),
         &plan,
         eligible.iter().copied(),
-        Mode::FileAware,
+        Mode::Coordinated,
         scheduler::WORKING_BYTES,
         Arc::clone(&stats),
     );
@@ -296,7 +521,7 @@ fn bounded_graph_and_overflowing_coalesced_hints_fall_back_without_losing_jobs()
             jobs(&plan, &index, &eligible),
             &plan,
             eligible.iter().copied(),
-            Mode::FileAware,
+            Mode::Coordinated,
             budget,
             Arc::clone(&stats),
         );
@@ -311,7 +536,7 @@ fn bounded_graph_and_overflowing_coalesced_hints_fall_back_without_losing_jobs()
         jobs(&plan, &index, &eligible),
         &plan,
         eligible.iter().copied(),
-        Mode::FileAware,
+        Mode::Coordinated,
         scheduler::WORKING_BYTES,
         Arc::clone(&stats),
     );
@@ -725,7 +950,7 @@ fn fixture_resources() -> WorkerResources {
 #[tokio::test]
 async fn baseline_and_dynamic_authenticated_retry_shared_repeated_and_reused_files_are_equivalent()
 {
-    for mode in [Mode::Baseline, Mode::FileAware] {
+    for mode in [Mode::Baseline, Mode::FileAware, Mode::Coordinated] {
         let root = test_dir("scheduling-equivalence");
         let (master, plan, index, storage, payloads) = encrypted_fixture(&root);
         let home = root.join("home");
@@ -765,6 +990,9 @@ async fn baseline_and_dynamic_authenticated_retry_shared_repeated_and_reused_fil
         assert_eq!(report.restore.reused_entries, 1);
         assert_eq!(report.restore.published_entries, 3);
         assert_eq!(report.packs_downloaded, 6);
+        assert_eq!(report.io.transfer.packs_started, 6);
+        assert_eq!(report.io.transfer.packs_decoded, 6);
+        assert_eq!(report.io.transfer.packs_assembled, 6);
         assert_eq!(
             storage.starts.lock().unwrap().len(),
             6,
@@ -786,8 +1014,11 @@ async fn baseline_and_dynamic_authenticated_retry_shared_repeated_and_reused_fil
             final_progress.verified_bytes,
             final_progress.assembled_bytes
         );
-        // [4, 5, 4] extends its prefix through 5, leaving only the repeated 4.
-        assert_eq!(report.io.readback_bytes, payloads[2].len() as u64 / 3);
+        // [4, 5, 4] can hash the retained repeated placement after 5 arrives.
+        assert_eq!(report.io.readback_bytes, 0);
+        assert!(report.io.reorder_recovered_bytes >= payloads[2].len() as u64 / 3);
+        assert!(report.io.transfer.delivered_bytes > 0);
+        assert!(report.io.transfer.last_byte_us >= report.io.transfer.first_byte_us);
         assert_eq!(
             report.io.readback_out_of_order_bytes,
             report.io.readback_bytes
@@ -797,7 +1028,8 @@ async fn baseline_and_dynamic_authenticated_retry_shared_repeated_and_reused_fil
         assert_eq!(report.io.readback_bytes, final_progress.readback_bytes);
         assert_eq!(report.io.scheduling_preflight_bytes, 8);
         assert!(report.io.estimated_working_set_bytes >= scheduler::WORKING_BYTES);
-        if mode == Mode::FileAware {
+        assert_eq!(report.io.coordinated_scheduling, mode == Mode::Coordinated);
+        if mode != Mode::Baseline {
             assert_eq!(report.io.pack_scheduling, "file_aware");
             assert_eq!(
                 report.io.scheduling_files, 3,
@@ -835,7 +1067,7 @@ async fn baseline_and_dynamic_authenticated_retry_shared_repeated_and_reused_fil
 
 #[tokio::test]
 async fn baseline_and_dynamic_corruption_and_cancellation_join_then_restore_originals() {
-    for mode in [Mode::Baseline, Mode::FileAware] {
+    for mode in [Mode::Baseline, Mode::FileAware, Mode::Coordinated] {
         for outcome in ["authentication", "full_hash", "cancellation"] {
             let root = test_dir("scheduling-rollback");
             let (master, mut plan, index, mut storage, payloads) = encrypted_fixture(&root);
@@ -998,4 +1230,252 @@ fn synthetic_baseline_dynamic_equivalence_reduces_eviction_readback_and_unfinish
     assert_eq!(results[1].readback_bytes, 0);
     assert_eq!(results[0].peak_unfinished_files, 192);
     assert_eq!(results[1].peak_unfinished_files, 128);
+}
+
+#[test]
+fn coordinated_uses_assembly_progress_and_redirects_around_a_slow_head() {
+    let root = test_dir("window-redirect");
+    let (plan, index) = synthetic(&root, &[vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8]]);
+    let stats = Arc::new(Stats::default());
+    let mut s = Scheduler::new(
+        jobs(&plan, &index, &[0, 1, 2]),
+        &plan,
+        0..3,
+        Mode::Coordinated,
+        scheduler::WORKING_BYTES,
+        stats.clone(),
+    );
+    s.limits(4, 16);
+    let feedback = s.feedback().unwrap();
+    assert_eq!(number(s.next().unwrap()), 0);
+    // Pack 0 is still in flight; don't dispatch the rest of that file.
+    assert_eq!(number(s.next().unwrap()), 3);
+    feedback.assembled(1, false, false, 8, 0);
+    assert_eq!(number(s.next().unwrap()), 4);
+    feedback.assembled(0, false, false, 8, 128);
+    feedback.assembled(1, false, false, 16, 512);
+    assert_eq!(number(s.next().unwrap()), 5, "release the larger gap");
+    assert_eq!(number(s.next().unwrap()), 1);
+    feedback.assembled(0, false, false, 8, 128);
+    assert_eq!(
+        number(s.next().unwrap()),
+        6,
+        "do not keep feeding an in-flight gap"
+    );
+    assert_eq!(drain(&mut s).len(), 3);
+    let io = snapshot(&stats);
+    assert!(io.scheduling_redirects >= 2);
+    assert_eq!(io.scheduling_gap_dispatches, 2);
+    assert!(io.scheduling_peak_blocked_files >= 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn coordinated_pressure_has_hysteresis_and_does_not_cross_tiers() {
+    let root = test_dir("window-pressure");
+    let (plan, index) = synthetic(&root, &[vec![0, 1, 2], vec![3, 4], vec![5, 6]]);
+    let mut packs = jobs(&plan, &index, &[0, 1, 2]);
+    for job in &mut packs[3..] {
+        job.priority = RestorePriority::Background;
+    }
+    let stats = Arc::new(Stats::default());
+    let mut s = Scheduler::new(
+        packs,
+        &plan,
+        0..3,
+        Mode::Coordinated,
+        scheduler::WORKING_BYTES,
+        stats.clone(),
+    );
+    let mut io = PipelineIoMetrics {
+        reorder_budget_bytes: 100,
+        ..Default::default()
+    };
+    for used in [75, 68, 55, 74, 50] {
+        io.reorder_current_bytes = used;
+        stats.pressure(&mut io, false);
+    }
+    assert_eq!(io.scheduling_pressure_events, 1);
+    for expected in 0..3 {
+        assert_eq!(number(s.next().unwrap()), expected);
+    }
+    assert_eq!(snapshot(&stats).scheduling_speculative, 2);
+    io.reorder_current_bytes = 49;
+    stats.pressure(&mut io, false);
+    assert_eq!(drain(&mut s), vec![3, 4, 5, 6]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+// Reproducible rolling four-stream replay. Model slow first packs without
+// sleeps; real writes, hash verification, memory admission and publication.
+#[test]
+#[ignore = "isolated scheduler comparison with delayed pack delivery"]
+fn benchmark_coordinated_restore() {
+    let mut previous = None;
+    let layout = (0..12)
+        .map(|file| (file * 6..file * 6 + 6).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    for mode in [
+        Mode::FileAware,
+        Mode::Files,
+        Mode::Packs,
+        Mode::Combined,
+        Mode::Coordinated,
+    ] {
+        let root = test_dir("coordinated-replay");
+        let (mut plan, mut index) = synthetic(&root, &layout);
+        const BYTES: usize = 256 * 1024;
+        let payload = |id: usize| vec![id as u8; BYTES];
+        for (i, row) in layout.iter().enumerate() {
+            plan.manifest.files[i] = file(
+                &format!("game/{i:04}"),
+                &row.iter().map(|&id| payload(id)).collect::<Vec<_>>(),
+            );
+        }
+        for (id, entry) in index.iter_mut().enumerate() {
+            entry.chunk_hash = noland_cas::blake3_hex(&payload(id));
+            entry.plaintext_len = BYTES as u32;
+        }
+        let roots = LogicalRootMap::from_home(root.join("home"));
+        let mut tx = RestoreTransaction::new(&plan, &roots, None);
+        let budget = 4 * BYTES as u64;
+        let mut pipe = Pipeline::with_io(
+            &mut tx,
+            2,
+            PipelineIoMetrics {
+                reorder_budget_bytes: budget,
+                ..Default::default()
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let ids = (0..layout.len()).collect::<Vec<_>>();
+        let mut scheduler = Scheduler::new(
+            jobs(&plan, &index, &ids),
+            &plan,
+            0..layout.len(),
+            mode,
+            scheduler::WORKING_BYTES,
+            pipe.scheduling_stats.clone(),
+        );
+        scheduler.limits(4, budget);
+        pipe.scheduling_feedback = scheduler.feedback();
+        let mut active = BTreeSet::new();
+        let mut tick = 0;
+        let mut delivered = 0;
+        loop {
+            while active.len() < 4 {
+                let Some(job) = scheduler.next() else { break };
+                let id = number(job);
+                active.insert((tick + if id % 6 == 0 { 5 } else { 1 }, id));
+            }
+            let Some((arrival, id)) = active.pop_first() else {
+                break;
+            };
+            tick = arrival;
+            pipe.schedule_chunk(&index[id].chunk_hash, payload(id))
+                .unwrap();
+            delivered += 1;
+        }
+        let report = pipe.finish().unwrap();
+        tx.commit().unwrap();
+        assert_eq!(delivered, index.len());
+        assert_eq!(report.restore.published_entries, layout.len());
+        assert!(report.io.reorder_peak_bytes <= budget);
+        if mode == Mode::FileAware {
+            previous = Some(report.io.readback_bytes);
+        } else if mode == Mode::Coordinated {
+            assert!(report.io.readback_bytes < previous.unwrap());
+        }
+        println!(
+            "REPLAY {mode:?} ticks={tick} readback={} fallbacks={} peak={} decisions_us={}",
+            report.io.readback_bytes,
+            report.io.reorder_budget_exhaustions,
+            report.io.reorder_peak_bytes,
+            report.io.scheduling_decision_us
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "mixed-size, repeated and inherited chunks with two physical pack layouts"]
+fn benchmark_coordinated_layout() {
+    // One large file, short multi-pack files, single-record saves and a
+    // repeated shared chunk. The last file reuses only the parent pack.
+    let mut rows = vec![(0..64).collect::<Vec<_>>()];
+    rows.extend((64..96).step_by(4).map(|i| vec![i, i + 1, 0, i + 2, i + 3]));
+    rows.extend((96..144).map(|i| vec![i]));
+    rows.push(vec![144, 145, 144]);
+    let payload = |id: usize| vec![id as u8; if id < 64 { 1 << 20 } else { 4096 }];
+    for ordered in [false, true] {
+        let root = test_dir("coordinated-layout");
+        let (mut plan, mut index) = synthetic(&root, &rows);
+        for (i, row) in rows.iter().enumerate() {
+            plan.manifest.files[i] = file(
+                &format!("game/{i:04}"),
+                &row.iter().copied().map(payload).collect::<Vec<_>>(),
+            );
+        }
+        for (id, entry) in index.iter_mut().enumerate() {
+            let bytes = payload(id);
+            entry.chunk_hash = noland_cas::blake3_hex(&bytes);
+            entry.plaintext_len = bytes.len() as u32;
+            entry.ciphertext_len = entry.plaintext_len + 16;
+        }
+        let mut order = (0..144).collect::<Vec<usize>>();
+        if !ordered {
+            order.sort_unstable_by_key(|&id| &index[id].chunk_hash);
+        }
+        order.extend([144, 145]);
+        for (position, &id) in order.iter().enumerate() {
+            index[id].pack_id = format!("pack-{:04}", position / 8);
+            index[id].offset = ((position % 8) as u64) << 21;
+        }
+        let roots = LogicalRootMap::from_home(root.join("home"));
+        let mut tx = RestoreTransaction::new(&plan, &roots, None);
+        let budget = 8 << 20;
+        let mut pipe = Pipeline::with_io(
+            &mut tx,
+            2,
+            PipelineIoMetrics {
+                reorder_budget_bytes: budget,
+                ..Default::default()
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let ids = (0..rows.len()).collect::<Vec<_>>();
+        let mut scheduler = Scheduler::new(
+            jobs(&plan, &index, &ids),
+            &plan,
+            0..rows.len(),
+            Mode::Coordinated,
+            scheduler::WORKING_BYTES,
+            pipe.scheduling_stats.clone(),
+        );
+        scheduler.limits(4, budget);
+        pipe.scheduling_feedback = scheduler.feedback();
+        let mut seen = BTreeSet::new();
+        while let Some(job) = scheduler.next() {
+            let pack = number(job);
+            for &id in &order[pack * 8..order.len().min(pack * 8 + 8)] {
+                assert!(seen.insert(id));
+                pipe.schedule_chunk(&index[id].chunk_hash, payload(id))
+                    .unwrap();
+            }
+        }
+        let report = pipe.finish().unwrap();
+        tx.commit().unwrap();
+        assert_eq!(seen.len(), index.len());
+        assert_eq!(report.restore.published_entries, rows.len());
+        assert!(report.io.reorder_peak_bytes <= budget);
+        println!(
+            "LAYOUT ordered={ordered} readback={} peak={} fallbacks={}",
+            report.io.readback_bytes,
+            report.io.reorder_peak_bytes,
+            report.io.reorder_budget_exhaustions
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

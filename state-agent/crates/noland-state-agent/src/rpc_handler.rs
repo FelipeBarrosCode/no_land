@@ -31,7 +31,7 @@ mod progress_tests;
 
 use retry::{overlay_retry_secrets, retry_descriptor_for, sanitize_retry_params};
 
-const AGENT_API_VERSION: u64 = 23;
+const AGENT_API_VERSION: u64 = 24;
 const DEFAULT_RECENT_OPERATION_LIMIT: usize = 50;
 const MAX_DIAGNOSTIC_OPERATION_LIMIT: usize = 1_000;
 

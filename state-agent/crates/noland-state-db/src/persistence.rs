@@ -625,6 +625,25 @@ impl StateDb {
         Ok(changed != 0)
     }
 
+    pub fn remove_file_states<'a>(
+        &self,
+        app_id: &AppId,
+        paths: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM file_state_index WHERE app_id=?1 AND logical_root=?2 AND relative_path=?3",
+            ).map_err(db_err)?;
+            for (root, path) in paths {
+                stmt.execute(params![app_id.as_str(), root, path])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
     pub fn upsert_local_cas_entries(&self, entries: &[LocalCasEntry]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -1161,11 +1180,77 @@ impl StateDb {
         remote_path: Option<&str>,
         size: Option<u64>,
     ) -> Result<()> {
+        let db = self.lock()?;
+        Self::start_item(
+            &db,
+            operation_id,
+            item_key,
+            item_kind,
+            direction,
+            local_path,
+            remote_path,
+            size,
+        )
+    }
+
+    /// Batch a bounded wave of upload intents. Completed receipts can outlive
+    /// local ciphertext, so check them before accessing the staging file.
+    pub fn start_pack_uploads(
+        &self,
+        operation_id: Uuid,
+        items: &[(&str, &std::path::Path)],
+    ) -> Result<Vec<bool>> {
+        let mut db = self.lock()?;
+        let tx = db.transaction().map_err(db_err)?;
+        let mut started = Vec::with_capacity(items.len());
+        {
+            let mut query = tx
+                .prepare_cached(
+                    "SELECT state FROM sync_journal_items WHERE operation_id=?1 AND item_key=?2",
+                )
+                .map_err(db_err)?;
+            let id = operation_id.to_string();
+            for &(key, path) in items {
+                let state: Option<String> = query
+                    .query_row(params![id, key], |row| row.get(0))
+                    .optional()
+                    .map_err(db_err)?;
+                if state.as_deref() == Some("COMPLETED") {
+                    started.push(false);
+                    continue;
+                }
+                Self::start_item(
+                    &tx,
+                    operation_id,
+                    key,
+                    ContentObjectKind::Pack,
+                    SyncDirection::Upload,
+                    Some(&path.to_string_lossy()),
+                    Some(key),
+                    Some(std::fs::metadata(path)?.len()),
+                )?;
+                started.push(true);
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(started)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_item(
+        db: &rusqlite::Connection,
+        operation_id: Uuid,
+        item_key: &str,
+        item_kind: ContentObjectKind,
+        direction: SyncDirection,
+        local_path: Option<&str>,
+        remote_path: Option<&str>,
+        size: Option<u64>,
+    ) -> Result<()> {
         // Never round-trip a stale snapshot over concurrent byte/diagnostic updates.
         let now = Utc::now().timestamp_millis();
-        self.lock()?
-            .prepare_cached(
-                r#"INSERT INTO sync_journal_items
+        db.prepare_cached(
+            r#"INSERT INTO sync_journal_items
                 (operation_id,item_key,item_kind,direction,state,local_path,remote_path,size,
                  attempts,bytes_transferred,created_at_ms,updated_at_ms,started_at_ms,detail_json)
                VALUES (?1,?2,?3,?4,'IN_PROGRESS',?5,?6,?7,1,0,?8,?8,?8,'{}')
@@ -1176,19 +1261,19 @@ impl StateDb {
                  attempts=attempts + CASE WHEN state='IN_PROGRESS' THEN 0 ELSE 1 END,
                  started_at_ms=COALESCE(started_at_ms,?8),updated_at_ms=?8,
                  last_error=NULL,next_retry_at_ms=NULL,completed_at_ms=NULL"#,
-            )
-            .map_err(db_err)?
-            .execute(params![
-                operation_id.to_string(),
-                item_key,
-                item_kind.as_str(),
-                direction.as_str(),
-                local_path,
-                remote_path,
-                opt_u64_to_i64(size, "sync item size")?,
-                now
-            ])
-            .map_err(db_err)?;
+        )
+        .map_err(db_err)?
+        .execute(params![
+            operation_id.to_string(),
+            item_key,
+            item_kind.as_str(),
+            direction.as_str(),
+            local_path,
+            remote_path,
+            opt_u64_to_i64(size, "sync item size")?,
+            now
+        ])
+        .map_err(db_err)?;
         Ok(())
     }
 
@@ -1464,6 +1549,35 @@ impl StateDb {
             self.restore_telemetry_details(operation);
         }
         Ok(rows)
+    }
+
+    /// One consistent telemetry snapshot per tick. Completion receipts
+    /// and publication barriers are separate durable transactions.
+    pub fn set_transfer_snapshot(
+        &self,
+        operation_id: Uuid,
+        progress: &OperationProgress,
+        metrics: &OperationMetrics,
+    ) -> Result<()> {
+        {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = telemetry.get_mut(&operation_id) {
+                entry.log_progress(operation_id, progress);
+                entry.progress = Some(progress.clone());
+                entry.metrics = Some(metrics.clone());
+                return Ok(());
+            }
+        }
+        let progress = serde_json::to_string(progress)?;
+        let metrics = serde_json::to_string(metrics)?;
+        self.lock()?.execute(
+            "INSERT INTO operation_runtime (operation_id,progress_json,metrics_json,updated_at_ms)
+             VALUES (?1,?2,?3,?4) ON CONFLICT(operation_id) DO UPDATE SET
+             progress_json=excluded.progress_json, metrics_json=excluded.metrics_json,
+             updated_at_ms=excluded.updated_at_ms",
+            params![operation_id.to_string(),progress,metrics,Utc::now().timestamp_millis()],
+        ).map_err(db_err)?;
+        Ok(())
     }
 
     /// Sets or clears generic progress for an existing operation.
@@ -2310,6 +2424,26 @@ mod tests {
         let row = db.get_sync_journal_entry(op, "pack").unwrap().unwrap();
         assert_eq!((row.size, row.bytes_transferred), (Some(7), 7));
         assert!(row.completed_at.is_some());
+    }
+
+    #[test]
+    fn pack_intents_roll_back_together_and_completed_files_may_be_absent() {
+        let db = StateDb::open_in_memory().unwrap();
+        let operation = Uuid::new_v4();
+        let present = std::env::current_exe().unwrap();
+        let missing = present.with_extension(operation.to_string());
+        let batch = [("a", present.as_path()), ("b", missing.as_path())];
+        assert!(db.start_pack_uploads(operation, &batch).is_err());
+        assert!(db.get_sync_journal_entry(operation, "a").unwrap().is_none());
+        db.start_pack_uploads(operation, &[("b", &present)])
+            .unwrap();
+        db.complete_sync_journal_item_reused(operation, "b", present.metadata().unwrap().len())
+            .unwrap();
+        assert_eq!(
+            db.start_pack_uploads(operation, &batch).unwrap(),
+            [true, false]
+        );
+        assert!(db.sync_journal_completed(operation, "b").unwrap());
     }
 
     #[test]

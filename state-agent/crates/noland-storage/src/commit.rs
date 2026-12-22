@@ -6,6 +6,8 @@ use noland_crypto::{derive_keys, MasterKey};
 use noland_state_core::*;
 use uuid::Uuid;
 
+mod drain;
+
 use crate::{
     metadata::MAX_METADATA_ENVELOPE_BYTES, open_metadata, seal_metadata, seal_metadata_json,
     ImmutableUpload, ImmutableUploadCompletion, ImmutableUploadObserver, MetadataBatch,
@@ -229,6 +231,7 @@ impl Drop for JournalUploadObserver<'_> {
 /// instance or one compression wave. Initialization failures propagate; they are
 /// never cached as an empty remote. A retry creates a fresh inventory.
 pub struct PackUploadSession<'a> {
+    drain: Option<drain::Staging>,
     provider: &'a dyn SharedStorageProvider,
     db: Option<&'a noland_state_db::StateDb>,
     operation_id: Option<Uuid>,
@@ -246,6 +249,7 @@ impl<'a> PackUploadSession<'a> {
     ) -> Self {
         Self {
             provider,
+            drain: None,
             db,
             operation_id,
             known: tokio::sync::OnceCell::new(),
@@ -253,6 +257,17 @@ impl<'a> PackUploadSession<'a> {
             executor: None,
             progress: Arc::default(),
         }
+    }
+
+    /// Only for private bundle staging with durable, authenticated seal receipts.
+    /// Ordinary uploads, including caller-owned files, retain their inputs.
+    pub fn with_staged_packs(mut self, directory: std::path::PathBuf) -> Self {
+        self.drain = Some(drain::Staging::new(directory));
+        self
+    }
+
+    pub fn released_pack_bytes(&self) -> u64 {
+        self.drain.as_ref().map_or(0, drain::Staging::released)
     }
 
     /// The transfer future keeps its original rolling reservation while an
@@ -265,6 +280,63 @@ impl<'a> PackUploadSession<'a> {
         self
     }
 
+    async fn inventory(&self) -> Result<&RemoteKnownSet> {
+        self.known
+            .get_or_try_init(|| async {
+                crate::list_remote_known(self.provider, &RemoteKey::new("packs")).await
+            })
+            .await
+    }
+
+    /// Poll alongside sealing. A concurrent first upload joins the same
+    /// initialization; a targeted backend never needs an upload listing.
+    pub async fn prepare(&self) -> Result<()> {
+        self.root_ready
+            .get_or_try_init(|| self.provider.ensure_root())
+            .await?;
+        if !self.provider.supports_targeted_uploads() {
+            self.inventory().await?;
+        }
+        Ok(())
+    }
+
+    /// Validate inherited ciphertext extents. For a single shard on a
+    /// targeted backend avoid enumerating unrelated applications entirely.
+    pub async fn verify_extents(
+        &self,
+        required: &std::collections::BTreeMap<&str, u64>,
+    ) -> Result<()> {
+        let Some((&first, _)) = required.first_key_value() else {
+            return Ok(());
+        };
+        for id in required.keys() {
+            if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id) {
+                return Err(StateError::Integrity("Invalid reused pack ID".into()));
+            }
+        }
+        let shard = &first[..2];
+        let scoped;
+        let known = if self.provider.supports_targeted_uploads()
+            && required.keys().all(|id| id.starts_with(shard))
+        {
+            scoped =
+                crate::list_remote_known(self.provider, &RemoteKey::new(format!("packs/{shard}")))
+                    .await?;
+            &scoped
+        } else {
+            self.inventory().await?
+        };
+        for (&id, &end) in required {
+            if known
+                .size(&RemoteKey::new(pack_key(id)))
+                .is_none_or(|size| size < end)
+            {
+                return Err(StateError::Integrity("Incremental upload cannot reuse missing or truncated packs from the previous backup".into()));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn upload(&self, pack_files: &[(String, std::path::PathBuf)]) -> Result<()> {
         upload_packs_in_session(self, pack_files, None).await
     }
@@ -274,6 +346,9 @@ impl<'a> PackUploadSession<'a> {
         pack_files: &[(String, std::path::PathBuf)],
         reservation: crate::UploadReservation,
     ) -> Result<()> {
+        // Drop the provider future before releasing its files, even when a
+        // partially successful group is cancelled.
+        let _group = drain::Group::new(self, pack_files);
         upload_packs_in_session(self, pack_files, Some(reservation)).await
     }
 }
@@ -554,29 +629,24 @@ fn prepare_uploads(
     db: Option<&noland_state_db::StateDb>,
     operation_id: Option<Uuid>,
 ) -> Result<Vec<ImmutableUpload>> {
+    let (Some(db), Some(operation)) = (db, operation_id) else {
+        return Ok(all_pack_uploads);
+    };
+    let mut pending = all_pack_uploads.into_iter();
     let mut pack_uploads = Vec::new();
-    for upload in all_pack_uploads {
-        let completed = match (db, operation_id) {
-            (Some(db), Some(operation_id)) => {
-                db.sync_journal_completed(operation_id, upload.key.as_str())?
-            }
-            _ => false,
-        };
-        if completed {
-            continue;
-        }
-        if let (Some(db), Some(operation_id)) = (db, operation_id) {
-            db.start_sync_journal_item(
-                operation_id,
-                upload.key.as_str(),
-                ContentObjectKind::Pack,
-                SyncDirection::Upload,
-                Some(&upload.local.to_string_lossy()),
-                Some(upload.key.as_str()),
-                Some(std::fs::metadata(&upload.local)?.len()),
-            )?;
-        }
-        pack_uploads.push(upload);
+    while pending.len() != 0 {
+        let batch = pending.by_ref().take(64).collect::<Vec<_>>();
+        let items = batch
+            .iter()
+            .map(|u| (u.key.as_str(), u.local.as_path()))
+            .collect::<Vec<_>>();
+        let started = db.start_pack_uploads(operation, &items)?;
+        pack_uploads.extend(
+            batch
+                .into_iter()
+                .zip(started)
+                .filter_map(|(u, start)| start.then_some(u)),
+        );
     }
     Ok(pack_uploads)
 }
@@ -650,21 +720,11 @@ async fn upload_packs_in_session(
         ),
     };
     let upload_result = async {
-        session
-            .root_ready
-            .get_or_try_init(|| provider.ensure_root())
-            .await?;
+        session.prepare().await?;
         let known = if provider.supports_targeted_uploads() {
             None
         } else {
-            Some(
-                session
-                    .known
-                    .get_or_try_init(|| async {
-                        crate::list_remote_known(*provider, &RemoteKey::new("packs")).await
-                    })
-                    .await?,
-            )
+            session.known.get()
         };
         let result = match known {
             Some(known) => {
@@ -1879,6 +1939,41 @@ mod tests {
     }
 
     #[test]
+    fn staged_drain_preserves_replacement_and_unconfirmed_sibling() {
+        let (root, db, operation) = fixture();
+        let provider = LocalStorage::new(root.join("cloud"));
+        let session = PackUploadSession::new(&provider, Some(&db), Some(operation))
+            .with_staged_packs(root.clone());
+        let files = [
+            pack(&root, b"sent"),
+            pack(&root, b"swap"),
+            pack(&root, b"wait"),
+        ];
+        let guard = drain::Group::new(&session, &files).unwrap();
+        let keys = files.each_ref().map(|(id, _)| pack_key(id));
+        let items = keys
+            .iter()
+            .zip(&files)
+            .map(|(key, (_, path))| (key.as_str(), path.as_path()))
+            .collect::<Vec<_>>();
+        db.start_pack_uploads(operation, &items).unwrap();
+        db.complete_sync_journal_items(
+            operation,
+            &[(keys[0].clone(), 4, 4), (keys[1].clone(), 4, 4)],
+        )
+        .unwrap();
+        std::fs::hard_link(&files[0].1, root.join("transport-link")).unwrap();
+        std::fs::rename(&files[1].1, root.join("old")).unwrap();
+        std::fs::write(&files[1].1, b"new!").unwrap();
+        drop(guard);
+        assert!(!files[0].1.exists());
+        assert_eq!(std::fs::read(&files[1].1).unwrap(), b"new!");
+        assert_eq!(std::fs::read(&files[2].1).unwrap(), b"wait");
+        assert_eq!(session.released_pack_bytes(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn group_notices_use_submitted_paths_and_release_each_member_once() {
         let (root, db, operation) = fixture();
         let (id, path) = pack(&root, b"1234");
@@ -1945,7 +2040,16 @@ mod tests {
         let b = pack(&root, b"bb");
         let c = pack(&root, b"ccc");
         let session = PackUploadSession::new(&provider, Some(&db), Some(operation));
+        tokio::try_join!(session.prepare(), session.prepare()).unwrap();
         session.upload(std::slice::from_ref(&a)).await.unwrap();
+        session
+            .verify_extents(&std::collections::BTreeMap::from([(a.0.as_str(), 1)]))
+            .await
+            .unwrap();
+        assert!(session
+            .verify_extents(&std::collections::BTreeMap::from([(a.0.as_str(), 2)]))
+            .await
+            .is_err());
         provider.fail_upload.store(3, Ordering::SeqCst);
         assert!(session.upload(&[b.clone(), c.clone()]).await.is_err());
         assert!(db

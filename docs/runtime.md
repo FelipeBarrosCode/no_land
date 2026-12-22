@@ -25,15 +25,25 @@ activation. Running applications retain their old image; the previous image and
 all app registrations, saves and application files are preserved. This updates
 the runtime environment, **not the Noland Connect app or launcher binary**.
 
-Dropping an app or selecting **Run** first inspects its ELF dependency metadata
+Dropping an app, selecting **Run**, launching a shortcut or using MCP first inspects ELF dependency metadata
 without executing `ldd` or app-provided installation scripts. AppImages are
 extracted using the existing unprivileged runtime route before inspecting their
 payload. Missing supported libraries are mapped to a bundled, approved Ubuntu
-package catalog. The launcher shows the package list and requires approval before
-downloading. Installation affects only a new runtime image, not the host libc,
-NVIDIA driver, Sunshine or desktop services. A changed app/dependency plan requires
-fresh approval. Unknown libraries are reported rather than guessed or installed
-from arbitrary URLs; the user may explicitly try launching without installation.
+package catalog. Launch automatically installs supported dependencies and checks
+the result again. Installation affects only a new runtime image, not the host libc,
+NVIDIA driver, Sunshine or desktop services. Unknown libraries are reported but
+do not prevent trying the app, since they may belong to optional plugins. The
+manual `install-prerequisites` command still supports exact-plan approval.
+
+The catalog is generated offline from Ubuntu Noble's signed amd64 Contents
+index by `scripts/runtime/generate-prerequisites.py`. It accepts unambiguous
+versioned libraries in standard paths, with reviewed overrides for additional
+packages. Runtime installation uses Ubuntu's authenticated APT sources.
+
+The runtime also includes Zenity for file and directory selection, and
+`xdg-open` with Thunar for opening folders. These commands run inside the
+app's filesystem view. They are not ELF dependencies, so **Update Runtime**
+also installs them on older cloud PC images. Relaunch the app after updating.
 
 Inspection is bounded and best-effort: dynamically chosen plugins, `dlopen`
 dependencies, custom launch wrappers, unsupported ABI versions and non-Ubuntu
@@ -95,6 +105,15 @@ The runtime provides newer Linux libraries, a read-only base image and separate
 per-app HOME/config/cache/save directories. Each application runs using the real
 desktop UID with an unprivileged Bubblewrap backend. Its parent application
 directory is mounted read-only, while its own app-data remains writable.
+
+Enable **Desktop files** on a registered app to give it read/write access as
+the desktop user on its next launch. The app sees the real home (mapped to
+`/home/desktop` for managed container sessions), including Downloads and Steam,
+and disk directories under `/run/host`. Existing private configuration, cache
+and data remain under `/home/runtime` via XDG paths. Device, process and
+temporary directories remain runtime-managed. The setting is local to this
+PC and off by default. Use `noland-runtime desktop-files --app-id <id> --enabled true`
+or `--enabled false` to change it from the terminal.
 
 **This is not a security sandbox.** Display/X11, audio, network and selected GPU
 devices are shared with the parent desktop. When available, `/dev/input` and

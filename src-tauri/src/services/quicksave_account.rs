@@ -30,7 +30,10 @@ use crate::errors::{AppError, AppResult};
 const ISSUER: &str = "https://quicksave-api-staging.no-land.net/auth";
 const RESOURCE: &str = "https://quicksave-api-staging.no-land.net/api/v1";
 const CLIENT_ID: &str = "quicksave-native-staging";
-const SCOPES: &str = "account:read account:write offline_access";
+const SCOPES: &str =
+    "account:read account:write storage:read storage:write encryption:manage offline_access";
+const READ_SCOPES: &str = "account:read account:write storage:read offline_access";
+const LEGACY_SCOPES: &str = "account:read account:write offline_access";
 const VAULT_SERVICE: &str = "noland-connect.quicksave.staging";
 const INSTALLATION_ID: &str = "installation-id";
 const REFRESH_TOKEN: &str = "refresh-token";
@@ -90,13 +93,16 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn valid(&self, previous_refresh_token: Option<&str>) -> bool {
+    fn has_exact_scopes(&self, expected: &str) -> bool {
         let scopes: Vec<_> = self.scope.split(' ').collect();
+        scopes.len() == expected.split(' ').count()
+            && expected.split(' ').all(|scope| scopes.contains(&scope))
+    }
+
+    fn valid_token_fields(&self, previous_refresh_token: Option<&str>) -> bool {
         let mut jwt_parts = self.access_token.split('.');
         self.token_type == "Bearer"
             && (1..=ACCESS_TTL_LIMIT).contains(&self.expires_in)
-            && scopes.len() == 3
-            && SCOPES.split(' ').all(|scope| scopes.contains(&scope))
             && self.access_token.len() <= 8192 - "Bearer ".len()
             && (0..3).all(|_| {
                 jwt_parts.next().is_some_and(|part| {
@@ -109,6 +115,23 @@ impl Tokens {
             && jwt_parts.next().is_none()
             && valid_refresh_token(&self.refresh_token)
             && previous_refresh_token != Some(self.refresh_token.as_str())
+    }
+
+    fn validate(self, previous_refresh_token: Option<&str>) -> AppResult<Option<Self>> {
+        if self.valid_token_fields(previous_refresh_token) {
+            if self.has_exact_scopes(SCOPES)
+                || (previous_refresh_token.is_some() && self.has_exact_scopes(READ_SCOPES))
+            {
+                return Ok(Some(self));
+            }
+            // Refresh cannot add storage consent to a pre-migration grant.
+            if previous_refresh_token.is_some() && self.has_exact_scopes(LEGACY_SCOPES) {
+                return Ok(None);
+            }
+        }
+        Err(AppError::Api(
+            "Invalid FastStore token exchange response".into(),
+        ))
     }
 }
 
@@ -162,7 +185,9 @@ pub async fn connect(app: &tauri::AppHandle) -> AppResult<AccountView> {
             "authorization code exchange",
         )
         .await?;
-        let tokens = read_tokens(response, None).await?;
+        let tokens = read_tokens(response, None)
+            .await?
+            .ok_or_else(reconnect_error)?;
         // Receipts include the server's token family; a new sign-in uses a new
         // key even when it is for the same installation. Do not replay this POST.
         let response = send(
@@ -250,9 +275,12 @@ pub async fn status() -> AppResult<Option<AccountView>> {
                 Err(reconnect_error())
             };
         }
-        let tokens = read_tokens(response, Some(&refresh_token))
+        let Some(tokens) = read_tokens(response, Some(&refresh_token))
             .await
-            .map_err(|_| reconnect_error())?;
+            .map_err(|_| reconnect_error())?
+        else {
+            return Ok(None);
+        };
         let Some(view) = read_account(&client, &tokens.access_token)
             .await
             .map_err(|_| reconnect_error())?
@@ -276,16 +304,53 @@ pub async fn status() -> AppResult<Option<AccountView>> {
     .await
 }
 
-pub(super) enum TransferTestRequest {
-    Status,
-    Upload { size_bytes: u64, sha256: String },
-    Download,
-}
-
 pub(crate) enum RepositoryRequest {
     Configuration,
-    Credentials { read_only: bool },
+    ReadCredentials,
+    Storage,
+    Envelope,
+    Enroll(String, Vec<u8>),
+    BackupCredentials,
 }
+
+impl RepositoryRequest {
+    fn build(&self, client: &Client, access_token: &str) -> RequestBuilder {
+        match self {
+            Self::Storage => client.get(format!("{RESOURCE}/storage")),
+            Self::Envelope => client.get(format!("{RESOURCE}/storage/encryption/envelope")),
+            Self::Enroll(key, body) => client
+                .put(format!("{RESOURCE}/storage/encryption/envelope"))
+                .header("Idempotency-Key", key)
+                .header("Content-Type", "application/json")
+                .body(body.clone()),
+            Self::BackupCredentials => client.post(format!("{RESOURCE}/storage/credentials")).json(
+                &serde_json::json!({"intent":"backup","requestedOperations":BACKUP_OPERATIONS}),
+            ),
+            Self::Configuration => client.get(format!("{RESOURCE}/storage/config")),
+            Self::ReadCredentials => {
+                client
+                    .post(format!("{RESOURCE}/storage/credentials"))
+                    .json(&serde_json::json!({
+                        "intent": "read",
+                        "requestedOperations": ["get", "head", "list"]
+                    }))
+            }
+        }
+        .bearer_auth(access_token)
+    }
+}
+
+pub(crate) const BACKUP_OPERATIONS: &[&str] = &[
+    "get",
+    "head",
+    "list",
+    "put",
+    "createMultipart",
+    "uploadPart",
+    "completeMultipart",
+    "listParts",
+    "abortMultipart",
+];
 
 /// Native account authorization is never included in the rental's rclone session.
 pub(crate) async fn repository_request(
@@ -303,21 +368,17 @@ pub(crate) async fn repository_request(
                 }
                 if Instant::now() < session.usable_until {
                     let client = native_client()?;
-                    let base = format!("{RESOURCE}/staging/repository");
-                    let builder = match request {
-                        RepositoryRequest::Configuration => client.get(base),
-                        RepositoryRequest::Credentials { read_only } => client
-                            .post(format!("{base}/credentials"))
-                            .json(&serde_json::json!({
-                                "intent": if read_only { "read" } else { "transfer" }
-                            })),
-                    };
                     let response = send(
-                        builder.bearer_auth(&session.access_token),
+                        request.build(&client, &session.access_token),
                         "repository authorization",
                     )
                     .await?;
-                    require_status(&response, &[StatusCode::OK], "repository authorization")?;
+                    let allowed: &[StatusCode] = match request {
+                        RepositoryRequest::Envelope => &[StatusCode::OK, StatusCode::NOT_FOUND],
+                        RepositoryRequest::Enroll(..) => &[StatusCode::CREATED],
+                        _ => &[StatusCode::OK],
+                    };
+                    require_status(&response, allowed, "repository authorization")?;
                     return Ok(response);
                 }
             }
@@ -329,51 +390,6 @@ pub(crate) async fn repository_request(
         }
     }
     Err(reconnect_error())
-}
-
-/// Keep the native bearer on the FastStore control plane and bind the request to
-/// the account that opened the file picker, even if sign-in changed meanwhile.
-pub(super) async fn transfer_test_request(
-    account_id: &str,
-    device_id: &str,
-    request: TransferTestRequest,
-) -> AppResult<Option<Response>> {
-    let base = format!("{RESOURCE}/staging/transfer-test");
-    for restore in [true, false] {
-        let state = SESSION.lock().await;
-        match &*state {
-            SessionState::Disconnected => return Ok(None),
-            SessionState::Connected(session) => {
-                if session.user_id != account_id || session.device_id != device_id {
-                    return Ok(None);
-                }
-                if Instant::now() < session.usable_until {
-                    let client = native_client()?;
-                    let request = match request {
-                        TransferTestRequest::Status => client.get(base),
-                        TransferTestRequest::Upload { size_bytes, sha256 } => {
-                            client.post(format!("{base}/upload")).json(
-                                &serde_json::json!({ "sizeBytes": size_bytes, "sha256": sha256 }),
-                            )
-                        }
-                        TransferTestRequest::Download => client.get(format!("{base}/download")),
-                    };
-                    return send(
-                        request.bearer_auth(&session.access_token),
-                        "file transfer authorization",
-                    )
-                    .await
-                    .map(Some);
-                }
-            }
-            SessionState::RestoreFromVault => {}
-        }
-        drop(state);
-        if restore && status().await?.is_none() {
-            return Ok(None);
-        }
-    }
-    Ok(None)
 }
 
 /// Clear the local grant without revoking the remote device or losing its installation ID.
@@ -524,15 +540,10 @@ struct OAuthError {
 async fn read_tokens(
     response: Response,
     previous_refresh_token: Option<&str>,
-) -> AppResult<Tokens> {
+) -> AppResult<Option<Tokens>> {
     require_status(&response, &[StatusCode::OK], "token exchange")?;
     let tokens: Tokens = read_json(response, "token exchange").await?;
-    if !tokens.valid(previous_refresh_token) {
-        return Err(AppError::Api(
-            "Invalid FastStore token exchange response".into(),
-        ));
-    }
-    Ok(tokens)
+    tokens.validate(previous_refresh_token)
 }
 
 async fn read_account(client: &Client, access_token: &str) -> AppResult<Option<AccountView>> {
@@ -857,19 +868,71 @@ mod tests {
     }
 
     #[test]
-    fn tokens_require_all_and_only_the_requested_scopes_and_a_new_refresh_token() {
-        let mut tokens = Tokens {
+    fn repository_requests_use_authenticated_read_only_storage_endpoints() {
+        let client = native_client().unwrap();
+        let config = RepositoryRequest::Configuration
+            .build(&client, "test")
+            .build()
+            .unwrap();
+        assert_eq!(config.method(), reqwest::Method::GET);
+        assert_eq!(config.url().as_str(), format!("{RESOURCE}/storage/config"));
+        assert_eq!(config.headers()["authorization"], "Bearer test");
+        assert!(config.body().is_none());
+
+        let credentials = RepositoryRequest::ReadCredentials
+            .build(&client, "test")
+            .build()
+            .unwrap();
+        assert_eq!(credentials.method(), reqwest::Method::POST);
+        assert_eq!(
+            credentials.url().as_str(),
+            format!("{RESOURCE}/storage/credentials")
+        );
+        assert_eq!(credentials.headers()["authorization"], "Bearer test");
+        assert_eq!(credentials.headers()["content-type"], "application/json");
+        let body = credentials.body().unwrap().as_bytes().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({
+                "intent": "read", "requestedOperations": ["get", "head", "list"]
+            })
+        );
+    }
+
+    fn tokens(scope: &str) -> Tokens {
+        Tokens {
             access_token: "aaa.bbb.ccc".into(),
             refresh_token: "abcdefghijklmnopqrstuvwxyzABCDEF".into(),
             token_type: "Bearer".into(),
             expires_in: 900,
-            scope: "offline_access account:write account:read".into(),
-        };
-        assert!(tokens.valid(None));
-        assert!(!tokens.valid(Some(&tokens.refresh_token)));
-        tokens.scope = "account:read account:read offline_access".into();
-        assert!(!tokens.valid(None));
-        tokens.scope = format!("{SCOPES} billing:read");
-        assert!(!tokens.valid(None));
+            scope: scope.into(),
+        }
+    }
+
+    #[test]
+    fn tokens_require_exact_scopes_and_rotation() {
+        let reordered = "offline_access storage:read account:write account:read encryption:manage storage:write";
+        assert!(tokens(reordered).validate(None).unwrap().is_some());
+        assert!(tokens(SCOPES).validate(Some(CODE)).unwrap().is_some());
+        let reused = tokens(SCOPES).refresh_token;
+        assert!(tokens(SCOPES).validate(Some(&reused)).is_err());
+        for scope in [
+            "account:read account:read storage:read offline_access",
+            "account:read account:write storage:read",
+            "account:read account:write storage:write offline_access",
+            "account:read account:write storage:read offline_access billing:read",
+        ] {
+            assert!(tokens(scope).validate(None).is_err());
+            assert!(tokens(scope).validate(Some(CODE)).is_err());
+        }
+    }
+
+    #[test]
+    fn only_rotated_legacy_grants_prompt_new_login() {
+        let legacy = "offline_access account:write account:read";
+        assert!(tokens(legacy).validate(Some(CODE)).unwrap().is_none());
+        assert!(tokens(legacy).validate(None).is_err());
+        let reused = tokens(legacy).refresh_token;
+        assert!(tokens(legacy).validate(Some(&reused)).is_err());
     }
 }

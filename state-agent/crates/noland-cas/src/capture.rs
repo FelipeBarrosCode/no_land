@@ -96,8 +96,7 @@ impl ChunkSourceReader {
         hash: &str,
         bytes: &mut Vec<u8>,
     ) -> Result<()> {
-        object_name(hash)?;
-        self.read_into(source, Some(hash), bytes)
+        self.read_into(source, Some(object_name(hash)?), bytes)
     }
 
     fn read_into(
@@ -142,7 +141,7 @@ impl ChunkSourceReader {
         if record_hash.is_some() || expected.is_some() {
             let actual = blake3::hash(bytes);
             if record_hash.is_some_and(|hash| actual.as_bytes() != &hash)
-                || expected.is_some_and(|hash| hash != format!("blake3:{}", actual.to_hex()))
+                || expected.is_some_and(|hex| hex != actual.to_hex().as_str())
             {
                 return Err(invalid("captured chunk hash mismatch"));
             }

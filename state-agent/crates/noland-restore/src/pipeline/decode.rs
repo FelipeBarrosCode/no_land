@@ -18,6 +18,11 @@ pub(super) const INPUT_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub(super) struct DecodeStats {
+    pub ranges: super::ranges::Counters,
+    assembled: AtomicU64,
+    max_assembly_tail_us: AtomicU64,
+    max_stream_us: AtomicU64,
+    delivery: super::bandwidth::Delivery,
     pub jobs: std::sync::OnceLock<std::sync::Weak<super::dispatch::Jobs>>,
     decode_us: AtomicU64,
     dispatch_wait_us: AtomicU64,
@@ -28,6 +33,11 @@ pub(super) struct DecodeStats {
 
 impl DecodeStats {
     pub fn snapshot(&self, io: &mut PipelineIoMetrics) {
+        self.delivery.snapshot(&mut io.transfer);
+        self.ranges.snapshot(io);
+        io.transfer.packs_assembled = self.assembled.load(Ordering::Relaxed);
+        io.transfer.max_assembly_tail_us = self.max_assembly_tail_us.load(Ordering::Relaxed);
+        io.transfer.max_stream_us = self.max_stream_us.load(Ordering::Relaxed);
         io.pack_decode_us = self.decode_us.load(Ordering::Relaxed);
         io.decode_dispatch_wait_us = self.dispatch_wait_us.load(Ordering::Relaxed);
         io.decoder_input_wait_us = self.input_wait_us.load(Ordering::Relaxed);
@@ -35,7 +45,45 @@ impl DecodeStats {
     }
 }
 
+// One completion fence per pack, shared by its ranges, queued records and active
+// writes. No payloads, file handles, waits, or per-pack list survive a write.
+pub(super) struct Fence {
+    remaining: AtomicU64,
+    started: std::sync::atomic::AtomicBool,
+    stats: Arc<DecodeStats>,
+    opened: Instant,
+    decoded: std::sync::OnceLock<Instant>,
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        if let Some(decoded) = self.decoded.get() {
+            self.stats
+                .max_assembly_tail_us
+                .fetch_max(elapsed_us(*decoded), Ordering::Relaxed);
+            self.stats.assembled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Fence {
+    pub fn new(stats: Arc<DecodeStats>, count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            stats,
+            remaining: AtomicU64::new(count as u64),
+            started: Default::default(),
+            opened: Instant::now(),
+            decoded: Default::default(),
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn fixture() -> Arc<Self> {
+        Self::new(Default::default(), 1)
+    }
+}
+
 enum Work {
+    Range([u8; noland_pack::PACK_HEADER_LEN as usize], u64, u64),
     Restart,
     Write(Vec<u8>),
     Finish,
@@ -47,6 +95,7 @@ enum Work {
 // the ordering lock while the state moves through a worker and back. Never
 // occupy a worker while waiting for input or an assembly channel credit.
 struct Stream {
+    fence: Arc<Fence>,
     pending: Option<PackJob>,
     size: u64,
     needs_restart: bool,
@@ -65,6 +114,12 @@ impl Stream {
             return Err(cancelled());
         }
         match work {
+            Work::Range(header, start, end) => {
+                self.decoder
+                    .as_mut()
+                    .ok_or_else(cancelled)?
+                    .begin_range(&header, start, end)?;
+            }
             Work::Restart => {
                 // Transfer the selected index once. A malformed first index
                 // cannot be retried as an empty one after ownership moves.
@@ -87,7 +142,11 @@ impl Stream {
                 }
                 let mut message = None;
                 decoder.push_owned(&bytes[offset..end], &self.master, |entry, plain| {
-                    message = Some(AssemblyMessage::Chunk(entry.chunk_hash.clone(), plain));
+                    message = Some(AssemblyMessage::Chunk(
+                        entry.chunk_hash.clone(),
+                        plain,
+                        Arc::clone(&self.fence),
+                    ));
                     Ok(())
                 })?;
                 let more = (end < bytes.len()).then_some((Work::Write(bytes), end));
@@ -99,6 +158,15 @@ impl Stream {
                 if decoder.received_bytes() < self.size {
                     return Err(StateError::Integrity("streamed pack size mismatch".into()));
                 }
+                self.fence
+                    .stats
+                    .max_stream_us
+                    .fetch_max(elapsed_us(self.fence.opened), Ordering::Relaxed);
+                if self.fence.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
+                    return Ok((None, None));
+                }
+                self.fence.decoded.get_or_init(Instant::now);
+                self.fence.stats.delivery.decoded();
                 return Ok((Some(AssemblyMessage::Flush), None));
             }
             #[cfg(test)]
@@ -114,6 +182,7 @@ pub(super) struct StreamConsumer {
     queue_wait_us: Arc<AtomicU64>,
     stats: Arc<DecodeStats>,
     received: AtomicU64,
+    started: std::sync::atomic::AtomicBool,
 }
 
 impl StreamConsumer {
@@ -124,11 +193,25 @@ impl StreamConsumer {
         queue_wait_us: Arc<AtomicU64>,
         stats: Arc<DecodeStats>,
     ) -> Result<Self> {
+        Self::part(job, master, output, queue_wait_us, Fence::new(stats, 1))
+    }
+    pub fn part(
+        job: PackJob,
+        master: &MasterKey,
+        output: mpsc::Sender<AssemblyMessage>,
+        queue_wait_us: Arc<AtomicU64>,
+        fence: Arc<Fence>,
+    ) -> Result<Self> {
+        let stats = Arc::clone(&fence.stats);
         // Count admitted decoder contexts, including those awaiting input.
         let active = stats.active.fetch_add(1, Ordering::Relaxed) + 1;
+        stats
+            .delivery
+            .start(!fence.started.swap(true, Ordering::Relaxed));
         stats.peak.fetch_max(active, Ordering::Relaxed);
         Ok(Self {
             stream: tokio::sync::Mutex::new(Some(Box::new(Stream {
+                fence,
                 size: job.size,
                 pending: Some(job),
                 needs_restart: false,
@@ -140,6 +223,7 @@ impl StreamConsumer {
             queue_wait_us,
             stats,
             received: AtomicU64::new(0),
+            started: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -212,6 +296,14 @@ impl StreamConsumer {
     pub fn received_bytes(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
     }
+    pub async fn begin_range(
+        &self,
+        header: [u8; noland_pack::PACK_HEADER_LEN as usize],
+        start: u64,
+        end: u64,
+    ) -> Result<()> {
+        self.request(Work::Range(header, start, end)).await
+    }
 }
 
 fn cancelled() -> StateError {
@@ -221,9 +313,13 @@ fn cancelled() -> StateError {
 #[async_trait::async_trait]
 impl DownloadStreamConsumer for StreamConsumer {
     async fn restart(&self) -> Result<()> {
+        if self.started.swap(true, Ordering::Relaxed) {
+            self.stats.delivery.restart();
+        }
         self.request(Work::Restart).await
     }
     async fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.stats.delivery.record(bytes.len());
         for bytes in bytes.chunks(INPUT_BYTES) {
             self.request(Work::Write(bytes.to_vec())).await?;
         }
@@ -236,6 +332,7 @@ impl DownloadStreamConsumer for StreamConsumer {
 
 impl Drop for StreamConsumer {
     fn drop(&mut self) {
+        self.stats.delivery.stop();
         self.stats.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -453,12 +550,12 @@ mod tests {
         consumer.finish().await.unwrap();
         assert!(matches!(
             receiver.recv().await,
-            Some(AssemblyMessage::Chunk(_, _))
+            Some(AssemblyMessage::Chunk(_, _, _))
         ));
         drop(consumer);
         assert!(matches!(
             receiver.recv().await,
-            Some(AssemblyMessage::Chunk(_, _))
+            Some(AssemblyMessage::Chunk(_, _, _))
         ));
         assert!(matches!(
             receiver.recv().await,

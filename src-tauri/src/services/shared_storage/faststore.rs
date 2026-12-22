@@ -1,5 +1,5 @@
 //! FastStore staging is a normal encrypted repository, with native account
-//! authorization and renewable, prefix-scoped R2 credentials on the rental.
+//! authorization and renewable, operation-scoped R2 credentials.
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -15,28 +15,29 @@ use crate::services::quicksave_account::{self, RepositoryRequest};
 use crate::services::remote_exec::RemoteExec;
 
 use super::agent_runtime::call_agent_raw;
-use super::provider_profiles::ensure_repository_key;
+mod setup;
 use super::rclone_adapter::mint_ephemeral_session;
 use super::shared_storage_manager::ActiveSharedStorageProfile;
+pub(crate) use setup::{begin, finish, local_key};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Repository {
     provider: String,
+    #[serde(alias = "bucketName")]
     bucket: String,
-    prefix: String,
+    #[serde(alias = "s3Endpoint")]
     endpoint: String,
     region: String,
-    repository_id: String,
+    bucket_id: String,
     generation: u64,
+    configuration_version: u64,
 }
 
 impl Repository {
-    fn validate(&self, account: &str) -> AppResult<String> {
-        let prefix = format!(
-            "repositories/{}/v1",
-            hex::encode(Sha256::digest(account.as_bytes()))
-        );
+    fn validate(&self) -> AppResult<String> {
+        let id = uuid::Uuid::parse_str(&self.bucket_id)
+            .map_err(|_| AppError::State("Invalid FastStore bucket ID.".into()))?;
         let account_id = self
             .endpoint
             .strip_prefix("https://")
@@ -48,10 +49,11 @@ impl Repository {
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             });
         if self.provider != "cloudflare-r2"
-            || self.bucket != "faststore-staging-transfers"
-            || self.prefix != prefix
-            || self.repository_id != prefix
-            || self.generation != 1
+            || id.is_nil()
+            || id.to_string() != self.bucket_id
+            || self.bucket != format!("qs-staging-{}", id.simple())
+            || self.generation == 0
+            || self.configuration_version == 0
             || self.region != "auto"
             || account_id.is_none()
         {
@@ -68,7 +70,7 @@ impl Repository {
 struct Grant {
     #[serde(flatten)]
     repository: Repository,
-    intent: String,
+    allowed_operations: Vec<String>,
     server_time: String,
     credentials: Credentials,
 }
@@ -80,6 +82,55 @@ struct Credentials {
     secret_access_key: String,
     session_token: String,
     expires_at: String,
+}
+
+async fn grant_for(account: &str, device: &str, backup: bool) -> AppResult<Grant> {
+    let request = if backup {
+        RepositoryRequest::BackupCredentials
+    } else {
+        RepositoryRequest::ReadCredentials
+    };
+    let response = quicksave_account::repository_request(account, device, request).await?;
+    quicksave_account::read_json(response, "repository credentials").await
+}
+
+impl Grant {
+    fn validate(&self, expected: &Repository, now: i64, backup: bool) -> AppResult<i64> {
+        let operations = if backup {
+            quicksave_account::BACKUP_OPERATIONS
+        } else {
+            &["get", "head", "list"]
+        };
+        let invalid = || {
+            AppError::State("FastStore returned invalid or expired repository credentials.".into())
+        };
+        let parse = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map(|v| v.timestamp())
+                .map_err(|_| invalid())
+        };
+        let expires = parse(&self.credentials.expires_at)?;
+        let server = parse(&self.server_time)?;
+        if &self.repository != expected
+            || self.allowed_operations.len() != operations.len()
+            || !operations
+                .iter()
+                .all(|op| self.allowed_operations.iter().any(|value| value == *op))
+            || (server - now).abs() > 60
+            || expires <= now + 60
+            || expires > server + if backup { 300 } else { 900 }
+            || [
+                &self.credentials.access_key_id,
+                &self.credentials.secret_access_key,
+                &self.credentials.session_token,
+            ]
+            .iter()
+            .any(|value| value.is_empty() || value.chars().any(char::is_control))
+        {
+            return Err(invalid());
+        }
+        Ok(expires)
+    }
 }
 
 pub(crate) const fn is_available() -> bool {
@@ -107,11 +158,19 @@ pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
     )
     .await?;
     let repository: Repository = quicksave_account::read_json(response, "repository").await?;
-    let account_id = repository.validate(&account.id)?;
-    let key = ensure_repository_key(context).await?;
+    let account_id = repository.validate()?;
+    let grant = grant_for(&account.id, &account.device_id, false).await?;
+    grant.validate(&repository, chrono::Utc::now().timestamp(), false)?;
+    drop(grant);
     let id = format!(
         "faststore-{}",
-        hex::encode(Sha256::digest(account.id.as_bytes()))
+        hex::encode(Sha256::digest(
+            format!(
+                "{}:{}:{}",
+                account.id, repository.bucket_id, repository.generation
+            )
+            .as_bytes()
+        ))
     );
     let mut profile = ProfileReference {
         id: id.clone(),
@@ -119,7 +178,7 @@ pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
         provider_label: "FastStore".into(),
         provider: Some(StorageProvider::FastStore),
         bucket: Some(repository.bucket),
-        prefix: Some(repository.prefix),
+        prefix: None,
         active: true,
         destination_ready: true,
     };
@@ -127,6 +186,15 @@ pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
         ("account_id".into(), account_id),
         ("faststore_user_id".into(), account.id),
         ("faststore_device_id".into(), account.device_id),
+        ("faststore_bucket_id".into(), repository.bucket_id),
+        (
+            "faststore_generation".into(),
+            repository.generation.to_string(),
+        ),
+        (
+            "faststore_config_version".into(),
+            repository.configuration_version.to_string(),
+        ),
     ]);
     // Only account/repository references are persisted. A grant is minted into
     // memory whenever browsing or starting an operation, never saved to state.
@@ -137,7 +205,7 @@ pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
             session_token: None,
         },
         provider_fields: fields,
-        repository_key_hex: key,
+        repository_key_hex: String::new(),
     };
     context
         .update_state(|state| {
@@ -178,40 +246,33 @@ pub async fn authorize(active: &mut ActiveSharedStorageProfile, read_only: bool)
     };
     let account = field("faststore_user_id")?;
     let device = field("faststore_device_id")?;
-    let response = quicksave_account::repository_request(
-        &account,
-        &device,
-        RepositoryRequest::Credentials { read_only },
-    )
-    .await?;
-    let grant: Grant = quicksave_account::read_json(response, "repository credentials").await?;
-    let account_id = grant.repository.validate(&account)?;
-    let invalid =
-        || AppError::State("FastStore returned invalid or expired repository credentials.".into());
-    let expires = chrono::DateTime::parse_from_rfc3339(&grant.credentials.expires_at)
-        .map_err(|_| invalid())?
-        .timestamp();
-    let server = chrono::DateTime::parse_from_rfc3339(&grant.server_time)
-        .map_err(|_| invalid())?
-        .timestamp();
-    let now = chrono::Utc::now().timestamp();
-    if Some(grant.repository.bucket.as_str()) != active.profile.bucket.as_deref()
-        || Some(grant.repository.prefix.as_str()) != active.profile.prefix.as_deref()
-        || active.provider_fields.get("account_id") != Some(&account_id)
-        || grant.intent != if read_only { "read" } else { "transfer" }
-        || (server - now).abs() > 60
-        || expires <= now + 60
-        || expires > server + 900
-        || [
-            &grant.credentials.access_key_id,
-            &grant.credentials.secret_access_key,
-            &grant.credentials.session_token,
-        ]
-        .iter()
-        .any(|value| value.is_empty() || value.chars().any(char::is_control))
-    {
-        return Err(invalid());
+    if !read_only {
+        setup::verify(active).await?;
     }
+    let reconnect = || AppError::State("Reconnect the FastStore repository in Settings.".into());
+    if active.profile.prefix.is_some() {
+        return Err(reconnect());
+    }
+    let expected = Repository {
+        provider: "cloudflare-r2".into(),
+        region: "auto".into(),
+        endpoint: format!("https://{}.r2.cloudflarestorage.com", field("account_id")?),
+        bucket: active.profile.bucket.clone().ok_or_else(reconnect)?,
+        bucket_id: field("faststore_bucket_id")?,
+        generation: field("faststore_generation")?
+            .parse()
+            .map_err(|_| reconnect())?,
+        configuration_version: field("faststore_config_version")?
+            .parse()
+            .map_err(|_| reconnect())?,
+    };
+    expected.validate()?;
+    let grant = grant_for(&account, &device, !read_only).await?;
+    let expires = grant.validate(&expected, chrono::Utc::now().timestamp(), !read_only)?;
+    active.provider_fields.insert(
+        "faststore_intent".into(),
+        if read_only { "read" } else { "backup" }.into(),
+    );
     active.credentials = StorageCredential::S3 {
         access_key_id: grant.credentials.access_key_id,
         secret_access_key: grant.credentials.secret_access_key,
@@ -241,6 +302,7 @@ pub(super) async fn renew_docker_while_running(
     renew_with(Transport::Docker(agent.clone()), active, session).await
 }
 
+#[derive(Clone)]
 enum Transport {
     Vm(RemoteExec),
     Docker(super::docker_upload::Agent),
@@ -271,14 +333,28 @@ async fn renew_with(
     }
     let mut active = active.clone();
     let operation = session.operation_id.clone();
+    let read_only = active
+        .provider_fields
+        .get("faststore_intent")
+        .map(String::as_str)
+        != Some("backup");
     tokio::spawn(async move {
         let mut observed = false;
         let mut misses = 0;
         // Existing transfers can outlive their UI monitor; stop on actual
         // session disappearance, never on a missing progress response.
         for _ in 0..1440 {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            if authorize(&mut active, false).await.is_err() {
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            if let Ok(health) = transport.call("GetHealth", serde_json::json!({})).await {
+                if health["active_operations"] == 0 {
+                    misses += 1;
+                    if observed || misses >= 3 {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if authorize(&mut active, read_only).await.is_err() {
                 continue;
             }
             let Ok(session) = mint_ephemeral_session(
@@ -304,7 +380,7 @@ async fn renew_with(
                     misses = 0;
                 } else if result["renewed"] == 0 {
                     misses += 1;
-                    if observed || misses >= 10 {
+                    if observed || misses >= 3 {
                         break;
                     }
                 }
@@ -318,34 +394,48 @@ async fn renew_with(
 mod tests {
     use super::*;
 
-    fn repository(account: &str) -> Repository {
-        let prefix = format!(
-            "repositories/{}/v1",
-            hex::encode(Sha256::digest(account.as_bytes()))
-        );
-        Repository {
-            provider: "cloudflare-r2".into(),
-            bucket: "faststore-staging-transfers".into(),
-            repository_id: prefix.clone(),
-            prefix,
-            endpoint: format!("https://{}.r2.cloudflarestorage.com", "a".repeat(32)),
-            region: "auto".into(),
-            generation: 1,
-        }
-    }
-
     #[test]
-    fn repository_binding_rejects_other_accounts_and_endpoint_substitution() {
-        let mut config = repository("account-a");
-        assert!(config.validate("account-a").is_ok());
-        assert!(config.validate("account-b").is_err());
+    fn managed_config_and_grant_bind_the_same_repository() {
+        let id = uuid::Uuid::new_v4();
+        let bucket = format!("qs-staging-{}", id.simple());
+        let endpoint = format!("https://{}.r2.cloudflarestorage.com", "a".repeat(32));
+        let mut config: Repository = serde_json::from_value(serde_json::json!({
+            "provider":"cloudflare-r2","bucketId":id.to_string(),"bucketName":bucket,
+            "s3Endpoint":endpoint,"region":"auto","generation":1,"configurationVersion":2
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        let mut grant: Grant = serde_json::from_value(serde_json::json!({
+            "provider":"cloudflare-r2","bucketId":id.to_string(),"bucket":bucket,"endpoint":endpoint,
+            "region":"auto","generation":1,"configurationVersion":2,"allowedOperations":["get","head","list"],
+            "serverTime":"2026-01-01T00:00:00Z","credentials":{"expiresAt":"2026-01-01T00:15:00Z",
+            "accessKeyId":"test","secretAccessKey":"test","sessionToken":"test"}
+        })).unwrap();
+        let now = 1767225600;
+        assert_eq!(grant.validate(&config, now, false).unwrap(), now + 900);
+        assert!(grant.validate(&config, now + 900, false).is_err());
+        assert!(grant.validate(&config, now, true).is_err());
+        grant.allowed_operations = quicksave_account::BACKUP_OPERATIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        grant.credentials.expires_at = "2026-01-01T00:05:00Z".into();
+        assert_eq!(grant.validate(&config, now, true).unwrap(), now + 300);
+        assert!(grant.validate(&config, now, false).is_err());
+        grant.allowed_operations.push("delete".into());
+        assert!(grant.validate(&config, now, true).is_err());
+        grant.allowed_operations = vec!["get".into(), "head".into(), "list".into()];
+        grant.allowed_operations.push("put".into());
+        assert!(grant.validate(&config, now, false).is_err());
+        grant.allowed_operations.pop();
+        config.generation += 1;
+        assert!(grant.validate(&config, now, false).is_err());
+        config.generation -= 1;
+        config.bucket_id = uuid::Uuid::new_v4().to_string();
+        assert!(config.validate().is_err());
+        assert!(grant.validate(&config, now, false).is_err());
+        config.bucket_id = id.to_string();
         config.endpoint.push_str(".example.invalid");
-        assert!(config.validate("account-a").is_err());
-        config = repository("account-a");
-        config.prefix = config.prefix.replace("/v1", "/v10");
-        assert!(config.validate("account-a").is_err());
-        config = repository("account-a");
-        config.bucket = "another-bucket".into();
-        assert!(config.validate("account-a").is_err());
+        assert!(config.validate().is_err());
     }
 }

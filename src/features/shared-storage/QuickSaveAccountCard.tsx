@@ -109,7 +109,7 @@ export function QuickSaveAccountCard({ onConnected, onCancel }: Props) {
         </Button>
       </div>
       <p className="text-sm text-gray-400">
-        {translateSource("Connect FastStore as a Shared Storage provider for encrypted game uploads, cloud catalogs, and restores directly on your rental.")}
+        {translateSource("Connect your FastStore bucket, then select Enable backups to set up your recovery code.")}
       </p>
       <p role="status" className="text-sm text-gray-200 empty:hidden">{status}</p>
       {account && (
@@ -168,7 +168,7 @@ export function QuickSaveAccountCard({ onConnected, onCancel }: Props) {
             {translateSource("Add provider")}
           </Button>
           {repositoryError && <p role="alert" className="text-sm text-red-300">
-            {translateSource("Could not connect the FastStore repository. Check that staging bundle storage is enabled for this account, then retry.")}
+            {translateSource("Could not verify FastStore read access. Disconnect on this device, sign in again with storage access, then retry.")}
           </p>}
         </div>
       )}

@@ -13,6 +13,7 @@ mod deletion;
 pub(crate) mod docker_upload;
 pub(crate) mod drive_destination;
 pub(crate) mod faststore;
+mod faststore_envelope;
 pub(crate) mod local_catalog;
 pub mod lock_recovery;
 mod operation_monitor;

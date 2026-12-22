@@ -2,11 +2,10 @@
 //! the scope walk; publication uses immutable captures and committed chunks.
 use std::collections::BTreeSet;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -115,10 +114,7 @@ pub(super) fn capture(
         enumeration_ms: 0,
         capture_ms: 0,
     };
-    let hosted = scope.hosted.is_some();
-    if !hosted {
-        snapshot.lease = Some(LocalCas::new(snapshot.root.join("capture"))?.lease()?);
-    }
+    snapshot.lease = Some(LocalCas::new(snapshot.root.join("capture"))?.lease()?);
     let runtime_owner = if scope.legacy_runtime.is_some() {
         let home = open_absolute(&agent.config.home)?.metadata()?;
         Some((home.uid(), home.dev()))
@@ -130,14 +126,13 @@ pub(super) fn capture(
     let progress = CaptureProgress::new(agent, id);
     let (sender, receiver) = mpsc::sync_channel(options.workers * 8);
     let receiver = parking_lot::Mutex::new(receiver);
-    let lease = snapshot.lease.as_ref();
-    let root = snapshot.root.as_path();
+    let lease = snapshot.lease.as_ref().expect("new capture lease");
     std::thread::scope(|threads| {
         let workers = (0..options.workers)
             .map(|_| {
                 threads.spawn(|| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        capture_files(&receiver, &stop, &progress, root, lease, options)
+                        capture_files(&receiver, &stop, &progress, lease, options)
                     }))
                     .unwrap_or_else(|_| Err(StateError::msg("Docker capture worker panicked")))
                     {
@@ -195,9 +190,7 @@ pub(super) fn capture(
         snapshot.files.extend(walker.reused);
         Ok(())
     })?;
-    if let Some(lease) = &snapshot.lease {
-        lease.sync_all()?;
-    }
+    lease.sync_all()?;
     if let Some(tracked) = tracked {
         tracked.finish_watch_installation(agent);
     }
@@ -462,14 +455,12 @@ fn capture_files(
     queue: &parking_lot::Mutex<mpsc::Receiver<FileWork>>,
     stop: &AtomicBool,
     progress: &CaptureProgress<'_>,
-    root: &Path,
-    lease: Option<&CasLease>,
+    lease: &CasLease,
     options: CaptureOptions<'_>,
 ) -> Result<WorkerCapture> {
     let mut files = Vec::new();
     let mut retained = BTreeMap::new();
     let mut chunker = ChunkFileReader::default();
-    let mut buffer = Vec::new();
     loop {
         let work = queue.lock().recv();
         let Ok(FileWork {
@@ -495,7 +486,7 @@ fn capture_files(
         if !unchanged(&metadata, &file.metadata()?) {
             return Err(file_changed(&path));
         }
-        let content = if let Some(lease) = lease {
+        let content = {
             let mut bytes = 0;
             let mut header = None;
             let summary = chunker.chunk_open_file(&mut file, |chunk, payload| {
@@ -524,36 +515,6 @@ fn capture_files(
                 return Err(file_changed(&path));
             }
             CapturedContent::Chunked { summary, header }
-        } else {
-            // Hosted validation still consumes its private staged files. The
-            // disposable snapshot isn't referenced by any durable retry record.
-            let staged = root.join(Uuid::new_v4().to_string());
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&staged)?;
-            buffer.resize(1024 * 1024, 0);
-            let mut bytes = 0;
-            loop {
-                check()?;
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                bytes += count as u64;
-                if bytes > metadata.len() {
-                    return Err(file_changed(&path));
-                }
-                output.write_all(&buffer[..count])?;
-                progress.read.fetch_add(count as u64, Ordering::Relaxed);
-                progress.retained.fetch_add(count as u64, Ordering::Relaxed);
-                progress.publish(false);
-            }
-            if bytes != metadata.len() {
-                return Err(file_changed(&path));
-            }
-            CapturedContent::Staged(staged)
         };
         if !unchanged(&metadata, &file.metadata()?) {
             return Err(file_changed(&path));

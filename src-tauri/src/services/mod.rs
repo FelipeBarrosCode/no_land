@@ -15,7 +15,6 @@ pub(crate) mod docker_provisioning;
 pub(crate) mod docker_storage_scope;
 pub mod docker_stream_transport;
 pub(crate) mod docker_test_rental;
-pub mod faststore_transfer;
 pub mod feedback;
 pub mod health_check;
 pub mod instance_lifecycle;

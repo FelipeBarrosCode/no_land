@@ -696,6 +696,9 @@ fn prepare_with_library(
     if agent.config.docker_session.is_some() {
         return crate::docker_upload::restore_roots(agent, bundle);
     }
+    if let Some(id) = bundle.app.app_id.as_str().strip_prefix("quicksave.manual.") {
+        return manual_restore_roots(bundle, &agent.config.home, id);
+    }
     let mut roots = agent.roots.lock().clone();
     let mut knowledge = PathKnowledge::default();
     let selected = choice
@@ -870,6 +873,155 @@ fn prepare_with_library(
     }
     reconcile_portable_roots(bundle, &mut roots, ambiguous)?;
 
+    Ok(roots)
+}
+
+// Manual selections have no Steam identity or portable runtime anchor. Never
+// interpret a source drive, display name or path hint as a local destination.
+fn manual_restore_roots(bundle: &BundleManifest, home: &Path, id: &str) -> Result<LogicalRootMap> {
+    let invalid = || StateError::Integrity("Invalid QuickSave manual root layout".into());
+    let frame = &bundle.environment["quicksave_native_root_layouts"];
+    let native = &bundle.environment["quicksave_native"];
+    let uuid = |s: &str| uuid::Uuid::parse_str(s).is_ok_and(|v| v.to_string() == s);
+    let digest = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    if !(uuid(id) || digest(id)) {
+        return Err(invalid());
+    }
+    // No Land re-captures imported selections relative to Downloads. Only
+    // accept the namespace produced below, never an arbitrary Downloads path
+    // or a fallback for a damaged native frame.
+    if bundle
+        .environment
+        .get("quicksave_native_root_layouts")
+        .is_none()
+        && bundle.environment.get("quicksave_native").is_none()
+    {
+        let prefix = format!("QuickSave/{id}/");
+        let paths = bundle
+            .files
+            .iter()
+            .map(|f| (&f.logical_root, &f.relative_path))
+            .chain(
+                bundle
+                    .tombstones
+                    .iter()
+                    .map(|t| (&t.logical_root, &t.relative_path)),
+            );
+        if bundle.files.is_empty() && bundle.tombstones.is_empty() {
+            return Err(invalid());
+        }
+        for (token, relative) in paths {
+            let (root, tail) = relative
+                .strip_prefix(&prefix)
+                .and_then(|s| s.split_once('/'))
+                .ok_or_else(invalid)?;
+            if token != "$DOWNLOADS"
+                || !(uuid(root) || digest(root))
+                || tail.contains(['\\', '\0'])
+                || tail.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(invalid());
+            }
+        }
+        return Ok(LogicalRootMap {
+            downloads: Some(home.join("Downloads")),
+            ..Default::default()
+        });
+    }
+    if frame["version"] != 1
+        || frame["app_id"] != bundle.app.app_id.as_str()
+        || !matches!(
+            frame["platform"].as_str(),
+            Some("windows" | "linux" | "macos")
+        )
+        || frame["platform"] != native["platform"]
+        || frame["software_instance_id"] != native["software_instance_id"]
+        || frame["software_instance_id"]
+            .as_str()
+            .is_none_or(|s| s.is_empty() || s.len() > 256)
+    {
+        return Err(invalid());
+    }
+    let layouts = frame["roots"]
+        .as_array()
+        .filter(|v| (1..=64).contains(&v.len()))
+        .ok_or_else(invalid)?;
+    let base = home.join("Downloads/QuickSave").join(id);
+    let mut roots = LogicalRootMap::default();
+    let mut files = std::collections::BTreeMap::new();
+    for layout in layouts {
+        let root_id = layout["root_id"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 256
+                    && !s.contains(['/', '\\'])
+                    && !s.chars().any(char::is_control)
+            })
+            .ok_or_else(invalid)?;
+        let key = paths::native_key(bundle.app.app_id.as_str(), root_id);
+        let token = layout["logical_root"].as_str().ok_or_else(invalid)?;
+        if token.strip_prefix("$NOLAND_CUSTOM_ROOT:") != Some(key.as_str()) {
+            return Err(invalid());
+        }
+        let leaf = layout["leaf_name"].as_str().ok_or_else(invalid)?;
+        if matches!(leaf, "" | "." | "..")
+            || leaf.len() > 255
+            || leaf.contains(['/', '\\', ':'])
+            || leaf.chars().any(char::is_control)
+        {
+            return Err(StateError::UnsafePath("Unsafe QuickSave basename".into()));
+        }
+        // Separate equal basenames from different drives and keep the binding
+        // stable across retries, partial selections and deletion-only manifests.
+        let parent = base.join(if uuid(root_id) {
+            root_id.to_owned()
+        } else {
+            blake3::hash(root_id.as_bytes()).to_hex().to_string()
+        });
+        let target = match layout["source_kind"].as_str() {
+            Some("directory") => parent.join(leaf),
+            Some("file") => {
+                // The file's relative path already contains the basename.
+                files.insert(token, leaf);
+                parent
+            }
+            _ => return Err(invalid()),
+        };
+        if roots.custom_roots.insert(key, target).is_some() {
+            return Err(invalid());
+        }
+    }
+    let validate = |token: &str, relative: &str, regular: bool| -> Result<()> {
+        if token
+            .strip_prefix("$NOLAND_CUSTOM_ROOT:")
+            .is_none_or(|key| !roots.custom_roots.contains_key(key))
+            || files
+                .get(token)
+                .is_some_and(|leaf| !regular || *leaf != relative)
+            || relative.contains('\\')
+            || relative
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    for file in &bundle.files {
+        validate(
+            &file.logical_root,
+            &file.relative_path,
+            file.file_type == "file" && file.symlink_target.is_none(),
+        )?;
+    }
+    for deletion in &bundle.tombstones {
+        validate(&deletion.logical_root, &deletion.relative_path, true)?;
+    }
     Ok(roots)
 }
 
@@ -1174,6 +1326,200 @@ mod tests {
         agent.roots.lock().steam_libraries.remove("1");
         assert!(super::prepare_with_library(&agent, &bundle, Some(&choice)).is_err());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn quicksave_manual_folders_and_files_restore_to_distinct_local_roots() {
+        use noland_restore::{restore_pipelined, PipelineOptions, RestorePlan};
+        use noland_state_core::{
+            ChunkRef, ManifestFile, ManifestTombstone, PersistenceClass, SemanticRole,
+        };
+        use noland_storage::{commit_bundle_with_index, LocalStorage};
+        use std::fs;
+        let root = crate::index_test_support::root("manual-import");
+        let agent = StateAgent::boot(AgentConfig::isolated(root.clone())).unwrap();
+        let id = Uuid::new_v4();
+        let app = format!("quicksave.manual.{id}");
+        let mut manifest = steam_bundle("Ignored");
+        let identity = AppIdentity::new(AppId::from(app.clone()), "Manual");
+        manifest.app = ManifestApp::from(&identity);
+        agent.db.upsert_app(&identity).unwrap();
+        let staging = root.join("restore");
+        for child in ["packs", "materialized/.chunks", "pre_restore"] {
+            fs::create_dir_all(staging.join(child)).unwrap();
+        }
+        let base = agent
+            .config
+            .home
+            .join("Downloads/QuickSave")
+            .join(id.to_string());
+        let mut expected = Vec::new();
+        let mut layouts = Vec::new();
+        for (kind, leaf, relative, payload) in [
+            ("directory", "Saves", "profile/slot.dat", "first"),
+            ("directory", "Saves", "profile/slot.dat", "second"),
+            // Windows file selections also arrive as parent-directory roots.
+            ("directory", "Documents", "notes.txt", "selected"),
+            ("file", "notes.txt", "notes.txt", "single"),
+        ] {
+            let rid = Uuid::new_v4().to_string();
+            let token = format!(
+                "$NOLAND_CUSTOM_ROOT:{}",
+                super::paths::native_key(&app, &rid)
+            );
+            layouts.push(serde_json::json!({"root_id":rid,"logical_root":token,
+                "role":"manual","source_kind":kind,"leaf_name":leaf}));
+            let hash = noland_cas::blake3_hex(payload.as_bytes());
+            let size = payload.len() as u64;
+            manifest.files.push(ManifestFile {
+                logical_root: token,
+                relative_path: relative.into(),
+                source_path_hint: Some("C:\\Users\\someone\\elsewhere".into()),
+                file_type: "file".into(),
+                size,
+                file_hash: hash.clone(),
+                chunks: vec![ChunkRef { hash, size }],
+                mode: None,
+                mtime_ns: None,
+                uid: None,
+                gid: None,
+                symlink_target: None,
+                persistence_class: PersistenceClass::PersistentState,
+                semantic_role: SemanticRole::UserState,
+                association_confidence: 1.0,
+                shared_app_ids: vec![],
+            });
+            let parent = base.join(rid);
+            expected.push((
+                if kind == "directory" {
+                    parent.join(leaf)
+                } else {
+                    parent
+                }
+                .join(relative),
+                payload,
+            ));
+        }
+        manifest.environment = serde_json::json!({
+            "quicksave_native":{"platform":"windows","software_instance_id":"selected"},
+            "quicksave_native_root_layouts":{"version":1,"platform":"windows","app_id":app,
+                "software_instance_id":"selected","roots":layouts}
+        });
+        let roots = prepare_restore_roots(&agent, &manifest).unwrap();
+        assert!(!base.exists());
+        assert!(agent.roots.lock().custom_roots.is_empty());
+        let reject = |bad: &BundleManifest| assert!(prepare_restore_roots(&agent, bad).is_err());
+        // Re-capturing the restored files loses the native layout frame but
+        // preserves each destination, even when two folders have equal names.
+        let mut recaptured = manifest.clone();
+        recaptured.environment = serde_json::json!({"capture_scope_version":1});
+        let downloads = agent.config.home.join("Downloads");
+        for (file, (path, _)) in recaptured.files.iter_mut().zip(&expected) {
+            file.logical_root = "$DOWNLOADS".into();
+            file.relative_path = path
+                .strip_prefix(&downloads)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .into();
+        }
+        let local = prepare_restore_roots(&agent, &recaptured).unwrap();
+        for (file, (path, _)) in recaptured.files.iter().zip(&expected) {
+            let root = local.resolve(&file.logical_root_parsed().unwrap()).unwrap();
+            assert_eq!(root.join(&file.relative_path), *path);
+        }
+        for relative in [
+            format!("QuickSave/{}/other/file", Uuid::new_v4()),
+            format!("QuickSave/{id}/other/file"),
+            format!("QuickSave/{id}/{id}/../../escape"),
+            format!("QuickSave/{id}/{id}/folder\\..\\escape"),
+        ] {
+            let mut bad = recaptured.clone();
+            bad.tombstones.push(ManifestTombstone {
+                logical_root: "$DOWNLOADS".into(),
+                relative_path: relative,
+                reason: "deleted".into(),
+            });
+            reject(&bad);
+        }
+        let mut bad = recaptured.clone();
+        bad.files[0].logical_root = "$HOME".into();
+        reject(&bad);
+        recaptured.environment["quicksave_native_root_layouts"] = serde_json::Value::Null;
+        reject(&recaptured);
+        let mut bad = manifest.clone();
+        bad.files[3].relative_path = "another.txt".into();
+        reject(&bad);
+        let mut bad = manifest.clone();
+        bad.tombstones.push(ManifestTombstone {
+            logical_root: bad.files[3].logical_root.clone(),
+            relative_path: "another.txt".into(),
+            reason: "deleted".into(),
+        });
+        reject(&bad);
+        for (field, value) in [
+            ("leaf_name", "../escape"),
+            ("leaf_name", "C:\\outside"),
+            ("logical_root", "$HOME"),
+            ("root_id", "foreign"),
+        ] {
+            let mut bad = manifest.clone();
+            bad.environment["quicksave_native_root_layouts"]["roots"][0][field] = value.into();
+            reject(&bad);
+        }
+        let storage = LocalStorage::new(root.join("cloud"));
+        let master = noland_crypto::MasterKey::generate();
+        let packs = noland_pack::pack_chunks(
+            &root.join("packs"),
+            &master,
+            expected
+                .iter()
+                .map(|(_, s)| (noland_cas::blake3_hex(s.as_bytes()), s.as_bytes().to_vec())),
+            |_| false,
+        )
+        .unwrap();
+        let index = packs
+            .iter()
+            .flat_map(|p| p.entries.clone())
+            .collect::<Vec<_>>();
+        let paths = packs
+            .iter()
+            .map(|p| (p.pack_id.clone(), p.path.clone()))
+            .collect::<Vec<_>>();
+        commit_bundle_with_index(
+            &storage,
+            &master,
+            &manifest,
+            &paths,
+            Some(&serde_json::to_vec(&index).unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
+        let plan = RestorePlan {
+            restore_id: Uuid::new_v4(),
+            staging,
+            pack_cache: root.join("cache"),
+            manifest,
+            mode: RestoreMode::CompleteApplication,
+        };
+        restore_pipelined(
+            &storage,
+            &master,
+            &plan.into_shared(),
+            &index,
+            &roots,
+            Some(&agent.db),
+            None,
+            PipelineOptions::default(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        for (path, payload) in expected {
+            assert_eq!(fs::read_to_string(path).unwrap(), payload);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

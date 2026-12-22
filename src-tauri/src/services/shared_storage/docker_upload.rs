@@ -422,7 +422,7 @@ pub(crate) async fn upload(
         if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
             return Err(AppError::Cancelled);
         }
-        let active = SharedStorageManager::resolve_active_profile(context).await?;
+        let active = SharedStorageManager::resolve_for_transfer(context, None, true).await?;
         active.require_destination_ready()?;
         let session = mint_ephemeral_session(
             &active.profile.provider,

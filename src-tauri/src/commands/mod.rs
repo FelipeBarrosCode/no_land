@@ -21,8 +21,9 @@ pub use self::launch_library::{
     launch_instance_software, update_igdb_credentials,
 };
 pub use self::shared_storage::{
-    begin_oauth_authorization, cancel_oauth_authorization, check_shared_storage_bucket_access,
-    complete_oauth_authorization, connect_faststore_repository, disconnect_shared_storage_profile,
+    begin_faststore_backup_setup, begin_oauth_authorization, cancel_oauth_authorization,
+    check_shared_storage_bucket_access, complete_oauth_authorization, connect_faststore_repository,
+    disconnect_shared_storage_profile, faststore_key_installed, finish_faststore_backup_setup,
     get_shared_storage_profiles, list_storage_providers, quicksave_staging_connect,
     quicksave_staging_disconnect, quicksave_staging_status, save_static_provider_credentials,
     set_active_shared_storage_profile, test_shared_storage_connection,

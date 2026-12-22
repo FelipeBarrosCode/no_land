@@ -31,11 +31,18 @@ pub struct Status {
     pub compatibility: String,
     pub progress: Option<Progress>,
     pub apps: Vec<App>,
+    pub desktop_files: Vec<String>,
     pub checks: Vec<Check>,
 }
 
 pub fn status(store: &Store) -> Result<Status> {
     let activation = store.activation()?;
+    let apps = store.apps()?;
+    let desktop_files = apps
+        .iter()
+        .filter(|app| desktop_access(store, &app.id))
+        .map(|app| app.id.clone())
+        .collect();
     Ok(Status {
         installed: activation.current.is_some(),
         profile: PROFILE.into(),
@@ -47,9 +54,70 @@ pub fn status(store: &Store) -> Result<Status> {
         } else {
             None
         },
-        apps: store.apps()?,
+        apps,
+        desktop_files,
         checks: Vec::new(),
     })
+}
+
+// Local permission, deliberately outside the portable registration/app-data.
+fn desktop_access(store: &Store, id: &str) -> bool {
+    crate::valid_id(id)
+        && read_json::<bool>(&store.state.join(format!("desktop-files-{id}.json"))).unwrap_or(false)
+}
+
+pub fn set_desktop_files(store: &Store, id: &str, enabled: bool) -> Result<bool> {
+    store.app(id)?;
+    atomic_json(
+        &store.state.join(format!("desktop-files-{id}.json")),
+        &enabled,
+    )?;
+    Ok(enabled)
+}
+
+struct DesktopFiles {
+    home: String,
+    mounts: Vec<(PathBuf, PathBuf)>,
+}
+
+impl DesktopFiles {
+    fn new(home: &Path) -> Result<Self> {
+        anyhow::ensure!(
+            home.is_absolute() && home.is_dir() && home.parent().is_some(),
+            "Invalid desktop home"
+        );
+        let guest =
+            if home.parent() == Some(Path::new("/home")) && home != Path::new("/home/runtime") {
+                home.to_str().context("Invalid desktop home")?
+            } else {
+                "/home/desktop"
+            };
+        anyhow::ensure!(!guest.contains([':', '\n', '\r']), "Invalid desktop home");
+        let mut mounts = vec![(home.to_owned(), PathBuf::from(guest))];
+        // Keep the guest OS, device and process namespaces. Expose the desktop's
+        // disk directories under /run/host, and common library mounts in place.
+        for item in fs::read_dir("/")? {
+            let item = item?;
+            let path = item.path();
+            if !item.file_type()?.is_dir()
+                || fs::read_dir(&path).is_err()
+                || matches!(
+                    path.to_str(),
+                    Some("/proc" | "/sys" | "/dev" | "/run" | "/tmp")
+                )
+            {
+                continue;
+            }
+            mounts.push((path.clone(), Path::new("/run/host").join(item.file_name())));
+            if matches!(path.to_str(), Some("/mnt" | "/media" | "/srv")) {
+                mounts.push((path.clone(), path));
+            }
+        }
+        Ok(Self {
+            home: guest.into(),
+            mounts,
+        })
+    }
 }
 
 pub fn register(store: &Store, file: &Path) -> Result<App> {
@@ -325,7 +393,7 @@ fn bwrap(
         data,
         app_directory,
         AppView::ReadOnly,
-        false,
+        None,
     )
 }
 
@@ -343,7 +411,7 @@ fn bwrap_with_view(
     data: &Path,
     app_directory: &Path,
     view: AppView<'_>,
-    gamepad: bool,
+    launch_id: Option<&str>,
 ) -> Result<Command> {
     let root = store.root()?;
     artifact::validate_root(&root)?;
@@ -353,6 +421,13 @@ fn bwrap_with_view(
         "Existing No Land X11 socket is missing"
     );
     let d = &session.descriptor;
+    let desktop = launch_id
+        .filter(|id| desktop_access(store, id))
+        .map(|_| DesktopFiles::new(&d.home))
+        .transpose()?;
+    let guest_home = desktop
+        .as_ref()
+        .map_or("/home/runtime", |files| files.home.as_str());
     let run = session.dir.join("run");
     private_dir(&run)?;
     // getpwuid/getgrgid inside the userspace must describe the real desktop UID,
@@ -370,7 +445,7 @@ fn bwrap_with_view(
     fs::write(
         session.dir.join("passwd"),
         format!(
-            "{passwd}\n{}:x:{}:{}:No Land:/home/runtime:/bin/sh\n",
+            "{passwd}\n{}:x:{}:{}:No Land:{guest_home}:/bin/sh\n",
             d.user, d.uid, d.gid
         ),
     )?;
@@ -388,7 +463,16 @@ fn bwrap_with_view(
         format!("{group}\n{}:x:{}:\n", d.user, d.gid),
     )?;
     if session.engine == noland_runtime_contracts::session::ExecutionEngine::Proot {
-        return proot_command(&root, session, gpu, data, app_directory, view, gamepad);
+        return proot_command(
+            &root,
+            session,
+            gpu,
+            data,
+            app_directory,
+            view,
+            launch_id.is_some(),
+            desktop.as_ref(),
+        );
     }
     let mut c = clean_command("timeout");
     // Caller adjusts the timeout for supervised application launches.
@@ -435,6 +519,12 @@ fn bwrap_with_view(
     .arg(session.dir.join("group"))
     .arg("/etc/group")
     .args(["--bind", "/dev/shm", "/dev/shm"]);
+    if let Some(files) = &desktop {
+        c.args(["--tmpfs", "/home", "--dir", "/run/host"]);
+        for (source, destination) in &files.mounts {
+            c.arg("--bind").arg(source).arg(destination);
+        }
+    }
     bind_application_paths(&mut c, data, app_directory, view);
     c.arg("--ro-bind")
         .arg(&gpu.directory)
@@ -467,7 +557,7 @@ fn bwrap_with_view(
         "/usr/local/bin:/usr/bin:/bin",
         "--setenv",
         "HOME",
-        "/home/runtime",
+        guest_home,
         "--setenv",
         "USER",
         &d.user,
@@ -523,6 +613,7 @@ fn proot_command(
     app_directory: &Path,
     view: AppView<'_>,
     gamepad: bool,
+    desktop: Option<&DesktopFiles>,
 ) -> Result<Command> {
     let d = &session.descriptor;
     let mut spec = crate::launch_spec::LaunchSpec {
@@ -548,6 +639,11 @@ fn proot_command(
     spec.bind(session.dir.join("group"), "/etc/group", true);
     spec.bind("/dev/shm", "/dev/shm", false);
     spec.bind(data, "/home/runtime", false);
+    if let Some(files) = desktop {
+        for (source, destination) in &files.mounts {
+            spec.bind(source, destination, false);
+        }
+    }
     if let AppView::Selected(app, view) = view {
         crate::portable::bind_spec(&mut spec, app, view, data)?;
     } else {
@@ -579,7 +675,10 @@ fn proot_command(
     }
     for (key, value) in [
         ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        ("HOME", "/home/runtime"),
+        (
+            "HOME",
+            desktop.map_or("/home/runtime", |files| files.home.as_str()),
+        ),
         ("USER", &d.user),
         ("LOGNAME", &d.user),
         ("LANG", "C.UTF-8"),
@@ -707,7 +806,7 @@ mod bwrap_layout_tests {
         };
         for policy in [AppView::Writable, AppView::Selected(&app, &view)] {
             let command =
-                proot_command(&root, &session, &gpu, &data, &view, policy, false).unwrap();
+                proot_command(&root, &session, &gpu, &data, &view, policy, false, None).unwrap();
             let args: Vec<_> = command
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -716,12 +815,34 @@ mod bwrap_layout_tests {
             assert_eq!(args.iter().filter(|arg| arg.ends_with(":/app")).count(), 1);
             assert!(args.contains(&format!("{}:/app", view.display())));
             assert!(args.contains(&"DISPLAY=:42".into()));
+            assert!(args.contains(&"HOME=/home/runtime".into()));
+            assert!(!args.iter().any(|a| a.contains("/run/host/")));
             assert!(args.contains(&"/tmp/.X11-unix/X42:/tmp/.X11-unix/X42".into()));
             assert!(args.contains(&"/dev/nvidia0:/dev/nvidia0".into()));
             assert!(args.contains(&"LD_LIBRARY_PATH=/opt/noland-driver".into()));
             assert!(!command.get_envs().any(|(key, _)| key == "LD_LIBRARY_PATH"));
             assert!(args.ends_with(&["/usr/bin/dbus-run-session".into(), "--".into()]));
         }
+        let desktop = DesktopFiles::new(&session.descriptor.home).unwrap();
+        let command = proot_command(
+            &root,
+            &session,
+            &gpu,
+            &data,
+            &view,
+            AppView::Writable,
+            false,
+            Some(&desktop),
+        )
+        .unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"HOME=/home/desktop".into()));
+        assert!(args.contains(&format!("{}:/home/desktop", data.display())));
+        assert!(args.contains(&"XDG_DATA_HOME=/home/runtime/.local/share".into()));
+        assert!(!args.iter().any(|a| a.starts_with("/proc:/run/host")));
     }
 
     #[test]
@@ -996,6 +1117,7 @@ pub fn doctor(store: &Store) -> Result<Status> {
 pub fn launch(store: &Store, id: &str) -> Result<serde_json::Value> {
     let app = store.app(id)?;
     crate::storage::launch_binding(store, &app)?;
+    let unresolved = crate::maintenance::prepare_launch(store, id)?;
     let report = doctor(store)?;
     let failures = report
         .checks
@@ -1036,7 +1158,7 @@ pub fn launch(store: &Store, id: &str) -> Result<serde_json::Value> {
     let child = worker.spawn()?;
     let identity = process_start_identity(child.id());
     Ok(
-        serde_json::json!({"pid":child.id(), "startIdentity":identity, "appId":app.id, "log":log_path, "status":"requested"}),
+        serde_json::json!({"pid":child.id(), "startIdentity":identity, "appId":app.id, "log":log_path, "status":"requested", "missingLibraries":unresolved}),
     )
 }
 
@@ -1089,7 +1211,7 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
     } else {
         AppView::ReadOnly
     };
-    let c = bwrap_with_view(store, &session, &gpu, &data, &app_directory, view, true)?;
+    let c = bwrap_with_view(store, &session, &gpu, &data, &app_directory, view, Some(id))?;
     let mut args = c.get_args().map(|s| s.to_os_string()).collect::<Vec<_>>();
     let backend = if session.engine == noland_runtime_contracts::session::ExecutionEngine::Proot {
         crate::launch_spec::PROOT
@@ -1137,7 +1259,21 @@ pub fn supervise(store: &Store, id: &str) -> Result<()> {
         c.get_envs()
             .filter_map(|(key, value)| value.map(|value| (key, value))),
     );
-    command.args(args).arg(executable);
+    command.args(args);
+    // Direct ELF AppImages lack an AppRun script to set up bundled dependencies.
+    // Scope the search path to the payload, not the host, probes or D-Bus.
+    if app.appimage
+        && crate::workspace::resolve_entry(&app_directory, Path::new("AppRun"))
+            .ok()
+            .and_then(|path| fs::File::open(path).ok())
+            .is_some_and(|mut file| {
+                let mut magic = [0; 4];
+                file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+            })
+    {
+        command.args(["/usr/bin/env","LD_LIBRARY_PATH=/opt/noland-driver:/app/usr/lib/x86_64-linux-gnu:/app/usr/lib:/app/lib:/app/lib64","WEBKIT_DISABLE_DMABUF_RENDERER=1"]);
+    }
+    command.arg(executable);
     if let Some(binding) = &binding {
         command.args(&binding.portable.arguments);
     }

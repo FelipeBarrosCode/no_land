@@ -132,12 +132,16 @@ fn read_registration(path: &Path) -> Result<Registration> {
     }
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;
+    parse_registration(&bytes)
+}
+
+fn parse_registration(bytes: &[u8]) -> Result<Registration> {
     if bytes.len() > 4096 {
         return Err(StateError::Invalid(
             "Hosted title registration is too large".into(),
         ));
     }
-    let registration: Registration = serde_json::from_slice(&bytes)?;
+    let registration: Registration = serde_json::from_slice(bytes)?;
     if !valid_build(&registration.build)
         || registration.name.trim().is_empty()
         || registration.name.len() > 256
@@ -212,9 +216,15 @@ impl Title {
         let mut file = filesystem::open_absolute(path)?;
         let metadata = file.metadata()?;
         let mut header = [0; 20];
-        if !metadata.is_file()
-            || metadata.len() > MAX_RUNNER_BYTES
-            || file.read_exact(&mut header).is_err()
+        if !metadata.is_file() || file.read_exact(&mut header).is_err() {
+            return self.validate_runner_header(metadata.len(), &[]);
+        }
+        self.validate_runner_header(metadata.len(), &header)
+    }
+
+    pub(crate) fn validate_runner_header(&self, size: u64, header: &[u8]) -> Result<()> {
+        if size > MAX_RUNNER_BYTES
+            || header.len() < 20
             || header[..6] != *b"\x7fELF\x02\x01"
             || header[8..11] != *b"AI\x02"
             || elf_machine() != Some(u16::from_le_bytes([header[18], header[19]]))
@@ -229,8 +239,14 @@ impl Title {
     pub(crate) fn validate_disc(&self, path: &Path) -> Result<()> {
         let mut file = filesystem::open_absolute(path)?;
         let mut header = [0; 28];
-        if !file.metadata()?.is_file()
-            || file.read_exact(&mut header).is_err()
+        if !file.metadata()?.is_file() || file.read_exact(&mut header).is_err() {
+            return self.validate_disc_header(&[]);
+        }
+        self.validate_disc_header(&header)
+    }
+
+    pub(crate) fn validate_disc_header(&self, header: &[u8]) -> Result<()> {
+        if header.len() < 28
             || &header[..6] != self.id.as_bytes()
             || header[24..28] != [0x5d, 0x1c, 0x9e, 0xa3]
         {
@@ -241,8 +257,8 @@ impl Title {
         Ok(())
     }
 
-    pub(crate) fn validate_staged_registration(&self, path: &Path) -> Result<()> {
-        if read_registration(path)? != self.registration {
+    pub(crate) fn validate_captured_registration(&self, bytes: &[u8]) -> Result<()> {
+        if parse_registration(bytes)? != self.registration {
             return Err(StateError::Conflict(
                 "Hosted registration changed during capture".into(),
             ));

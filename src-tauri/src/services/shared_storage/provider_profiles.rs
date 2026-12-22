@@ -220,6 +220,9 @@ pub(crate) fn repository_key_from_state(
     state: &PersistedAppState,
     profile_id: &str,
 ) -> AppResult<[u8; 32]> {
+    if profile_id.starts_with("faststore-") {
+        return super::faststore::local_key(profile_id);
+    }
     let credentials = &state.shared_storage_credentials;
     // A transferred profile is bound only to its protected per-profile key.
     // Existing native/legacy profiles retain their app-wide key precedence.
@@ -274,7 +277,9 @@ pub(crate) async fn ensure_repository_key(context: &AppContext) -> AppResult<Str
             .shared_storage_credentials
             .profiles
             .iter()
-            .filter(|(id, _)| !super::connection_token::is_portable_id(id))
+            .filter(|(id, _)| {
+                !super::connection_token::is_portable_id(id) && !id.starts_with("faststore-")
+            })
             .find_map(|(_, stored)| {
                 (!stored.repository_key_hex.is_empty()).then(|| stored.repository_key_hex.clone())
             })

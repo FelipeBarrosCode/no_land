@@ -15,8 +15,26 @@ SPEC.loader.exec_module(installer)
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_session_renewal_requires_pinned_agent_identity(self):
+        spec = importlib.util.spec_from_file_location(
+            "bridge", Path(__file__).with_name("call-container-storage.py"))
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        request = {"id": "test", "method": "RenewStorageSession", "params": {"session": {}}}
+
+        def call(message):
+            if message["method"] == "GetHealth":
+                return {"result": self.health()}
+            self.assertEqual(message, request)
+            return {"result": {"state": "active"}}
+
+        for invalid in ("", "different"):
+            with self.assertRaises(RuntimeError):
+                bridge.dispatch(call, request, invalid)
+        self.assertEqual(bridge.dispatch(call, request, "identity")["result"]["state"], "active")
+
     def health(self, **updates):
-        return dict(instance_id="identity", agent_api_version=23,
+        return dict(instance_id="identity", agent_api_version=24,
                     storage_mode="docker-on-demand", pre_upload_sync_required=True,
                     scoped_restore_supported=True, **updates)
 

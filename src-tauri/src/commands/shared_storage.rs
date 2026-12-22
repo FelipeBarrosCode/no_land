@@ -47,6 +47,38 @@ pub async fn quicksave_staging_disconnect() -> Result<(), FrontendError> {
 }
 
 #[tauri::command]
+pub async fn begin_faststore_backup_setup(
+    context: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<serde_json::Value, FrontendError> {
+    Ok(faststore::begin(context.inner(), profile_id).await?)
+}
+
+#[tauri::command]
+pub async fn finish_faststore_backup_setup(
+    context: State<'_, AppContext>,
+    profile_id: String,
+    code: String,
+) -> Result<(), FrontendError> {
+    Ok(faststore::finish(context.inner(), profile_id, code).await?)
+}
+
+#[tauri::command]
+pub async fn faststore_key_installed(
+    context: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<bool, FrontendError> {
+    faststore::require_available()?;
+    let state = context.state.read().await;
+    let valid = state
+        .shared_storage_profiles
+        .iter()
+        .any(|p| p.id == profile_id && p.provider == Some(StorageProvider::FastStore));
+    drop(state);
+    Ok(valid && faststore::local_key(&profile_id).is_ok())
+}
+
+#[tauri::command]
 pub async fn connect_faststore_repository(
     context: State<'_, AppContext>,
 ) -> Result<ProfileReference, FrontendError> {
@@ -143,7 +175,13 @@ pub async fn test_shared_storage_connection(
 ) -> Result<SharedStorageTestResult, FrontendError> {
     info!("Testing shared storage connection for profile: {profile_id}");
 
-    let profile = SharedStorageManager::resolve_profile(context.inner(), Some(&profile_id)).await?;
+    let profile = {
+        let state = context.state.read().await;
+        SharedStorageManager::profile_from_state(&state, Some(&profile_id))?
+    };
+    if profile.profile.provider == StorageProvider::FastStore {
+        return Ok(bucket_access::test_faststore(profile).await);
+    }
     if profile.profile.provider == StorageProvider::GoogleDrive {
         return crate::services::shared_storage::drive_destination::verify(
             context.inner(),

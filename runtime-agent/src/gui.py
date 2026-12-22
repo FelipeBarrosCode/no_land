@@ -142,6 +142,11 @@ def main(engine):
                     button = Gtk.Button(label="Run")
                     button.connect("clicked", lambda _, item=app: self.launch(item))
                     row.pack_end(button, False, False, 0)
+                    access = Gtk.CheckButton(label="Desktop files")
+                    access.set_active(app["id"] in report.get("desktopFiles", []))
+                    access.set_tooltip_text("Read and write your desktop files on next launch")
+                    access.connect("toggled", self.desktop_files, app["id"])
+                    row.pack_end(access, False, False, 0)
                     self.list.add(row)
                 self.list.show_all()
                 self.status.set_text((self.last_launch or "Ready — drop an app to run it.") if report.get("installed")
@@ -178,6 +183,7 @@ def main(engine):
                 message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.OK_CANCEL,
                 text="Run this trusted application?")
             dialog.format_secondary_text(f"{path}\n\nNew apps get a private writable copy of their whole application folder. "
+                "Missing supported libraries are installed automatically inside the runtime. "
                 "The first launch may need extra disk space; later launches keep all changes. "
                 "It will share your display and audio. Only run apps you trust.")
             approved = dialog.run() == Gtk.ResponseType.OK
@@ -189,12 +195,23 @@ def main(engine):
                 # Validate/register before making any permission changes. The CLI
                 # only grants the owner's executable bit for a selected ELF file.
                 app = engine_call(engine, "register", "--file", path, "--make-executable")
-                return engine_call(engine, "inspect-app", "--app-id", app["id"])
-            self.work("Inspecting app prerequisites without running its dependency scripts…", run, self.prepared)
+                return app
+            self.work("Registering application…", run, self.launch)
+
+        def desktop_files(self, button, app_id):
+            enabled = button.get_active()
+            if enabled and not self.confirm("Share desktop files with this app?",
+                    "On the next launch this app can read and change files as your desktop user, "
+                    "including Downloads, Steam, personal settings and mounted drives."):
+                self.refresh()
+                return
+            self.work("Updating desktop file access…",
+                lambda: engine_call(engine, "desktop-files", "--app-id", app_id,
+                    "--enabled", str(enabled).lower()), self.refresh)
 
         def launch(self, app):
-            self.work("Checking app prerequisites…",
-                lambda: engine_call(engine, "inspect-app", "--app-id", app["id"]), self.prepared)
+            self.work("Resolving runtime dependencies and starting app…",
+                lambda: engine_call(engine, "launch", "--app-id", app["id"], timeout=7200), self.launched)
 
         def confirm(self, title, text):
             dialog = Gtk.MessageDialog(transient_for=self, modal=True,
@@ -203,38 +220,6 @@ def main(engine):
             approved = dialog.run() == Gtk.ResponseType.OK
             dialog.destroy()
             return approved
-
-        def prepared(self, plan):
-            app_id = plan["appId"]
-            unsupported = plan.get("unsupportedLibraries", [])
-            packages = plan.get("packages", [])
-            if unsupported:
-                text = ("These libraries are not in the approved Ubuntu prerequisite catalog:\n" +
-                    "\n".join(unsupported) + "\n\nNo packages will be installed. "
-                    "This may require an app-specific plugin, bundled library, or NVIDIA driver. Try launching anyway?")
-                if not self.confirm("Some prerequisites need manual attention", text):
-                    return
-            elif packages:
-                text = ("Download and install these official Ubuntu packages into a new isolated runtime image?\n\n" +
-                    "\n".join(packages) + "\n\nThe parent system, running apps and saves are not changed. "
-                    "The previous image is retained for rollback.")
-                if not self.confirm("Install app prerequisites?", text):
-                    return
-                def installed(result):
-                    if result.get("missingLibraries"):
-                        self.message("Some dependencies remain unresolved after installation:\n" +
-                            "\n".join(result["missingLibraries"]), error=True)
-                        return
-                    self.start_app(app_id)
-                self.work("Downloading prerequisites and validating the new runtime image…",
-                    lambda: engine_call(engine, "install-prerequisites", "--app-id", app_id,
-                        "--approve", "--expected-plan", plan["approvalDigest"], timeout=7200), installed)
-                return
-            self.start_app(app_id)
-
-        def start_app(self, app_id):
-            self.work("Checking graphics, audio and runtime; starting app…",
-                lambda: engine_call(engine, "launch", "--app-id", app_id), self.launched)
 
         def update_runtime(self, *_):
             if self.busy:
@@ -260,6 +245,8 @@ def main(engine):
 
         def launched(self, result):
             self.last_launch = f"Launch requested. Log: {result.get('log', 'see diagnostics')}"
+            if result.get("missingLibraries"):
+                self.last_launch += "\nUnresolved libraries: " + ", ".join(result["missingLibraries"][:8])
             self.status.set_text(self.last_launch)
             # Refresh the list without replacing the launch result with a false
             # claim that the application successfully opened.

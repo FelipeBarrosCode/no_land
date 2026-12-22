@@ -18,6 +18,8 @@ import uuid
 IMAGES = Path('/opt/noland/runtime/images')
 CONFIG = Path('/etc/noland-runtime')
 PROFILE = 'ubuntu24-x86_64'
+DESKTOP_PACKAGES = ('zenity', 'xdg-utils', 'file', 'libglib2.0-bin', 'desktop-file-utils',
+                    'shared-mime-info', 'adwaita-icon-theme', 'thunar')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8',
        'DEBIAN_FRONTEND': 'noninteractive', 'HOME': '/root'}
 
@@ -29,6 +31,7 @@ def arguments(args, catalog):
     if not re.fullmatch(r'ubuntu24-[a-zA-Z0-9_-]{1,80}', image):
         raise ValueError('Invalid system runtime image ID')
     allowed = set(catalog['libraries'].values())
+    allowed.update(DESKTOP_PACKAGES)
     if catalog.get('schema') != 1 or len(packages) > 64:
         raise ValueError('Unsupported prerequisite request')
     if action == 'update' and packages or action == 'install' and not packages:
@@ -72,7 +75,7 @@ def run(args, log, capture=False, timeout=1800):
     # Own the complete subprocess group, including dpkg children, until stopped.
     process = subprocess.Popen(args, env=ENV, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE if capture else log,
-                               stderr=log, start_new_session=True)
+                               stderr=log, start_new_session=True, umask=0o022)
     try:
         output, _ = process.communicate(timeout=timeout)
     except BaseException:
@@ -136,6 +139,10 @@ def maintain(action, image_id, packages, log):
         resolver = stage / 'etc/resolv.conf'
         resolver.unlink(missing_ok=True)
         shutil.copyfile('/etc/resolv.conf', resolver)
+        # The helper runs with umask 077, but APT fetches as the unprivileged
+        # _apt account in the chroot, which must be able to resolve the mirrors.
+        resolver.chmod(0o644)
+        sources.chmod(0o644)
         policy = stage / 'usr/sbin/policy-rc.d'
         policy.write_text('#!/bin/sh\nexit 101\n')
         policy.chmod(0o755)
@@ -143,10 +150,15 @@ def maintain(action, image_id, packages, log):
                '-o', 'Dir::Etc::sourcelist=/etc/apt/sources.list.d/noland-maintenance.sources',
                '-o', 'Dir::Etc::sourceparts=-', '-o', 'Acquire::Retries=3',
                '-o', 'Acquire::http::Timeout=30', '-o', 'Acquire::https::Timeout=30']
-        run(apt + ['update'], log)
+        run(apt + ['update', '--error-on=any'], log)
         if action == 'update':
             run(apt + ['upgrade', '-y', '--with-new-pkgs', '--no-remove'], log)
-        else:
+        # File dialogs and directory openers are invoked at runtime and cannot
+        # be discovered via DT_NEEDED. Repair older images on maintenance.
+        if not all((stage / 'usr/bin' / tool).is_file()
+                   for tool in ('zenity', 'xdg-open', 'file', 'gio', 'thunar')):
+            packages = sorted(set(packages).union(DESKTOP_PACKAGES))
+        if packages:
             run(apt + ['install', '-y', '--no-install-recommends', '--no-remove', '--'] + packages, log)
         after = inventory(stage, log)
         validate_image(stage, log)
@@ -156,6 +168,7 @@ def maintain(action, image_id, packages, log):
         new_id = 'ubuntu24-update-' + uuid.uuid4().hex
         digest = hashlib.sha256(after).hexdigest()
         (stage / 'etc/noland-runtime-complete').write_text(digest + '\n')
+        (stage / 'etc/noland-runtime-complete').chmod(0o644)
         atomic_json(stage / 'etc/noland-runtime-maintenance.json', {
             'profile': PROFILE, 'id': new_id, 'previousId': image_id,
             'packagesSha256': digest, 'action': action, 'packages': packages})

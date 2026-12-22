@@ -64,3 +64,15 @@ mesa-utils
 vulkan-tools
 pulseaudio-utils
 x11-utils
+libwebkit2gtk-4.1-0
+libva-drm2
+libvdpau1
+# Desktop actions are external commands, not ELF dependencies.
+zenity
+xdg-utils
+file
+libglib2.0-bin
+desktop-file-utils
+shared-mime-info
+adwaita-icon-theme
+thunar

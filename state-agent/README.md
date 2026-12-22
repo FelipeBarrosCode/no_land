@@ -45,6 +45,43 @@ cd state-agent
 cargo test --workspace
 ```
 
+## Instance download benchmark
+
+Run on the idle Linux instance **after** provisioning and reboots. Confirm
+traffic costs first. Run the probe as the desktop user. The default cap is
+300 MB of Cloudflare response bodies (three rounds × four streams × 25 MB).
+`--max-waves 8` raises this to 2.4 GB, stopping each round after the first
+wave crossing five seconds. `short_samples` flags results sensitive to startup.
+If the endpoint is unavailable, `--endpoint ovh` uses 100 MiB per stream per
+wave and `--endpoint rust-cdn` uses a fixed 78,645,148-byte public archive.
+Recalculate the traffic cap before changing endpoints. These tests measure
+the specific network route, not a guaranteed maximum for the instance.
+For a separate provider baseline, add `--packs list.txt` with three rounds
+of distinct `remote:path` encrypted packs on an already configured rclone
+remote, one per line. This adds their full sizes to traffic. Pick similar
+packs outside the restore set to avoid warming it. No byte ranges are used.
+
+```sh
+python3 scripts/restore_benchmark.py --instance "$INSTANCE" probe --max-waves 8 > baseline.json
+# Run one normal full restore to an empty destination through No Land.
+# After completion, run with read access to the agent DB:
+python3 scripts/restore_benchmark.py --instance "$INSTANCE" report baseline.json "$OPERATION" --advertised-mbps "$INET_DOWN"
+```
+
+Omit `--advertised-mbps` if the offer's download estimate is unavailable.
+Use `--db` for a custom state DB. Compare `rates.transfer.percent.network`
+with `rates.operation.percent.network`: the former includes stream admission
+and backpressure; the latter includes startup and durable completion, using
+whole-second operation timestamps. `delivery` measures first to last byte.
+`pipeline` includes setup and drain when the agent emits phase timings.
+Use delivered pack bytes, including retries, not expanded or reused file
+sizes. Older agents without pack counters report only the operation rate
+using provider bytes including metadata, labeled `provider_including_metadata`.
+Inspect `stream_restarts` before interpreting throughput as useful
+work. Each ideal time is delivered bits divided by decimal Mbps. Neither
+the advertised rate nor a public probe is a hard limit; percentages can
+exceed 100. Provider measurements include rclone process startup.
+
 ## Restore publication pipeline
 
 Linux agents overlap destination-side assembly with a persistent pool that verifies
@@ -74,6 +111,86 @@ directory-sync, batched file-intent journal, destination preparation, and public
 wait time in microseconds, plus sync/batch counts and peak admission. Worker timings
 are cumulative across threads and overlap assembly, so their sum is not wall time.
 The I/O counters are retained in completed operation details.
+
+Out-of-order records are written immediately. Assembly can retain their payloads
+until earlier gaps close and then hash them in file order. Only spare admission
+memory is used (32–512 MiB ceiling by host size, half per file; disabled under
+I/O pressure, unknown RAM or below 2 GiB). Each placement is charged its buffer
+capacity plus metadata, even for shared chunks. If a reservation fails, that
+file falls back to reading from the last hashed prefix. Hasher eviction requires
+full readback. The scheduler prefers a queued pack closing a known gap within
+the existing priority class and fairness rules.
+
+`io.reorder_recovered_bytes` counts retained bytes later hashed in order; it is
+not an estimate of physical I/O saved. `io.stream_active_us` counts overlapping
+stream lifetimes once; `stream_worker_us` sums them. Both include downstream
+backpressure. `delivery_span_us` measures first to last provider callback, and
+`delivered_bytes` includes retries. Five-second delivery samples let the
+governor reduce future admissions on retries or falling throughput under load,
+then probe one slot at a time after cooldown, within the original ceiling.
+
+### Coordinated file and pack scheduling
+
+Placement also has bounded lookahead. When a file owns a live write lease,
+single-destination records for that file can park in unused writer slots.
+Independent records can pass them. Shared chunks, stream flushes and
+finalization drain the parked records in order. The channel plus writers
+keep the same payload ceiling. Unix writes use positional I/O and recheck
+the file identity after each placement. With overlap enabled, even a small
+rename batch can run alongside unrelated writes; the pause gate still
+separates new file syncs from rename and directory barriers.
+
+For a completed restore, compare three consecutive wall-clock intervals:
+`pipeline_setup_us` (including preflight and planning), `pipeline_transfer_us`
+(streaming plus concurrent processing), and `pipeline_finalize_us` (remaining
+placement, verification, publication and commit). A fast provider may finish
+while many records remain queued. `assembly_write_wait_us` measures blocking
+writer joins; `assembly_input_wait_us` measures idle input waits. Compare
+`assembly_deferrals`, `assembly_bypasses`, `overlapped_publications`,
+`publication_capacity_wait_us`, `publication_drain_wait_us` and
+`commit.database_us` to locate stalls. Worker totals, stream counters and
+these subintervals overlap; do not add them to the three wall intervals.
+
+The file planner keeps a bounded index of first packs for multi-pack files.
+It prefers shared heads and files with fewer distinct packs. The soft working
+sets are 32 sub-MiB files, 16–32 medium files, 4–8 files from 64 MiB and
+2–4 files from 1 GiB. Single-pack files need no per-file scheduling metadata.
+The pack scheduler tracks dispatch separately from the contiguous hash cursor.
+It prefers closing gaps and releasing retained bytes, then extending inline
+hashing and finishing active files. Unconfirmed starts can yield to independent
+files; a stalled file cannot prevent refill. Every eighth choice uses the
+oldest queued pack within the highest remaining priority tier.
+
+Pressure halves the file targets and discourages speculation. Reorder usage
+enters pressure at 75% and exits below 50%; write and publication backlog
+also contribute. This does not raise the existing admission limits. The
+preflight bitmap and graph share a 16 MiB ceiling. If the graph cannot fit,
+priority and first-use order still work without the optimization.
+
+In `pipeline.io`, `scheduling_peak_active_files` counts tracked, admitted files
+until assembly completion is observed. `scheduling_peak_blocked_files` counts
+those with a deferred next pack, not stalled workers. `packs_assembled`
+counts decoded streams whose queued records and write tasks have drained;
+verification and durable publication are separate. `post_delivery_us` on the
+final report measures the tail after the last provider byte through commit.
+`reorder_file_limit_hits` distinguishes a single-file cap from shared-pool
+exhaustion. Selection and telemetry never authorize writes or retry reuse.
+
+Run the isolated comparison with:
+
+```bash
+cargo test --release -p noland-restore --lib benchmark_disordered_windows -- --ignored --nocapture
+cargo test --release -p noland-restore --lib benchmark_coordinated_restore -- --ignored --nocapture
+cargo test --release -p noland-restore --lib benchmark_coordinated_layout -- --ignored --nocapture
+```
+
+The second replay compares previous file-aware admission, file-only, pack-only,
+combined and adaptive policies. It uses deterministic delayed delivery, actual
+placement, hashing and publication. Ticks are simulated delivery units, not
+measured network time. The layout replay compares hash-sorted and file-ordered
+synthetic indexes with a 64 MiB file, small files, shared chunks and a separate
+parent pack. For cloud comparisons record identical bundle IDs,
+worker limits, buffer budget, bytes delivered, readback and post-delivery time.
 
 Targeted checks, including cancellation, late corruption, idle downloads, partial
 replacement, empty/oversized files, and crash recovery:
@@ -121,7 +238,86 @@ Hosted restore runs under the desktop account that owns the managed home,
 as in Docker's user-run storage service. A storage service running under a
 different account must use a user-run restore agent for this layout.
 
+## QuickSave manual downloads on Linux VMs
+
+Manual folders and files from QuickSave restore under the desktop user's
+`~/Downloads/QuickSave/<manual-id>/<root-id>/`. Each source root has its own
+directory, so equal names from different drives stay distinct. UUID root IDs
+are preserved and other root IDs use their BLAKE3 digest. A folder retains its
+basename and nested paths. A single-file root restores the filename once.
+Windows file selections recorded as a parent directory retain that folder
+and restore only the entries in the backup.
+
+The resolver requires the authenticated version 1 QuickSave layout and checks
+each binding against the app and original root ID. It never follows source
+drive paths or infers a Steam installation from the display name. Bindings
+are local to the restore operation; they do not register new scan roots.
+
 ## Capture, transfer, and incremental indexing
+
+For multi-record files of at least 1 MiB with an available reorder budget,
+restore hashes complete aligned BLAKE3 subtrees as records arrive. Only split
+1 KiB leaves need plaintext retention. Exhaustion drops the affected tree and
+requires file readback. `io.tree_hash` reports charged heap, worker time and
+fallbacks. Disordered bytes hashed inline are not a measurement of avoided I/O.
+
+Large remote pack transfers (at least 16 MiB) use recent directional provider
+samples, or a bounded speed.cloudflare.com HTTPS probe from the transferring
+host. The probe uses system curl with synthetic uploads only, a two-second
+deadline and progressive sizes from 64 KiB through 32 MiB (at most 53.0625
+MiB total per direction). Hints are process-local, expire after 15 minutes
+without updates, and are scoped to the detected outbound IPv4 address.
+An unavailable probe leaves the existing transfer defaults in effect.
+
+Upload and restore share the same five-second throughput window. A probe
+keeps an additional slot only with at least 3% improvement. Provider throttling
+and local I/O caps take precedence. Sustained ready-pack backlog progressively
+reduces reader and codec grants; long capture ranges yield at durable receipt
+boundaries. Empty queues restore preparation capacity.
+
+Upload preparation overlaps the directional probe with root preparation and
+sealing. The governor samples provider capacity once a second and allows one
+extra queued request behind the payload grant. New installation packs target
+8–30 seconds of observed per-lane throughput within the admitted byte ceiling.
+Explicit overrides, compact saves and frozen plans retain their own limits.
+`first_progress_us` is the first positive rclone stats sample (500 ms cadence),
+not HTTP latency. Only confirmed, fully copied first attempts train upload
+history. Backend part retries run inside the supervised process; recovery
+after process exit still uses durable whole-object receipts.
+
+Pack intents are committed in transactions of at most 64 objects. A completed
+receipt does not need a surviving staging file. `verified_staging_read_bytes`
+counts authenticated codec input separately from source reads, and
+`compression_worker_us` measures aggregate time in compression workers, not
+process CPU time. The compressor periodically retries low-yield input so that
+compressible data after noisy assets can still benefit.
+
+`io.pack_fetch` compares unique required encrypted record bytes including
+headers against delivered bytes including retries. Indexed size can be a
+lower bound on a historical pack. For range-capable providers the planner
+merges gaps cheaper than one request and requires a 15% estimated saving for
+sparse reads. Large dense packs can use up to four spare decoder slots.
+Every range starts and ends on a record boundary; all parts share a validated
+pack header, one completion fence and one journal entry. Provider limits,
+authentication and publication checks still apply.
+
+New capture ranges follow restore tier, logical root, size class, directory
+and path. Streaming capture uses four extra metadata-only lanes to keep
+interleaved large sources in file order; overflow shares the normal lane.
+`pack_file_switches` and `dedicated_file_records` describe newly packed records.
+Docker and hosted captures use the hash map for deduplication, then emit
+chunks in file-offset order with hosted parents separate. Existing encrypted
+packs, inherited chunks and frozen retry plans keep their original bindings.
+
+Streaming capture can build the next plan while the preceding plan is being
+persisted. `records_during_plan_sync` counts that work. Only acknowledged
+plans enter sealing. The upload session can prepare its root and inventory
+while codecs run. Docker validates its entire snapshot before remote writes;
+hosted capture hashes directly into the same sealed lease as other files,
+then verifies the registration and runner/disc headers from authenticated
+chunks. `reuse_check_us` and `bundle_metadata_us` isolate cloud metadata work
+within the existing Docker phase metrics. Single-shard checks on targeted
+providers list that shard; multi-shard checks use one packs inventory.
 
 New chunks share sealed, lease-owned capture containers (32 MiB maximum)
 instead of creating and flushing one cache file per chunk. Hashing and pack
@@ -208,8 +404,10 @@ proven Steam launcher processes do not trigger it. No runtime CPU/GPU quotas are
 applied. Pack-size benchmark overrides are `NOLAND_STREAM_PACK_MIB=128|256|512`;
 the default target remains 512 MiB, with an initial pack of up to 64 MiB and a
 one-second partial-pack flush. Memory queues and retry disk retention are distinct:
-capture and ciphertext remain on disk until the sealed operation checkpoint is
-durable. Disk admission and incremental write reservations cover this retention.
+capture inputs remain until the sealed operation checkpoint is durable. When an
+upload group exits, only its durably acknowledged local packs are released.
+Retries use the sealed metadata and upload journal for those packs; unconfirmed
+ciphertext remains available for retransmission.
 Retries recheck current preparation budgets, and transient CoW views remain in the
 operation-owned capture tree for crash cleanup. Final pipeline diagnostics are
 retained in completed operation details after the live progress record is cleared.

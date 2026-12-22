@@ -103,12 +103,12 @@ impl SharedStorageManager {
         require_destination: bool,
         profile_id: Option<&str>,
     ) -> AppResult<(EphemeralRcloneSession, String)> {
-        let active = Self::resolve_profile(context, profile_id).await?;
+        Self::ensure_rclone_installed(remote).await?;
+        ensure_state_agent(remote, target_user).await?;
+        let active = Self::resolve_for_transfer(context, profile_id, require_destination).await?;
         if require_destination {
             active.require_destination_ready()?;
         }
-        Self::ensure_rclone_installed(remote).await?;
-        ensure_state_agent(remote, target_user).await?;
         let session_op = Uuid::new_v4().to_string();
         let session = mint_ephemeral_session(
             &active.profile.provider,
@@ -146,6 +146,13 @@ impl SharedStorageManager {
             None,
         )
         .await?;
+        if session.remote_name.starts_with("noland_faststore")
+            && master_key_hex.is_some_and(|value| value != key)
+        {
+            return Err(AppError::State(
+                "FastStore requires the enrolled repository key.".into(),
+            ));
+        }
         let hex = master_key_hex.unwrap_or(key.as_str());
         let submission = queue_or_reattach(
             context,
@@ -195,6 +202,13 @@ impl SharedStorageManager {
             None,
         )
         .await?;
+        if session.remote_name.starts_with("noland_faststore")
+            && master_key_hex.is_some_and(|value| value != key)
+        {
+            return Err(AppError::State(
+                "FastStore requires the enrolled repository key.".into(),
+            ));
+        }
         let hex = master_key_hex.unwrap_or(key.as_str());
         let submission = queue_or_reattach(
             context,

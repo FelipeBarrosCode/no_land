@@ -57,6 +57,16 @@ pub(crate) fn inspect(path: &Path) -> Result<Requirements> {
         let address = u64_at(ph, 16);
         let size = u64_at(ph, 32);
         if kind == 1 {
+            // Patched AppImages can split .dynstr across adjacent PT_LOADs.
+            // Only coalesce when both virtual and file offsets are contiguous.
+            if let Some(&mut (base, start, ref mut len)) = loads.last_mut() {
+                if u64::checked_add(base, *len) == Some(address)
+                    && u64::checked_add(start, *len) == Some(offset)
+                {
+                    *len = len.checked_add(size).context("ELF segment overflow")?;
+                    continue;
+                }
+            }
             loads.push((address, offset, size));
         }
         if kind == 2 {
@@ -116,6 +126,22 @@ pub(crate) fn inspect(path: &Path) -> Result<Requirements> {
             .context("ELF dependency is not UTF-8")?
             .to_owned();
         if tag == 1 {
+            // A bundled helper may link directly to a sibling using $ORIGIN.
+            // This is a guest path, never a package lookup key.
+            if let Some(relative) = text
+                .strip_prefix("$ORIGIN/")
+                .or_else(|| text.strip_prefix("${ORIGIN}/"))
+            {
+                anyhow::ensure!(
+                    !relative.is_empty()
+                        && relative
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._+-/".contains(&c)),
+                    "Invalid origin-relative ELF dependency"
+                );
+                result.needed.push(text);
+                continue;
+            }
             anyhow::ensure!(
                 !text.is_empty()
                     && !text.starts_with('-')
@@ -161,6 +187,28 @@ pub(crate) mod tests {
         }
         bytes[256..256 + soname.len()].copy_from_slice(soname);
         bytes
+    }
+    #[test]
+    fn string_table_can_cross_contiguous_loads_but_not_a_gap() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("python");
+        let mut bytes = elf(b"libpython.so\0");
+        bytes[56..58].copy_from_slice(&3u16.to_le_bytes());
+        bytes[96..104].copy_from_slice(&260u64.to_le_bytes());
+        bytes.copy_within(192..256, 400);
+        bytes[128..136].copy_from_slice(&400u64.to_le_bytes());
+        bytes[176..180].copy_from_slice(&1u32.to_le_bytes());
+        bytes[184..192].copy_from_slice(&260u64.to_le_bytes());
+        bytes[192..200].copy_from_slice(&0x1104u64.to_le_bytes());
+        bytes[208..216].copy_from_slice(&252u64.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(inspect(&path).unwrap().needed, ["libpython.so"]);
+        for index in [184, 192] {
+            bytes[index] += 1;
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(inspect(&path).is_err());
+            bytes[index] -= 1;
+        }
     }
     #[test]
     fn reads_dependencies_without_executing_the_file_and_rejects_package_injection() {

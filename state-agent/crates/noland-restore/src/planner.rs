@@ -164,11 +164,25 @@ fn durable_priorities(manifest: &BundleManifest) -> HashMap<(&str, &str), Restor
 }
 
 pub fn restore_priority(file: &ManifestFile) -> RestorePriority {
-    match file.semantic_role {
+    priority_for(file.semantic_role, file.persistence_class)
+}
+
+/// Group large contiguous sources separately from directory-local assets.
+/// This is a claim-order key, never a manifest or retry identity.
+pub fn pack_locality(size: u64, path: &str) -> (bool, &str, &str) {
+    (
+        size < 64 << 20,
+        path.rsplit_once('/').map_or("", |(dir, _)| dir),
+        path,
+    )
+}
+
+pub fn priority_for(role: SemanticRole, class: PersistenceClass) -> RestorePriority {
+    match role {
         SemanticRole::AppContent | SemanticRole::SharedRuntime => RestorePriority::Prerequisite,
         SemanticRole::UserState | SemanticRole::Secret => RestorePriority::Critical,
         SemanticRole::Cache | SemanticRole::Temp | SemanticRole::Os => RestorePriority::Background,
-        SemanticRole::Unknown => match file.persistence_class {
+        SemanticRole::Unknown => match class {
             PersistenceClass::ReconstructableApp => RestorePriority::Prerequisite,
             PersistenceClass::PersistentState => RestorePriority::Critical,
             PersistenceClass::SharedState | PersistenceClass::Unknown => RestorePriority::Soon,

@@ -2,9 +2,8 @@
 //! packs; single-pack files cannot leave cross-pack hash/handle pressure.
 //!
 //! Admission updates sparse incidences once, not every file for every candidate.
-//! A file contributes to at most two queued packs: its next manifest-order pack
-//! and its last undispatched pack. Running packs are never waited on. Actual
-//! assembly hints strengthen these credits for still-inline partials.
+//! Each active file scores one frontier. Only placement advances the separate
+//! hash cursor. Running packs are never waited on, even if feedback is lost.
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::sync::{
@@ -14,6 +13,8 @@ use std::sync::{
 use std::time::Instant;
 
 use super::{elapsed_us, PackJob, PipelineIoMetrics, RestorePlan, RestorePriority};
+mod window;
+use window::{Policy, Window};
 
 // Included in the pipeline's aggregate memory admission, even if the graph is
 // smaller or falls back. The build's temporary hash lookup is charged too.
@@ -27,11 +28,19 @@ const STARTED: u64 = 1;
 const READBACK: u64 = 2;
 const COMPLETED: u64 = 4;
 const DIRTY: u64 = 1 << 63;
+const GAP: u64 = (DIRTY - 1) & !7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Baseline,
     FileAware,
+    Coordinated,
+    #[cfg(test)]
+    Files,
+    #[cfg(test)]
+    Packs,
+    #[cfg(test)]
+    Combined,
 }
 
 /// Preflight membership is also bounded, including when all 186k files need
@@ -120,9 +129,32 @@ pub(super) struct Stats {
     incidences: AtomicU64,
     score_updates: AtomicU64,
     preflight_bytes: AtomicU64,
+    peak_active: AtomicU64,
+    peak_blocked: AtomicU64,
+    redirected: AtomicU64,
+    speculative: AtomicU64,
+    gap_dispatches: AtomicU64,
+    pressure: AtomicU64,
+    coordinated: AtomicU64,
 }
 
 impl Stats {
+    pub fn pressure(&self, io: &mut PipelineIoMetrics, backlog: bool) {
+        let was = self.pressure.load(Ordering::Relaxed) != 0;
+        let budget = io.reorder_budget_bytes;
+        let threshold = if was {
+            budget.div_ceil(2)
+        } else {
+            budget - budget / 4
+        };
+        let high = budget != 0 && io.reorder_current_bytes >= threshold;
+        let now = high || backlog || io.io_pressure;
+        if now != was {
+            self.pressure.store(u64::from(now), Ordering::Relaxed);
+            io.scheduling_pressure_events += u64::from(now);
+        }
+    }
+
     pub fn preflight(&self, eligibility: &Eligibility) {
         self.preflight_bytes
             .store(eligibility.bytes(), Ordering::Relaxed);
@@ -155,6 +187,12 @@ impl Stats {
         io.scheduling_incidence_visits = self.incidences.load(Ordering::Relaxed);
         io.scheduling_score_updates = self.score_updates.load(Ordering::Relaxed);
         io.scheduling_preflight_bytes = self.preflight_bytes.load(Ordering::Relaxed);
+        io.coordinated_scheduling = self.coordinated.load(Ordering::Relaxed) != 0;
+        io.scheduling_peak_active_files = self.peak_active.load(Ordering::Relaxed);
+        io.scheduling_peak_blocked_files = self.peak_blocked.load(Ordering::Relaxed);
+        io.scheduling_redirects = self.redirected.load(Ordering::Relaxed);
+        io.scheduling_speculative = self.speculative.load(Ordering::Relaxed);
+        io.scheduling_gap_dispatches = self.gap_dispatches.load(Ordering::Relaxed);
     }
 }
 
@@ -164,28 +202,76 @@ impl Stats {
 pub(super) struct Feedback {
     indices: Vec<usize>,
     states: Vec<AtomicU64>,
+    progress: Vec<window::Progress>,
     dirty: mpsc::SyncSender<u32>,
     stats: Arc<Stats>,
 }
 
 impl Feedback {
+    pub fn assembled(
+        &self,
+        index: usize,
+        readback: bool,
+        completed: bool,
+        cursor: u64,
+        retained: u64,
+    ) {
+        if let Ok(slot) = self.indices.binary_search(&index) {
+            let changed = self.progress[slot].update(cursor, retained);
+            self.publish(
+                slot,
+                readback,
+                completed,
+                (retained != 0).then_some(cursor),
+                changed,
+            );
+        }
+    }
+
     pub fn observe(&self, manifest_index: usize, readback: bool, completed: bool) {
-        let started = Instant::now();
+        self.observe_gap(manifest_index, readback, completed, None);
+    }
+
+    pub fn observe_gap(
+        &self,
+        manifest_index: usize,
+        readback: bool,
+        completed: bool,
+        cursor: Option<u64>,
+    ) {
         if let Ok(slot) = self.indices.binary_search(&manifest_index) {
-            let flags = STARTED
-                | if readback { READBACK } else { 0 }
-                | if completed { COMPLETED } else { 0 };
-            let previous = self.states[slot].fetch_or(flags, Ordering::AcqRel);
-            if previous & flags == flags {
+            self.publish(slot, readback, completed, cursor, false);
+        }
+    }
+
+    fn publish(
+        &self,
+        slot: usize,
+        readback: bool,
+        completed: bool,
+        cursor: Option<u64>,
+        changed: bool,
+    ) {
+        let started = Instant::now();
+        let flags =
+            STARTED | if readback { READBACK } else { 0 } | if completed { COMPLETED } else { 0 };
+        // The cursor is replaceable; completion and readback remain sticky.
+        // Ignore unrepresentable offsets rather than truncate a scheduling hint.
+        let gap = cursor.filter(|&n| n < GAP >> 3).map_or(0, |n| (n + 1) << 3);
+        let previous = self.states[slot]
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                Some((old & !GAP) | flags | gap)
+            })
+            .unwrap();
+        if !changed && previous & flags == flags && previous & GAP == gap {
+            self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let previous = self.states[slot].fetch_or(DIRTY, Ordering::AcqRel);
+            if previous & DIRTY != 0 {
                 self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
-            } else {
-                let previous = self.states[slot].fetch_or(DIRTY, Ordering::AcqRel);
-                if previous & DIRTY != 0 {
-                    self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
-                } else if self.dirty.try_send(slot as u32).is_err() {
-                    self.states[slot].fetch_and(!DIRTY, Ordering::AcqRel);
-                    self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                }
+            } else if self.dirty.try_send(slot as u32).is_err() {
+                self.states[slot].fetch_and(!DIRTY, Ordering::AcqRel);
+                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.stats.feedback_ns.fetch_add(
@@ -197,10 +283,15 @@ impl Feedback {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Score {
+    gaps: u64,
+    release: u64,
+    contiguous: u64,
     inline_closes: u64,
     inline_next: u64,
     closes: u64,
     next: u64,
+    independent: bool,
+    deferred: u64,
 }
 
 type Key = (RestorePriority, Reverse<Score>, usize);
@@ -216,12 +307,20 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(jobs: Vec<PackJob>, dynamic: bool) -> Self {
+    fn new(jobs: Vec<PackJob>, dynamic: bool, prefer_heads: bool) -> Self {
         let count = jobs.len();
+        let scores = jobs
+            .iter()
+            .take(if dynamic { count } else { 0 })
+            .map(|job| Score {
+                independent: prefer_heads && job.first_use.1 == 0,
+                ..Score::default()
+            })
+            .collect::<Vec<_>>();
         let keys = if dynamic {
             jobs.iter()
                 .enumerate()
-                .map(|(index, job)| (job.priority, Reverse(Score::default()), index))
+                .map(|(index, job)| (job.priority, Reverse(scores[index]), index))
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -230,7 +329,7 @@ impl Queue {
         Self {
             ranked: keys.iter().copied().collect(),
             keys,
-            scores: vec![Score::default(); scored],
+            scores,
             changed: vec![false; scored],
             dirty: Vec::with_capacity(scored),
             baseline: 0,
@@ -238,22 +337,37 @@ impl Queue {
         }
     }
 
-    fn change(&mut self, pack: u32, inline: bool, closing: bool, add: bool) {
+    fn change(&mut self, pack: u32, file: &File, add: bool, starts: &[u64]) {
         let pack = pack as usize;
         if self.jobs[pack].is_none() {
             return;
         }
         let score = &mut self.scores[pack];
-        let counter = match (inline, closing) {
-            (true, true) => &mut score.inline_closes,
-            (true, false) => &mut score.inline_next,
-            (false, true) => &mut score.closes,
-            (false, false) => &mut score.next,
+        let adjust = |counter: &mut u64, weight: u64| {
+            if add {
+                *counter += weight;
+            } else {
+                *counter -= weight;
+            }
         };
-        if add {
-            *counter += 1;
+        let offset = starts[file.frontier as usize];
+        if file.deferred {
+            adjust(&mut score.deferred, 1);
         } else {
-            *counter -= 1;
+            adjust(&mut score.next, 1);
+            let closing = u64::from(file.remaining == 1);
+            adjust(&mut score.closes, closing);
+            if file.inline {
+                adjust(&mut score.inline_next, 1);
+                adjust(&mut score.inline_closes, closing);
+                if file.gap == Some(offset) {
+                    adjust(&mut score.gaps, 1);
+                    adjust(&mut score.release, file.retained);
+                }
+                if file.cursor == offset {
+                    adjust(&mut score.contiguous, 1);
+                }
+            }
         }
         if !self.changed[pack] {
             self.changed[pack] = true;
@@ -276,38 +390,37 @@ impl Queue {
 }
 
 struct File {
+    cursor: u64,
+    retained: u64,
+    deferred: bool,
+    readback: bool,
+    class: usize,
+    gap: Option<u64>,
     begin: u32,
     end: u32,
     frontier: u32,
     remaining: u32,
-    remaining_xor: u32,
     started: bool,
     inline: bool,
     completed: bool,
 }
 
 impl File {
-    fn credits(&self, packs: &[u32], queue: &mut Queue, add: bool) {
+    fn credits(&self, packs: &[u32], starts: &[u64], queue: &mut Queue, add: bool) {
         if !self.started || self.completed {
             return;
         }
         if self.frontier < self.end {
             let next = packs[self.frontier as usize];
-            queue.change(next, false, false, add);
-            if self.inline {
-                queue.change(next, true, false, add);
-            }
-        }
-        if self.remaining == 1 {
-            queue.change(self.remaining_xor, false, true, add);
-            if self.inline {
-                queue.change(self.remaining_xor, true, true, add);
-            }
+            // When one pack remains it is necessarily the frontier.
+            queue.change(next, self, add, starts);
         }
     }
 }
 
 struct Graph {
+    window: Window,
+    starts: Vec<u64>,
     files: Vec<File>,
     packs: Vec<u32>,
     // CSR reverse incidence, avoiding an allocation per file or pack.
@@ -375,14 +488,16 @@ impl Graph {
             return None;
         }
         // Node, manifest ID, atomic state and construction/alignment slack.
-        // Both CSR directions together occupy 8 bytes per sparse incidence.
+        // Both CSR directions plus the first-use byte offset per incidence.
         let file_bytes = (std::mem::size_of::<File>()
             + std::mem::size_of::<usize>()
             + std::mem::size_of::<AtomicU64>()
+            + std::mem::size_of::<window::Progress>()
+            + window::HEAD_BYTES
             + 8) as u64;
         let metadata = base
             .checked_add((file_count as u64).checked_mul(file_bytes)?)?
-            .checked_add((edge_count as u64).checked_mul(8)?)?;
+            .checked_add((edge_count as u64).checked_mul(16)?)?;
         let peak = metadata.checked_add(lookup_bytes)?;
         if file_count > u32::MAX as usize || edge_count > u32::MAX as usize || peak > budget {
             return None;
@@ -391,24 +506,28 @@ impl Graph {
         let mut files = Vec::with_capacity(file_count);
         let mut indices = Vec::with_capacity(file_count);
         let mut packs = Vec::with_capacity(edge_count);
+        let mut starts = Vec::with_capacity(edge_count);
         let mut offsets = vec![0usize; jobs.len() + 1];
         seen.fill(usize::MAX);
         // A bounded per-file scratch vector is unnecessary: the first pass's
         // marks count degree, then this pass appends once in first-use order.
         for index in eligible {
             let begin = packs.len();
-            let mut xor = 0;
             let mut first = None;
+            let mut end = 0u64;
             for chunk in &plan.manifest.files[index].chunks {
+                let offset = end;
+                end = end.checked_add(chunk.size)?;
                 let pack = pack_for(&chunk.hash)?;
                 if seen[pack as usize] != index {
                     seen[pack as usize] = index;
-                    xor ^= pack;
                     if let Some(first) = first {
                         if packs.len() == begin {
                             packs.push(first);
+                            starts.push(0);
                         }
                         packs.push(pack);
+                        starts.push(offset);
                     } else {
                         first = Some(pack);
                     }
@@ -421,11 +540,16 @@ impl Graph {
                 offsets[pack as usize + 1] += 1;
             }
             files.push(File {
+                gap: None,
                 begin: begin as u32,
                 end: packs.len() as u32,
                 frontier: begin as u32,
                 remaining: (packs.len() - begin) as u32,
-                remaining_xor: xor,
+                class: window::class(end),
+                cursor: 0,
+                retained: 0,
+                deferred: false,
+                readback: false,
                 started: false,
                 inline: false,
                 completed: false,
@@ -445,6 +569,9 @@ impl Graph {
         }
         let (dirty, hints) = mpsc::sync_channel(HINT_CAPACITY);
         let feedback = Arc::new(Feedback {
+            progress: (0..files.len())
+                .map(|_| window::Progress::default())
+                .collect(),
             states: (0..files.len()).map(|_| AtomicU64::new(0)).collect(),
             indices,
             dirty,
@@ -454,10 +581,12 @@ impl Graph {
         stats.edges.store(packs.len() as u64, Ordering::Relaxed);
         stats.metadata_bytes.store(metadata, Ordering::Relaxed);
         Some(Self {
+            window: Window::default(),
             files,
             packs,
             offsets,
             pack_files,
+            starts,
             feedback,
             hints,
         })
@@ -471,11 +600,20 @@ impl Graph {
             };
             let flags = self.feedback.states[index as usize].fetch_and(!DIRTY, Ordering::AcqRel);
             let file = &mut self.files[index as usize];
-            file.credits(&self.packs, queue, false);
+            file.credits(&self.packs, &self.starts, queue, false);
+            self.window.remove(file);
+            file.gap = ((flags & GAP) >> 3).checked_sub(1);
+            if self.window.policy.packs {
+                let progress = &self.feedback.progress[index as usize];
+                file.cursor = progress.cursor.load(Ordering::Acquire);
+                file.retained = progress.retained.load(Ordering::Acquire);
+            }
             file.started |= flags & STARTED != 0;
+            file.readback = flags & READBACK != 0;
             file.inline = flags & (STARTED | READBACK | COMPLETED) == STARTED;
             file.completed |= flags & COMPLETED != 0;
-            file.credits(&self.packs, queue, true);
+            self.window.update(file, &self.starts, stats);
+            file.credits(&self.packs, &self.starts, queue, true);
             stats.hints.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -484,10 +622,10 @@ impl Graph {
         for &index in &self.pack_files[self.offsets[pack]..self.offsets[pack + 1]] {
             stats.incidences.fetch_add(1, Ordering::Relaxed);
             let file = &mut self.files[index as usize];
-            file.credits(&self.packs, queue, false);
+            file.credits(&self.packs, &self.starts, queue, false);
+            self.window.remove(file);
             file.started = true;
             file.remaining -= 1;
-            file.remaining_xor ^= pack as u32;
             // This cursor only moves forward over this file's sparse edges:
             // total traversal across the entire restore is O(edges).
             while file.frontier < file.end
@@ -495,7 +633,8 @@ impl Graph {
             {
                 file.frontier += 1;
             }
-            file.credits(&self.packs, queue, true);
+            self.window.update(file, &self.starts, stats);
+            file.credits(&self.packs, &self.starts, queue, true);
         }
     }
 }
@@ -517,7 +656,7 @@ impl Scheduler {
         stats: Arc<Stats>,
     ) -> Self {
         let started = Instant::now();
-        let graph = if mode == Mode::FileAware {
+        let mut graph = if mode != Mode::Baseline {
             stats.mode.store(3, Ordering::Relaxed);
             Graph::build(&jobs, plan, eligible, budget.min(GRAPH_BYTES), &stats)
         } else {
@@ -527,12 +666,44 @@ impl Scheduler {
         if graph.is_some() {
             stats.mode.store(1, Ordering::Relaxed);
         }
+        if let Some(graph) = &mut graph {
+            let policy = match mode {
+                Mode::Coordinated => Some(Policy::default()),
+                #[cfg(test)]
+                Mode::Files => Some(Policy {
+                    files: true,
+                    packs: false,
+                    adaptive: false,
+                }),
+                #[cfg(test)]
+                Mode::Packs => Some(Policy {
+                    files: false,
+                    packs: true,
+                    adaptive: false,
+                }),
+                #[cfg(test)]
+                Mode::Combined => Some(Policy {
+                    adaptive: false,
+                    ..Policy::default()
+                }),
+                Mode::Baseline | Mode::FileAware => None,
+            };
+            if let Some(policy) = policy {
+                graph.configure(&jobs, policy, &stats);
+            }
+        }
         let effective_mode = if graph.is_some() {
             Mode::FileAware
         } else {
             Mode::Baseline
         };
-        let queue = Queue::new(jobs, effective_mode == Mode::FileAware);
+        let queue = Queue::new(
+            jobs,
+            effective_mode == Mode::FileAware,
+            graph
+                .as_ref()
+                .is_some_and(|g| g.window.policy.packs && !g.window.policy.files),
+        );
         stats
             .build_us
             .fetch_add(elapsed_us(started), Ordering::Relaxed);
@@ -546,6 +717,12 @@ impl Scheduler {
 
     pub fn feedback(&self) -> Option<Arc<Feedback>> {
         self.graph.as_ref().map(|graph| Arc::clone(&graph.feedback))
+    }
+
+    pub fn limits(&mut self, downloads: usize, bytes: u64) {
+        if let Some(graph) = &mut self.graph {
+            graph.window.limits(downloads, bytes);
+        }
     }
 
     pub fn next(&mut self) -> Option<PackJob> {
@@ -567,12 +744,19 @@ impl Scheduler {
                 self.stats.fairness.fetch_add(1, Ordering::Relaxed);
                 baseline
             } else {
-                self.queue.ranked.first().expect("pending candidate").2
+                graph.select(&self.queue, &self.stats)
             }
         } else {
             baseline
         };
         if self.graph.is_some() {
+            let score = self.queue.scores[selected];
+            if score.gaps != 0 {
+                self.stats.gap_dispatches.fetch_add(1, Ordering::Relaxed);
+            }
+            if score.deferred != 0 && score.next == 0 {
+                self.stats.speculative.fetch_add(1, Ordering::Relaxed);
+            }
             self.queue.ranked.remove(&self.queue.keys[selected]);
         }
         let job = self.queue.jobs[selected].take().expect("pending pack");

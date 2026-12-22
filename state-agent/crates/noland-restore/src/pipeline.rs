@@ -3,6 +3,7 @@
 //! Network pipes provide backpressure while persistent workers verify and flush
 //! completed files concurrently with assembly of a bounded next window.
 mod assembly;
+mod bandwidth;
 mod decode;
 mod dispatch;
 #[cfg(test)]
@@ -11,6 +12,8 @@ mod durability_tests;
 mod locality_tests;
 #[cfg(test)]
 mod publication_tests;
+mod ranges;
+mod reorder;
 #[cfg(test)]
 mod resource_tests;
 #[cfg(test)]
@@ -23,7 +26,6 @@ mod verification;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::future::{poll_fn, Future};
-use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -278,6 +280,7 @@ impl PipelineOptions {
         }
         .admit(resources, provider.supports_streaming_downloads());
         let slots = options.max_parallel_packs + options.reconstruction_workers + 1;
+        let reorder_budget_bytes = reorder::budget(resources, options.working_bytes());
         let io = PipelineIoMetrics {
             workload: format!("{:?}", self.workload),
             overlap_file_syncs: options.overlap_file_syncs,
@@ -298,7 +301,8 @@ impl PipelineOptions {
             effective_verification_workers: options.reconstruction_workers as u64,
             requested_buffered_chunks: self.buffered_chunks as u64,
             effective_buffered_chunks: options.buffered_chunks as u64,
-            estimated_working_set_bytes: options.working_bytes(),
+            estimated_working_set_bytes: options.working_bytes() + reorder_budget_bytes,
+            reorder_budget_bytes,
             active_decoder_memory_bytes: DECODER_WORKING_BYTES
                 .saturating_mul(options.max_parallel_packs as u64),
             queued_chunk_memory_bytes: FASTCDC_MAX.saturating_mul(options.buffered_chunks as u64),
@@ -320,6 +324,18 @@ impl PipelineOptions {
 /// workers and overlap assembly, so they must not be added to elapsed time.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PipelineIoMetrics {
+    #[serde(flatten)]
+    pub transfer: bandwidth::Metrics,
+    pub reorder_budget_bytes: u64,
+    #[serde(default)]
+    pub tree_hash: reorder::TreeMetrics,
+    pub pack_fetch: ranges::Metrics,
+    pub reorder_peak_bytes: u64,
+    pub reorder_peak_chunks: u64,
+    pub reorder_recovered_bytes: u64,
+    pub reorder_budget_exhaustions: u64,
+    pub reorder_gap_us: u64,
+    pub inline_verified_bytes: u64,
     pub workload: String,
     pub overlap_file_syncs: bool,
     pub logical_cpus: u64,
@@ -413,6 +429,13 @@ pub struct PipelineIoMetrics {
     /// Assembler elapsed time awaiting its next input message; includes provider,
     /// decoder and scheduling gaps, not publication work or a pure network timer.
     pub assembly_input_wait_us: u64,
+    pub assembly_write_wait_us: u64,
+    pub assembly_deferrals: u64,
+    pub assembly_bypasses: u64,
+    pub overlapped_publications: u64,
+    pub pipeline_setup_us: u64,
+    pub pipeline_transfer_us: u64,
+    pub pipeline_finalize_us: u64,
     pub assembly_input_timeouts: u64,
     /// Summed decoder wait for upstream input, excluding decoding and output backpressure.
     pub decoder_input_wait_us: u64,
@@ -463,6 +486,18 @@ pub struct PipelineIoMetrics {
     pub scheduling_dropped_hints: u64,
     pub scheduling_incidence_visits: u64,
     pub scheduling_score_updates: u64,
+    pub coordinated_scheduling: bool,
+    pub scheduling_peak_active_files: u64,
+    pub scheduling_peak_blocked_files: u64,
+    pub scheduling_redirects: u64,
+    pub scheduling_speculative: u64,
+    pub scheduling_gap_dispatches: u64,
+    pub scheduling_pressure_events: u64,
+    pub reorder_current_bytes: u64,
+    pub reorder_file_limit_hits: u64,
+    pub reorder_pool_limit_hits: u64,
+    pub sequential_bytes: u64,
+    pub gap_closures: u64,
     pub commit: super::RestoreCommitMetrics,
 }
 
@@ -497,6 +532,9 @@ pub struct PipelineReport {
 }
 
 struct PendingFile {
+    tree_size: u64,
+    tree: Option<Box<reorder::Tree>>,
+    gaps: Option<Box<reorder::Gaps>>,
     planned: PlannedDestination,
     partial: PathBuf,
     remaining: usize,
@@ -646,6 +684,7 @@ struct Pipeline<'tx, 'plan, F> {
     governor: dispatch::Governor,
     publishing: Option<dispatch::Publishing>,
     active_hashers: VecDeque<usize>,
+    retention: Arc<reorder::Budget>,
     consumers: BTreeMap<String, Vec<Placement>>,
     assembled: Vec<(PendingFile, Option<blake3::Hash>)>,
     assembled_bytes: u64,
@@ -823,6 +862,7 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
                 progress.io.effective_parallel_packs.max(1) as usize,
                 pool_workers,
             ),
+            retention: reorder::Budget::new(progress.io.reorder_budget_bytes),
             active_hashers: VecDeque::new(),
             consumers: BTreeMap::new(),
             assembled: Vec::new(),
@@ -937,6 +977,16 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
                         ));
                     }
                     let pending = PendingFile {
+                        tree_size: if file.chunks.len() > 1
+                            && file.size >= 1 << 20
+                            && this.retention.enabled()
+                        {
+                            file.size
+                        } else {
+                            0
+                        },
+                        tree: None,
+                        gaps: None,
                         remaining: file.chunks.len(),
                         planned: entry,
                         partial,
@@ -991,6 +1041,11 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             self.progress.io.overlap_file_syncs = self.overlap_file_syncs;
             self.progress.io.assembly_queue_wait_us = self.queue_wait_us.load(Ordering::Relaxed);
             self.decode_stats.snapshot(&mut self.progress.io);
+            self.retention.snapshot(&mut self.progress.io);
+            self.progress.io.inline_verified_bytes = self
+                .progress
+                .verified_bytes
+                .saturating_sub(self.progress.io.readback_bytes);
             self.scheduling_stats.snapshot(&mut self.progress.io);
             // Absolute runtime paths become usable only at the commit barrier.
             self.progress.ready_to_launch =
@@ -1008,11 +1063,15 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             .pending
             .get(&index)
             .ok_or_else(|| StateError::Integrity("missing pending restore file".into()))?;
-        if pending.readback || pending.hasher.is_some() || offset != pending.cursor {
+        if pending.tree_size != 0
+            || pending.readback
+            || pending.hasher.is_some()
+            || offset != pending.cursor
+        {
             return Ok(());
         }
         // Whole-file placement computes a one-shot digest directly.
-        if pending.remaining == 1 {
+        if pending.remaining == 1 && pending.gaps.is_none() {
             return Ok(());
         }
         if self.active_hashers.len() == MAX_ACTIVE_HASHERS {
@@ -1047,6 +1106,7 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
                 .get_mut(&evicted)
                 .expect("active incomplete hasher");
             pending.hasher = None;
+            pending.gaps = None;
             pending.readback = true;
             pending
                 .readback_cause
@@ -1215,6 +1275,18 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
     // Called for incoming data AND idle receive timeouts. A slow pack must not
     // keep a small completed batch unpublished indefinitely.
     fn rebalance(&mut self, terminal: bool) {
+        if self.scheduling_feedback.is_some()
+            && (terminal || Instant::now() >= self.governor.deadline())
+        {
+            self.retention.snapshot(&mut self.progress.io);
+            let io = &mut self.progress.io;
+            self.scheduling_stats.pressure(
+                io,
+                self.governor.backlog >= self.writes.limit
+                    || self.unpublished_files >= MAX_UNPUBLISHED_FILES * 3 / 4
+                    || self.unpublished_bytes >= MAX_UNPUBLISHED_BYTES * 3 / 4,
+            );
+        }
         self.governor.update(
             &self.verification.jobs,
             &mut self.progress.io,
@@ -1313,7 +1385,13 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             };
         let rename_started = Instant::now();
         let shards = width.min(ready.len().div_ceil(8));
-        if self.can_overlap() && self.writes.limit > 1 && !self.governor.draining && shards > 1 {
+        if self.can_overlap()
+            && self.writes.limit > 1
+            && !self.governor.draining
+            && width > 1
+            && (shards > 1 || self.writes.active != 0 || self.governor.backlog != 0)
+        {
+            self.progress.io.overlapped_publications += 1;
             // Keep accepting unrelated placements while this cohort renames.
             // Its bytes and file credits stay charged until the barrier.
             let batch = self.verification.jobs.start(ready, shards, publish_file);
@@ -1567,7 +1645,7 @@ fn pack_jobs(
 }
 
 enum AssemblyMessage {
-    Chunk(String, Vec<u8>),
+    Chunk(String, Vec<u8>, Arc<decode::Fence>),
     Scheduling(Arc<scheduler::Feedback>),
     Flush,
     Finalize,
@@ -1658,6 +1736,7 @@ impl Drop for ScratchGuard {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_pack(
+    policy: ranges::Policy,
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
     plan: &RestorePlan,
@@ -1688,30 +1767,25 @@ async fn stream_pack(
             None,
         )?;
     }
-    let consumer = StreamConsumer::new(
+    let result = ranges::fetch(
+        policy,
+        provider,
+        &RemoteKey::new(&key),
+        &scratch.0,
         job,
         master,
-        sender.clone(),
-        Arc::clone(queue_wait_us),
-        Arc::clone(decode_stats),
-    )?;
-    let result = provider
-        .download_stream_observed(
-            &RemoteKey::new(&key),
-            &scratch.0,
-            &consumer,
-            observer
-                .as_ref()
-                .map(|observer| observer as &dyn DownloadObserver),
-        )
-        .await;
+        sender,
+        queue_wait_us,
+        decode_stats,
+        observer.as_ref().map(|o| o as &dyn DownloadObserver),
+    )
+    .await;
     if let Some(journal) = journal {
         match &result {
-            Ok(()) => {
-                let bytes = consumer.received_bytes();
+            Ok(bytes) => {
                 journal
                     .db
-                    .complete_streamed_pack(journal.operation_id, &key, bytes)?;
+                    .complete_streamed_pack(journal.operation_id, &key, *bytes)?;
             }
             Err(error) => {
                 let _ = journal.db.fail_sync_journal_item(
@@ -1722,7 +1796,7 @@ async fn stream_pack(
             }
         }
     }
-    result
+    result.map(|_| ())
 }
 
 /// Rolling concurrency, additionally bounded in bytes. Completed slots refill
@@ -1873,7 +1947,7 @@ async fn restore_pipelined_for_resources(
         journal,
         requested,
         resources,
-        scheduler::Mode::FileAware,
+        scheduler::Mode::Coordinated,
         on_progress,
     )
     .await
@@ -1896,7 +1970,9 @@ async fn restore_pipelined_with_scheduler(
     // Normalize the operation policy while retaining each explicit upper bound
     // when resources or pressure changed during manifest/index preparation.
     let (options, admission_io) = requested.resolve(resources, provider)?;
+    let setup_start = Instant::now();
     let scheduling_budget = admission_io.scheduling_memory_budget_bytes;
+    let reorder_limit = admission_io.reorder_budget_bytes;
     let scheduling_stats = Arc::new(scheduler::Stats::default());
     let worker_scheduling_stats = Arc::clone(&scheduling_stats);
     let plan = plan.into();
@@ -1955,6 +2031,7 @@ async fn restore_pipelined_with_scheduler(
                 }
             };
             pipeline.writes.limit = lanes.min(pipeline.verification.local_workers());
+            let mut held = VecDeque::with_capacity(pipeline.writes.limit);
             pipeline.rebalance(true);
             pipeline.queue_wait_us = worker_queue_wait_us;
             let _ = worker_decode_stats
@@ -1982,12 +2059,10 @@ async fn restore_pipelined_with_scheduler(
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err(StateError::Storage("restore cancelled".into()));
                 }
-                pipeline.governor.backlog = receiver.len();
-                if pipeline.writes.active >= pipeline.writes.limit {
-                    pipeline.join_write()?;
-                    continue;
-                }
-                let message = if let Ok(message) = receiver.try_recv() {
+                pipeline.governor.backlog = receiver.len() + held.len();
+                let message = if let Some(message) =
+                    pipeline.next_placement(&mut held, &mut receiver)?
+                {
                     Some(message)
                 } else {
                     if pipeline.writes.active == 0 && pipeline.publishing.is_some() {
@@ -2021,11 +2096,17 @@ async fn restore_pipelined_with_scheduler(
                         }
                         continue;
                     };
-                    message
+                    match message {
+                        Some(msg) => match pipeline.route_placement(&mut held, msg)? {
+                            Some(ready) => Some(ready),
+                            None => continue,
+                        },
+                        None => None,
+                    }
                 };
                 match message {
-                    Some(AssemblyMessage::Chunk(hash, plain)) => {
-                        pipeline.schedule_chunk(&hash, plain)?
+                    Some(AssemblyMessage::Chunk(hash, plain, fence)) => {
+                        pipeline.schedule_record(&hash, plain, Some(fence))?
                     }
                     Some(AssemblyMessage::Scheduling(feedback)) => {
                         pipeline.scheduling_feedback = Some(feedback);
@@ -2091,8 +2172,16 @@ async fn restore_pipelined_with_scheduler(
     })?;
     drop(needed);
     let total_packs = jobs.len();
+    let policy = ranges::Policy::prepare(
+        provider,
+        &jobs,
+        options.max_parallel_packs,
+        options.max_inflight_pack_bytes,
+        &decode_stats,
+    )
+    .await?;
     if let Some(journal) = journal {
-        for group in jobs.chunks(128) {
+        for group in jobs.chunks(512) {
             let mut entries = Vec::with_capacity(group.len());
             for job in group {
                 let mut entry = SyncJournalEntry::pending(
@@ -2107,6 +2196,7 @@ async fn restore_pipelined_with_scheduler(
                 // claim that already-reused files will be rewritten.
                 entry.detail_json = serde_json::json!({"stream_plan": {
                     "indexed_ciphertext_bytes": job.size,
+                    "selected_ciphertext_bytes": ranges::selected(job)?,
                     "requested_records": job.entries.len(),
                     "unique_plaintext_bytes": job.entries.iter().map(|entry| u64::from(entry.plaintext_len)).sum::<u64>(),
                     "selected_chunk_references": job.selected_chunk_references,
@@ -2129,6 +2219,7 @@ async fn restore_pipelined_with_scheduler(
         },
         scheduling_stats,
     );
+    scheduler.limits(options.max_parallel_packs, reorder_limit);
     drop(eligible);
     if let Some(feedback) = scheduler.feedback() {
         sender
@@ -2142,6 +2233,7 @@ async fn restore_pipelined_with_scheduler(
     } else {
         PACK_MAX
     };
+    let transfer_start = Instant::now();
     let transfer = run_controlled(
         Some(&control),
         options.max_parallel_packs,
@@ -2155,6 +2247,7 @@ async fn restore_pipelined_with_scheduler(
         },
         |job| {
             stream_pack(
+                policy,
                 provider,
                 master,
                 &plan,
@@ -2167,6 +2260,7 @@ async fn restore_pipelined_with_scheduler(
         },
     );
     let transfer_result = monitor_progress(transfer, &mut progress_rx, &mut on_progress).await;
+    let finalize_start = Instant::now();
     let completion_result = if transfer_result.is_ok() {
         async {
             sender
@@ -2218,6 +2312,12 @@ async fn restore_pipelined_with_scheduler(
         on_progress(sample)?;
     }
     report.packs_downloaded = total_packs;
+    // Wall-clock boundaries, unlike overlapping cumulative worker counters.
+    report.io.pipeline_setup_us = transfer_start.duration_since(setup_start).as_micros() as u64;
+    report.io.pipeline_transfer_us =
+        finalize_start.duration_since(transfer_start).as_micros() as u64;
+    report.io.pipeline_finalize_us = elapsed_us(finalize_start);
+    decode_stats.snapshot(&mut report.io);
     Ok(report)
 }
 

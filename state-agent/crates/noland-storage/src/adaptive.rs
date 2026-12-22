@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use noland_rclone_adapter::{RemoteErrorClass, TransferTuning};
+use noland_state_core::transfer_clock::BandwidthWindow;
 use noland_state_core::Result;
 
 /// A remote-error-controlled target with a separate, temporary local-pressure cap.
@@ -48,6 +49,9 @@ struct LocalPressure {
 struct Feedback {
     healthy: u32,
     last_remote_error: Option<Instant>,
+    upload: Option<BandwidthWindow>,
+    sent: u64,
+    restarts: u64,
 }
 
 const LOCAL_PRESSURE_COOLDOWN: Duration = Duration::from_secs(5);
@@ -175,6 +179,19 @@ impl AdaptivePermit<'_> {
 }
 
 impl AdaptiveConcurrency {
+    /// Seed a fresh limiter once. Never reset pressure, throttling or queued grants.
+    pub(crate) fn seed(&self, slots: usize) {
+        let mut state = self.lock_state();
+        if state.epoch == 0
+            && state.active == 0
+            && state.waiters.is_empty()
+            && state.local_pressure.is_none()
+        {
+            state.remote_target = slots.clamp(self.min, self.max);
+            state.current = state.remote_target;
+            state.epoch += 1;
+        }
+    }
     pub fn from_tuning(tuning: &TransferTuning) -> Arc<Self> {
         let max = tuning
             .max_parallel_uploads
@@ -276,6 +293,43 @@ impl AdaptiveConcurrency {
         self.record_success_at(bytes, elapsed, Instant::now());
     }
 
+    /// All pack processes feed one delivery clock, just like restore.
+    /// Count deltas once, including copies that beat the first stats tick.
+    pub(crate) fn upload_progress(&self, delta: u64, restart: bool) {
+        self.upload_progress_at(delta, restart, Instant::now());
+    }
+
+    fn upload_progress_at(&self, delta: u64, restart: bool, now: Instant) {
+        let wakers = {
+            let mut state = self.lock_state();
+            let target = state.remote_target;
+            if state.local_pressure.is_some()
+                || state.feedback.last_remote_error.is_some_and(|last| {
+                    now.saturating_duration_since(last) < REMOTE_RECOVERY_COOLDOWN
+                })
+            {
+                // A local disk cap is not evidence of a slower provider.
+                return;
+            }
+            let saturated = state.active >= state.current || state.backpressured;
+            let feedback = &mut state.feedback;
+            feedback.sent = feedback.sent.saturating_add(delta);
+            feedback.restarts = feedback.restarts.saturating_add(u64::from(restart));
+            if !saturated || delta == 0 {
+                return;
+            }
+            let window = feedback
+                .upload
+                .get_or_insert_with(|| BandwidthWindow::starting_at(self.max, target));
+            state.remote_target = window
+                .update(now, feedback.sent, feedback.restarts, false)
+                .max(self.min);
+            state.backpressured = false;
+            self.refresh_limit(&mut state)
+        };
+        wake_waiters(wakers);
+    }
+
     fn record_success_at(&self, bytes: u64, elapsed: Duration, now: Instant) {
         if bytes == 0 || elapsed.is_zero() {
             return;
@@ -284,7 +338,8 @@ impl AdaptiveConcurrency {
             let mut state = self.lock_state();
             let saturated = state.active >= state.current || state.backpressured;
             state.backpressured = false;
-            if state.local_pressure.is_some()
+            if state.feedback.upload.is_some()
+                || state.local_pressure.is_some()
                 || !saturated
                 || state.feedback.last_remote_error.is_some_and(|last| {
                     now.saturating_duration_since(last) < REMOTE_RECOVERY_COOLDOWN
@@ -318,6 +373,8 @@ impl AdaptiveConcurrency {
         let wakers = {
             let mut state = self.lock_state();
             if pressured {
+                state.feedback.upload = None;
+                state.feedback.restarts = 0;
                 state.local_pressure = Some(LocalPressure { quiet_since: None });
                 state.feedback.healthy = 0;
             } else if let Some(pressure) = &mut state.local_pressure {
@@ -341,6 +398,8 @@ impl AdaptiveConcurrency {
             let mut state = self.lock_state();
             state.feedback.healthy = 0;
             if class.is_retryable() {
+                state.feedback.upload = None;
+                state.feedback.restarts = 0;
                 state.feedback.last_remote_error = Some(now);
                 state.remote_target = if class.is_rate_limited() {
                     state.remote_target / 2
@@ -439,6 +498,28 @@ mod tests {
         fn wake_by_ref(self: &Arc<Self>) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn upload_window_keeps_only_productive_probes_and_respects_local_caps() {
+        let limiter = AdaptiveConcurrency::new(2, 1, 4);
+        let now = Instant::now();
+        let _first = acquire_now(&limiter, 2);
+        limiter.upload_progress_at(1, false, now);
+        limiter.upload_progress_at(100, false, now + Duration::from_secs(5));
+        assert_eq!(limiter.current(), 3);
+        let extra = acquire_now(&limiter, 1);
+        limiter.upload_progress_at(101, false, now + Duration::from_secs(10));
+        assert_eq!(limiter.current(), 2);
+        drop(extra);
+        limiter.upload_progress_at(100, false, now + Duration::from_secs(20));
+        let _extra = acquire_now(&limiter, 1);
+        limiter.upload_progress_at(130, false, now + Duration::from_secs(25));
+        assert_eq!(limiter.current(), 3);
+        limiter.observe_local_pressure_at(true, now + Duration::from_secs(26));
+        limiter.upload_progress_at(200, false, now + Duration::from_secs(31));
+        assert_eq!(limiter.current(), 2);
+        assert_eq!(limiter.active(), 3);
     }
 
     #[test]

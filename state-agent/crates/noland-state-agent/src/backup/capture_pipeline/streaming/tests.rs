@@ -812,7 +812,12 @@ async fn balanced_host_shrink_replay_uses_current_pools_without_changing_frozen_
         assert_eq!(prepared.checksums.get(&pack.pack_id), Some(&pack.checksum));
     }
     for (path, bytes) in &ciphertext {
-        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        assert!(!path.exists());
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(
+            &std::fs::read(root.join("remote").join(pack_key(id))).unwrap(),
+            bytes
+        );
     }
     assert_restored_sources(&prepared, &master, &root.join("remote"), &expected);
     std::fs::remove_dir_all(root).unwrap();
@@ -1484,6 +1489,17 @@ async fn ready_groups_refill_on_member_receipts_and_cancel_retry_keeps_frozen_ci
     drop(execute);
     assert_eq!(provider.active_groups.load(Ordering::SeqCst), 0);
     assert_eq!(provider.active.load(Ordering::SeqCst), 0);
+    for pack in &frozen {
+        let confirmed = agent
+            .db
+            .sync_journal_completed(operation, &pack_key(&pack.pack_id))
+            .unwrap();
+        assert_eq!(
+            pack.path.exists(),
+            !confirmed,
+            "only confirmed members may drain"
+        );
+    }
     provider.hold_first_groups = false;
     provider.hooks = None;
     let mut resumed = resume(&agent, &provider, &master, operation, &prepared);
@@ -1515,6 +1531,8 @@ async fn ready_groups_refill_on_member_receipts_and_cancel_retry_keeps_frozen_ci
     }
     let progress = agent.db.get_operation_progress(operation).unwrap().unwrap();
     let pipeline = &progress.detail_json["streaming_pipeline"];
+    assert_eq!(pipeline["retained_ciphertext_bytes"], 0);
+    assert!(pipeline["prepared_bytes"].as_u64().unwrap() > 0);
     assert_eq!(pipeline["peak_upload_group_size"], 2);
     assert!(pipeline["peak_reserved_bytes"].as_u64().unwrap() <= 4 * object_bytes);
     assert_eq!(provider.active_groups.load(Ordering::SeqCst), 0);
@@ -1648,7 +1666,11 @@ async fn frozen_unsealed_plan_one_byte_over_budget_is_retained_and_exact_boundar
     .expect("exact-boundary frozen plan did not resume")
     .unwrap();
     assert_eq!(resumed.checksums.get(&pack.pack_id), Some(&pack.checksum));
-    assert_eq!(std::fs::read(&pack.path).unwrap(), ciphertext);
+    assert!(!pack.path.exists());
+    assert_eq!(
+        std::fs::read(root.join("remote").join(pack_key(&pack.pack_id))).unwrap(),
+        ciphertext
+    );
     let uploads = provider.uploaded.lock().unwrap();
     assert_eq!(uploads.len(), 2);
     assert!(uploads
@@ -1730,7 +1752,11 @@ async fn frozen_sealed_pack_one_byte_over_budget_is_retained_and_exact_boundary_
         vec![(pack_key(&pack.pack_id), pack.checksum.clone())]
     );
     assert_eq!(resumed.checksums.get(&pack.pack_id), Some(&pack.checksum));
-    assert_eq!(std::fs::read(&pack.path).unwrap(), ciphertext);
+    assert!(!pack.path.exists());
+    assert_eq!(
+        std::fs::read(root.join("remote").join(pack_key(&pack.pack_id))).unwrap(),
+        ciphertext
+    );
     let progress = agent.db.get_operation_progress(operation).unwrap().unwrap();
     let pipeline = &progress.detail_json["streaming_pipeline"];
     assert_eq!(pipeline["peak_codecs"], 0);

@@ -105,6 +105,25 @@ impl Default for UploadAdmission {
 }
 
 pub struct CapturePermit<'a>(&'a UploadAdmission, usize);
+impl<'a> CapturePermit<'a> {
+    /// Re-enter through normal admission at a safe receipt boundary so long
+    /// ranges can yield a lane when a new grant is smaller.
+    pub fn rebalance(self) -> Self {
+        let admission = self.0;
+        let role = self.1;
+        let grants = admission.current();
+        let active = admission
+            .lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active;
+        if active[0] + active[1] <= (grants[0] + grants[1]).max(1) {
+            return self;
+        }
+        drop(self);
+        admission.acquire(role)
+    }
+}
 impl Drop for CapturePermit<'_> {
     fn drop(&mut self) {
         let mut lanes = self.0.lanes.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,10 +167,104 @@ impl UploadAdmission {
     }
 }
 
+// The existing governor still owns grants. This slower feedback loop only
+// tightens its upper bound. Never cancel an active stream or exceed admission.
+pub struct BandwidthWindow {
+    ceiling: usize,
+    pub peak: u64,
+    pub reductions: u64,
+    pub increases: u64,
+    limit: usize,
+    since: Option<Instant>,
+    cooldown: Option<Instant>,
+    bytes: u64,
+    restarts: u64,
+    previous: u64,
+    probe: Option<u64>,
+}
+
+impl BandwidthWindow {
+    pub fn new(ceiling: usize) -> Self {
+        Self {
+            ceiling,
+            peak: 0,
+            reductions: 0,
+            increases: 0,
+            limit: ceiling,
+            since: None,
+            cooldown: None,
+            bytes: 0,
+            restarts: 0,
+            previous: 0,
+            probe: None,
+        }
+    }
+
+    pub fn ceiling(&self) -> usize {
+        self.ceiling
+    }
+
+    pub fn starting_at(ceiling: usize, initial: usize) -> Self {
+        Self {
+            limit: initial.min(ceiling),
+            ..Self::new(ceiling)
+        }
+    }
+
+    pub fn update(&mut self, now: Instant, bytes: u64, restarts: u64, pressure: bool) -> usize {
+        if bytes == 0 {
+            return self.limit;
+        }
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            self.bytes = bytes;
+            return self.limit;
+        };
+        let elapsed = now.duration_since(since);
+        if elapsed < Duration::from_secs(5) {
+            return self.limit;
+        }
+        let delta = bytes.saturating_sub(self.bytes);
+        let rate = (delta as u128 * 1_000_000 / elapsed.as_micros()) as u64;
+        self.peak = self.peak.max(rate);
+        let retries = restarts.saturating_sub(self.restarts);
+        self.restarts = restarts;
+        self.bytes = bytes;
+        self.since = Some(now);
+        let previous = std::mem::replace(&mut self.previous, rate);
+        if self.cooldown.is_some_and(|until| now < until) || delta == 0 {
+            return self.limit;
+        }
+        let old = self.limit;
+        if retries >= 2 || (pressure && rate < previous.saturating_mul(9) / 10) {
+            self.limit = old
+                .saturating_sub(old.div_ceil(4))
+                .max(self.ceiling.div_ceil(2))
+                .min(old);
+            self.probe = None;
+        } else if let Some(before) = self.probe.take() {
+            if u128::from(rate) * 100 < u128::from(before) * 103 {
+                self.limit = old.saturating_sub(1).max(1);
+            }
+        } else if !pressure && retries == 0 && old < self.ceiling {
+            self.probe = Some(rate);
+            self.limit += 1;
+        }
+        if self.limit < old {
+            self.cooldown = Some(now + Duration::from_secs(10));
+            self.reductions += 1;
+        } else if self.limit > old {
+            self.increases += 1;
+        }
+        self.limit
+    }
+}
+
 pub struct UploadClock {
     clock: Clock,
     limits: [usize; 4],
     width: usize,
+    provider_slots: usize,
     backed_up: bool,
     lookahead: usize,
     closed: bool,
@@ -233,10 +346,17 @@ impl UploadClock {
             clock: Clock::new(Instant::now()),
             limits: [readers, capacity, codecs, slots],
             width: readers + codecs,
+            provider_slots: slots,
             backed_up: false,
             lookahead: capacity,
             closed: false,
         }
+    }
+
+    /// Allow one request to prepare behind active payloads while reducing
+    /// upstream work when the provider has throttled its actual grants.
+    pub fn provider_capacity(&mut self, slots: usize) {
+        self.provider_slots = slots.clamp(1, self.limits[3].max(1));
     }
 
     /// A saved automatic split is a single workspace budget. Explicit
@@ -286,25 +406,32 @@ impl UploadClock {
         let eof = closed && !self.closed;
         self.closed = closed;
         let [readers, capacity, codecs, slots] = self.limits;
-        if self.clock.update(&admission.grants, now, eof, |_| {
-            let congested = ready != 0 && transferring >= slots;
+        if self.clock.update(&admission.grants, now, eof, |old| {
+            let congested = !closed && ready != 0 && transferring >= self.provider_slots;
             let pressure = congested && self.backed_up;
             self.backed_up = congested;
+            // As on restore, follow runnable work and reclaim one lane per
+            // tick under sustained pressure. Keep a producer and a consumer.
+            let trim = |limit: usize, previous: usize| {
+                if !pressure {
+                    return limit;
+                }
+                let half = limit.div_ceil(2);
+                if ready < self.provider_slots.div_ceil(2) {
+                    half
+                } else {
+                    previous.saturating_sub(1).max(1).min(half)
+                }
+            };
             let mut read = if closed {
                 0
-            } else if pressure || (capture_queued && sealing >= codecs && codecs > 0) {
+            } else if !pressure && capture_queued && sealing >= codecs && codecs > 0 {
                 readers.div_ceil(2)
             } else {
-                readers
+                trim(readers, old.0[0] + old.0[1])
             };
-            // Avoid building a second full wave behind a saturated provider.
-            // Never withhold the last plan/codec or cut an outstanding group.
-            self.lookahead = if pressure {
-                capacity.div_ceil(2)
-            } else {
-                capacity
-            };
-            let mut seal = if pressure { codecs.div_ceil(2) } else { codecs };
+            self.lookahead = trim(capacity, self.lookahead);
+            let mut seal = trim(codecs, old.0[2]);
             if read + seal > self.width {
                 // The last producer and last consumer are liveness floors.
                 // Favor durable work already queued, lending its unused
@@ -315,6 +442,7 @@ impl UploadClock {
                     .min(self.width.saturating_sub(usize::from(read != 0)));
                 read = read.min(self.width.saturating_sub(seal));
             }
+            let slots = slots.min(self.provider_slots.saturating_add(1));
             let transfer = if closed || ready > 0 || transferring == 0 {
                 slots
             } else {
@@ -375,6 +503,55 @@ mod tests {
             assert_eq!(readers, remaining);
             assert_eq!(readers + codecs, 4);
         }
+    }
+
+    #[test]
+    fn provider_feedback_limits_new_work_without_revoking_active_slots() {
+        let admission = UploadAdmission::default();
+        let mut clock = UploadClock::new(4, 16, 4, 8);
+        let now = Instant::now();
+        clock.provider_capacity(2);
+        assert_eq!(
+            clock.sample_work(&admission, now, false, false, 1, 6, 2, 0)[3],
+            3
+        );
+        assert_eq!(
+            clock.sample_work(&admission, now + INTERVAL, false, false, 1, 3, 2, 0)[1],
+            8
+        );
+        clock.provider_capacity(16);
+        assert_eq!(
+            clock.sample_work(&admission, now + INTERVAL * 2, true, false, 1, 3, 2, 0)[3],
+            8
+        );
+    }
+
+    #[test]
+    fn sustained_ready_backlog_yields_lanes_and_starvation_restores_them() {
+        let admission = UploadAdmission::default();
+        let mut clock = UploadClock::new(29, 32, 30, 16).with_width(30);
+        let now = Instant::now();
+        for tick in 0..20 {
+            let [read, plans, seal, net] = clock.sample_work(
+                &admission,
+                now + INTERVAL * tick,
+                false,
+                false,
+                0,
+                16,
+                16,
+                1,
+            );
+            assert_eq!(net, 16);
+            assert!(read + seal <= 30 && read >= 1 && seal >= 1 && plans >= 1);
+            if tick == 19 {
+                assert_eq!((read, seal, plans), (1, 1, 1));
+            }
+        }
+        assert_eq!(
+            clock.sample_work(&admission, now + INTERVAL * 20, false, false, 0, 0, 0, 1),
+            [29, 32, 1, 16]
+        );
     }
 
     #[test]

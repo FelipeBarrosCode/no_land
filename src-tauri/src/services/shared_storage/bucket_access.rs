@@ -16,6 +16,62 @@ use crate::{
 };
 
 use super::rclone_adapter::{map_provider, to_input};
+use super::shared_storage_manager::ActiveSharedStorageProfile;
+use crate::models::application_bundle::SharedStorageTestResult;
+
+pub(crate) async fn test_faststore(
+    mut active: ActiveSharedStorageProfile,
+) -> SharedStorageTestResult {
+    let start = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
+        super::faststore::authorize(&mut active, true)
+            .await
+            .map_err(|_| "FastStore read authorization failed. Sign in again and retry.")?;
+        let bucket = active
+            .profile
+            .bucket
+            .as_deref()
+            .ok_or("Missing FastStore bucket.")?;
+        let input = to_input(
+            &active.profile.provider,
+            &active.credentials,
+            &active.provider_fields,
+            Some(bucket),
+            None,
+            "bucket_access",
+        )
+        .map_err(|_| "Invalid FastStore settings.")?;
+        s3::list(&listing_client()?, &input, bucket, "").await
+    })
+    .await
+    .unwrap_or(Err("The FastStore list request timed out."));
+    listing_result(result, start.elapsed())
+}
+
+fn listing_result(result: Result<(), &'static str>, elapsed: Duration) -> SharedStorageTestResult {
+    SharedStorageTestResult {
+        authenticated: result.is_ok(),
+        can_list: result.is_ok(),
+        repository_accessible: result.is_ok(),
+        can_read: false,
+        can_write: false,
+        can_delete_test_object: false,
+        latency_ms: Some(elapsed.as_millis() as u64),
+        error: result.err().map(String::from),
+    }
+}
+
+fn listing_client() -> Result<Client, &'static str> {
+    Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|_| "Could not start the automatic bucket access check.")
+}
 
 pub(crate) async fn check(context: &AppContext, profile_id: &str) -> Result<(), &'static str> {
     let state = context.load_state().await;
@@ -47,15 +103,7 @@ pub(crate) async fn check(context: &AppContext, profile_id: &str) -> Result<(), 
         .get(profile_id)
         .cloned()
         .ok_or("The saved storage credentials are unavailable. Reconnect the provider.")?;
-    let client = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|_| "Could not start the automatic bucket access check.")?;
+    let client = listing_client()?;
 
     tokio::time::timeout(Duration::from_secs(12), async {
         if *provider == StorageProvider::FastStore {
@@ -168,6 +216,16 @@ async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, &'stati
 #[cfg(test)]
 mod tests {
     use super::listing_prefix;
+
+    #[test]
+    fn faststore_listing_does_not_claim_write_or_object_read_access() {
+        let ok = super::listing_result(Ok(()), std::time::Duration::ZERO);
+        assert!(ok.can_list && ok.authenticated && ok.repository_accessible);
+        assert!(!ok.can_read && !ok.can_write && !ok.can_delete_test_object);
+        let denied = super::listing_result(Err("denied"), std::time::Duration::ZERO);
+        assert!(!denied.can_list && !denied.repository_accessible && !denied.authenticated);
+        assert_eq!(denied.error.as_deref(), Some("denied"));
+    }
 
     #[test]
     fn listing_stays_inside_the_saved_prefix() {

@@ -17,6 +17,8 @@ pub struct UploadTransferDiagnostics {
     pub controller_epoch: u64,
     pub attempt: u32,
     pub attempt_bytes: u64,
+    /// Upper bound from process startup to first nonzero stats tick, not RTT.
+    pub first_progress_us: Option<u64>,
     /// Rclone-reported payload bytes, including failed attempts (not protocol overhead).
     pub sent_bytes: u64,
     pub transfer_wait_us: u64,
@@ -92,11 +94,30 @@ impl RcloneStorage {
                 "invalid provider option {arg}"
             )));
         }
+        // Let the backend retry individual parts inside the live session.
+        // Outer retries still own object reconciliation and deadline handling.
+        let packs =
+            !objects.is_empty() && objects.iter().all(|o| o.key.as_str().starts_with("packs/"));
+        let part_retries = if packs
+            && args.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "--s3-chunk-size"
+                        | "--drive-chunk-size"
+                        | "--b2-chunk-size"
+                        | "--azureblob-chunk-size"
+                        | "--onedrive-chunk-size"
+                )
+            }) {
+            self.tuning.max_attempts.clamp(1, 3)
+        } else {
+            1
+        };
         args.extend([
             "--retries".into(),
             "1".into(),
             "--low-level-retries".into(),
-            "1".into(),
+            part_retries.to_string(),
             "--log-level".into(),
             "INFO".into(),
             "--stats".into(),
@@ -113,11 +134,18 @@ impl RcloneStorage {
             })
             .collect::<Result<HashMap<_, _>>>()?;
         let mut completed = HashSet::new();
-        let transfer_slots = policy.transfer_slots.max(1).min(objects.len().max(1));
+        // A single multipart object owns all its part slots. Its sibling
+        // parts must not be classified as independent faster peers.
+        let transfer_slots = policy.transfer_slots.max(1);
+        let initial_active = self.upload_limiter.active();
         let peer_context = |remaining: usize| {
             PeerContext::new(
                 self.upload_limiter.active(),
-                transfer_slots.min(remaining.max(1)),
+                if objects.len() == 1 {
+                    transfer_slots
+                } else {
+                    transfer_slots.min(remaining.max(1))
+                },
                 self.upload_limiter.epoch(),
             )
         };
@@ -135,7 +163,11 @@ impl RcloneStorage {
             self.retry_gate.wait_for_turn().await;
             diagnostics.retry_wait_us += stream::micros(wait.elapsed());
             diagnostics.attempt = attempt;
+            if packs && attempt > 1 {
+                self.upload_limiter.upload_progress(0, true);
+            }
             diagnostics.attempt_bytes = 0;
+            diagnostics.first_progress_us = None;
             let expected = sizes
                 .iter()
                 .filter(|(key, _)| !completed.contains(*key))
@@ -201,10 +233,14 @@ impl RcloneStorage {
                                     if line.len() > 256 * 1024 { return Err(StateError::Storage("oversized rclone progress record".into())); }
                                     let value = serde_json::from_str::<serde_json::Value>(&line).ok();
                                     if let Some(bytes) = value.as_ref().and_then(|v| v.get("stats")).and_then(|s| s.get("bytes")).and_then(|b| b.as_u64()) {
+                                        if bytes > 0 && diagnostics.first_progress_us.is_none() {
+                                            diagnostics.first_progress_us = Some(stream::micros(started.elapsed()));
+                                        }
                                         let delta = bytes.saturating_sub(diagnostics.attempt_bytes);
                                         diagnostics.attempt_bytes = diagnostics.attempt_bytes.max(bytes);
                                         diagnostics.sent_bytes = diagnostics.sent_bytes.saturating_add(delta);
                                         self.metrics.bytes_uploaded.fetch_add(delta, Ordering::Relaxed);
+                                        if packs && delta > 0 { self.upload_limiter.upload_progress(delta, false); }
                                         if delta > 0 { last_progress = Instant::now(); }
                                         let object_finalizing = value.as_ref().and_then(|v| v.get("stats")).and_then(|s| s.get("transferring")).and_then(|v| v.as_array()).is_some_and(|transfers| transfers.iter().any(|transfer| {
                                             transfer.get("percentage").and_then(|v| v.as_f64()).is_some_and(|percent| percent >= 100.0)
@@ -319,6 +355,9 @@ impl RcloneStorage {
                     .bytes_uploaded
                     .fetch_add(delta, Ordering::Relaxed);
                 diagnostics.sent_bytes += delta;
+                if packs {
+                    self.upload_limiter.upload_progress(delta, false);
+                }
                 diagnostics.attempt_bytes = attempt_copied;
             }
             let failure = match outcome {
@@ -387,6 +426,30 @@ impl RcloneStorage {
                     .saturating_sub(Duration::from_micros(
                         diagnostics.observer_us.saturating_sub(observer_before),
                     ));
+                // Reused objects, retries and observer stalls are not throughput.
+                if packs
+                    && attempt == 1
+                    && attempt_copied == expected
+                    && expected > 0
+                    && diagnostics.attempt_bytes == expected
+                    && diagnostics.local_io_wait_us == 0
+                {
+                    // One member finalizing does not imply the entire group
+                    // has sent its payload. Use end-to-end confirmed time.
+                    let confirmed = elapsed.saturating_sub(Duration::from_micros(
+                        diagnostics.observer_us.saturating_sub(observer_before),
+                    ));
+                    crate::link::observe(
+                        self.provider_kind,
+                        true,
+                        expected,
+                        confirmed,
+                        diagnostics
+                            .first_progress_us
+                            .map(|us| us.saturating_sub(250_000)),
+                        initial_active.div_ceil(transfer_slots),
+                    );
+                }
                 if sample_stable
                     && peer_context(objects.len().saturating_sub(completed.len()))
                         == initial_context
@@ -398,8 +461,12 @@ impl RcloneStorage {
                         initial_context,
                     );
                 }
-                self.upload_limiter
-                    .record_success(diagnostics.attempt_bytes / transfer_slots as u64, transfer);
+                if !packs {
+                    self.upload_limiter.record_success(
+                        diagnostics.attempt_bytes / transfer_slots as u64,
+                        transfer,
+                    );
+                }
             }
             return Ok(elapsed);
         }
@@ -601,6 +668,10 @@ echo '{"level":"info","object":"packs/test.pack","msg":"Copied (new)"}' >&2
             (last.attempt, last.sent_bytes, last.idle_restarts),
             (2, 11, 1)
         );
+        assert!(last.first_progress_us.is_some());
+        assert!(snapshots
+            .iter()
+            .any(|s| s.attempt == 2 && s.phase == "starting" && s.first_progress_us.is_none()));
         assert_eq!(storage.operation_metrics().bytes_uploaded, 11);
         assert_eq!(std::fs::read(&objects[0].local).unwrap(), b"12345678");
         std::fs::remove_dir_all(root).unwrap();

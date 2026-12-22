@@ -40,8 +40,8 @@ pub use pipeline::{
     restore_pipelined, PipelineIoMetrics, PipelineOptions, PipelineProgress, PipelineReport,
 };
 pub use planner::{
-    embed_restore_plan, plan_restore_priorities, restore_priority, RestorePlanEntry,
-    RestorePriority, RestorePriorityPlan, RestoreTarget, READY_TO_LAUNCH,
+    embed_restore_plan, pack_locality, plan_restore_priorities, priority_for, restore_priority,
+    RestorePlanEntry, RestorePriority, RestorePriorityPlan, RestoreTarget, READY_TO_LAUNCH,
 };
 pub use prerequisite::RestorePrerequisite;
 

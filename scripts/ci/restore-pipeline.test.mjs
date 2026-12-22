@@ -12,6 +12,7 @@ const production = path => read(path).split(/\n#\[cfg\(test\)\]\s*\nmod tests\s*
 const assembly = production('state-agent/crates/noland-restore/src/pipeline/assembly.rs');
 const restore = [
   production('state-agent/crates/noland-restore/src/pipeline.rs'),
+  production('state-agent/crates/noland-restore/src/pipeline/ranges.rs'),
   assembly,
   production('state-agent/crates/noland-restore/src/pipeline/verification.rs'),
 ].join('\n');
@@ -53,10 +54,13 @@ test('production agent uses one bounded restore pipeline, not tier-wide barriers
 });
 
 test('authenticated records go directly to destination partials without a decrypted CAS', () => {
+  assert.match(restore, /ranges::fetch\(/);
   assert.match(restore, /download_stream_observed/);
-  assert.match(assembly, /place\(file, cached, placement\.offset, bytes,/);
+  assert.match(assembly, /place\(file, handle, placement\.offset, payload, &self\.retention\)/);
+  assert.match(assembly, /let bytes = input\.bytes\(\);/);
   assert.match(assembly, /offset: placement\.offset,/);
-  assert.match(assembly, /handle\.seek\(SeekFrom::Start\(offset\)\)\?;\s*handle\.write_all\(bytes\)\?/);
+  assert.match(assembly, /write_at\(&handle, bytes, offset\)\?;\s*file\.last_write = Some\(written_identity\(&handle\)\?\)/);
+  assert.match(assembly, /file\.write_all_at\(bytes, offset\)/);
   assert.match(restore, /O_NOFOLLOW/);
   assert.doesNotMatch(restore, /materialized\/\.chunks|extract_missing\(/);
   assert.match(pack, /\.decrypt_in_place\(&nonce, entry\.chunk_hash\.as_bytes\(\), stored\)\?/u);

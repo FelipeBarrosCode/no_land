@@ -384,6 +384,7 @@ impl WritePressure {
 }
 
 pub(super) struct Governor {
+    bandwidth: bandwidth::Window,
     pub writes: WritePressure,
     clock: Clock,
     downloads: usize,
@@ -397,6 +398,7 @@ impl Governor {
     pub fn new(downloads: usize, width: usize) -> Self {
         Self {
             clock: Clock::new(Instant::now()),
+            bandwidth: bandwidth::Window::new(downloads),
             writes: Default::default(),
             downloads,
             width,
@@ -428,12 +430,27 @@ impl Governor {
                     || bytes >= MAX_UNPUBLISHED_BYTES * 3 / 4;
                 // Don't penalize a single large file or a transient full queue.
                 let pressure = full && self.backlog > 0;
+                let ceiling = self.bandwidth.update(
+                    Instant::now(),
+                    &mut io.transfer,
+                    pressure
+                        || self.writes.staged()
+                        || q.decode.len() >= self.downloads
+                        || (io.reorder_budget_bytes > 0
+                            && io.reorder_current_bytes
+                                >= io.reorder_budget_bytes - io.reorder_budget_bytes / 4)
+                        || io.io_pressure
+                        || q.checks.len() >= jobs.verify_limit,
+                );
                 let net = if self.draining {
                     0
                 } else if pressure && self.pressure {
-                    old.0[0].saturating_sub(1).max(self.downloads.div_ceil(2))
+                    old.0[0]
+                        .saturating_sub(1)
+                        .max(self.downloads.div_ceil(2))
+                        .min(ceiling)
                 } else {
-                    self.downloads
+                    ceiling
                 };
                 self.pressure = pressure;
                 let publishing = ready + q.publication.len() + q.active[2];

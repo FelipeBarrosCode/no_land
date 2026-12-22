@@ -12,6 +12,22 @@ use std::{
 };
 use tokio::sync::Barrier;
 
+#[tokio::test]
+async fn append_only_claims_release_without_deleting_and_restore_without_writing() {
+    let p = Provider { append_only: true, ..Default::default() };
+    let master = MasterKey::generate();
+    let writer = RepositoryGuard::acquire(&p,&master,Uuid::new_v4(),"first").await.unwrap();
+    assert!(RepositoryGuard::acquire(&p,&master,Uuid::new_v4(),"second").await.is_err());
+    writer.release().await.unwrap();
+    assert!(repository_activities(&p,&master).await.unwrap().is_empty());
+    let count = p.data.lock().unwrap().objects.len();
+    assert_eq!(count,2);
+    let read = RepositoryGuard::acquire_for_instance(&p,&master,Uuid::new_v4(),"reader",Uuid::new_v4(),RepositoryAccess::RestoreRead).await.unwrap();
+    read.release().await.unwrap();
+    assert_eq!(p.data.lock().unwrap().objects.len(),count);
+    RepositoryGuard::acquire(&p,&master,Uuid::new_v4(),"next").await.unwrap().release().await.unwrap();
+}
+
 #[derive(Clone, Copy, Default)]
 enum ActivityListing {
     #[default]
@@ -36,6 +52,7 @@ struct Data {
 
 #[derive(Default)]
 struct Provider {
+    append_only: bool,
     data: Mutex<Data>,
     claim_barrier: Option<Barrier>,
     listing_barrier: Option<Barrier>,
@@ -90,6 +107,7 @@ impl Provider {
 
 #[async_trait]
 impl SharedStorageProvider for Provider {
+    fn append_only_repository(&self) -> bool { self.append_only }
     async fn health_check(&self) -> Result<Health> {
         Ok(Health {
             ok: true,
@@ -202,7 +220,8 @@ impl SharedStorageProvider for Provider {
         {
             let mut data = self.data.lock().unwrap();
             data.writes.push(key.as_str().into());
-            assert!(data.objects.insert(key.as_str().into(), bytes).is_none());
+            let previous = data.objects.insert(key.as_str().into(), bytes);
+            assert!(previous.is_none() || self.append_only);
         }
         if key.as_str().starts_with("maintenance/activity/") {
             let pending = self.pending_after_claim.lock().unwrap().take();

@@ -96,6 +96,13 @@ fn library(
     paths: &[String],
     name: &str,
 ) -> Option<PathBuf> {
+    if let Some(relative) = name
+        .strip_prefix("$ORIGIN/")
+        .or_else(|| name.strip_prefix("${ORIGIN}/"))
+    {
+        let guest = origin.join(relative.trim_start_matches('/'));
+        return guest_file(root, Some(app), &guest);
+    }
     let mut dirs: Vec<PathBuf> = paths
         .iter()
         .filter_map(|path| {
@@ -337,6 +344,20 @@ pub fn update(store: &Store, approved: bool) -> Result<UpdateResult> {
     invoke(store, "update", &image, &[])
 }
 
+/// Resolve known dependencies for every launch route. Optional plugins and
+/// vendor libraries absent from Ubuntu should not block an otherwise usable app.
+pub fn prepare_launch(store: &Store, id: &str) -> Result<Vec<String>> {
+    let _app_lock = crate::portable::lock(store, id)?;
+    let mut plan = inspect_locked(store, id)?;
+    if !plan.packages.is_empty() {
+        let lock = store.lock()?;
+        invoke(store, "install", &plan.image_id, &plan.packages)?;
+        drop(lock);
+        plan = inspect_locked(store, id)?;
+    }
+    Ok(plan.missing_libraries)
+}
+
 pub fn install_prerequisites(
     store: &Store,
     app_id: &str,
@@ -410,6 +431,42 @@ mod tests {
     }
 
     #[test]
+    fn origin_relative_helper_resolves_inside_guest_and_never_becomes_a_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("image");
+        let app = temp.path().join("payload");
+        fs::create_dir_all(app.join("python/bin")).unwrap();
+        fs::create_dir_all(app.join("python/lib")).unwrap();
+        let helper = app.join("python/bin/tool");
+        let dependency = app.join("python/lib/libpython3.13.so.1.0");
+        fs::write(&dependency, b"bundled").unwrap();
+        fs::write(
+            &helper,
+            crate::elf::tests::elf(b"$ORIGIN/../lib/libpython3.13.so.1.0\0"),
+        )
+        .unwrap();
+        let requirements = elf::inspect(&helper).unwrap();
+        assert_eq!(
+            library(
+                &root,
+                &app,
+                Path::new("/app/python/bin"),
+                &[],
+                &requirements.needed[0]
+            ),
+            Some(dependency)
+        );
+        assert!(library(
+            &root,
+            &app,
+            Path::new("/app/python/bin"),
+            &[],
+            "$ORIGIN/../../../etc/passwd"
+        )
+        .is_none());
+    }
+
+    #[test]
     fn inspection_and_prerequisite_installation_respect_the_active_application_lock() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::from_paths(crate::store::StorePaths {
@@ -434,7 +491,11 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(catalog.schema, 1);
-        assert!(catalog.libraries.len() > 50);
+        assert_eq!(catalog.libraries["libgsl.so.27"], "libgsl27");
+        assert_eq!(
+            catalog.libraries["libwebkit2gtk-4.1.so.0"],
+            "libwebkit2gtk-4.1-0"
+        );
         for (name, package) in catalog.libraries {
             assert!(name.starts_with("lib") && !name.contains('/'));
             assert!(

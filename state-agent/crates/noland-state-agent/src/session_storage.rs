@@ -179,6 +179,15 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     ) -> Result<RemoteMeta> {
         self.inner.put_small_versioned(bytes, key).await
     }
+    async fn prepare_upload(&self, bytes: u64) -> Option<noland_storage::link::Profile> {
+        self.inner.prepare_upload(bytes).await
+    }
+    fn upload_feedback(&self) -> Option<noland_storage::link::Profile> {
+        self.inner.upload_feedback()
+    }
+    async fn prepare_download(&self, bytes: u64) -> Option<noland_storage::link::Profile> {
+        self.inner.prepare_download(bytes).await
+    }
     fn supports_streaming_downloads(&self) -> bool {
         self.inner.supports_streaming_downloads()
     }
@@ -265,6 +274,7 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     fn storage_identity(&self) -> Option<ProviderRootIdentity> {
         Some(self.identity.clone())
     }
+    fn append_only_repository(&self) -> bool { self.inner.append_only_repository() }
     fn operation_metrics(&self) -> StorageOperationMetrics {
         self.inner.operation_metrics()
     }

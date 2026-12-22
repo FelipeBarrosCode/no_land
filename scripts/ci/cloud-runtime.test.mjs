@@ -52,8 +52,9 @@ test('runtime maintenance is restricted to isolated Ubuntu images and approved p
   assert.doesNotMatch(helper, /--allow-unauthenticated|--allow-insecure-repositories|shell=True/);
   const gui = read('runtime-agent/src/gui.py');
   assert.match(gui, /Update Runtime/);
-  assert.match(gui, /"--expected-plan", plan\["approvalDigest"\]/);
-  assert.match(gui, /Install app prerequisites\?/);
+  assert.match(gui, /"launch", "--app-id"/);
+  assert.match(read('runtime-agent/src/engine.rs'), /maintenance::prepare_launch/);
+  assert.match(read('runtime-agent/src/maintenance.rs'), /invoke\(store, "install"/);
 });
 
 test('provisioned images contain the Wayland server ABI needed by NVIDIA EGL', () => {

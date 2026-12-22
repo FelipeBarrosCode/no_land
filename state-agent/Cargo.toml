@@ -32,7 +32,7 @@ rust-version = "1.89"
 aes = "0.8"
 async-trait = "0.1"
 base64 = "0.22"
-blake3 = "1.5"
+blake3 = "1.8.6"
 bytes = "1.7"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }

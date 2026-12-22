@@ -182,7 +182,7 @@ fn associations(
          INSERT INTO path_associations (path_id, app_id, confidence, persistence_class,
              semantic_role, evidence_json, first_seen_at, last_seen_at)
          SELECT p.path_id, ?1, ?2, i.persistence_class, i.semantic_role, i.evidence_json, ?3, ?3
-         FROM input i JOIN paths p ON p.canonical_path=i.canonical_path WHERE true ORDER BY i.ordinal
+         FROM input i CROSS JOIN paths p ON p.canonical_path=i.canonical_path WHERE true ORDER BY i.ordinal
          ON CONFLICT(path_id, app_id) DO UPDATE SET confidence=excluded.confidence,
              persistence_class=excluded.persistence_class, semantic_role=excluded.semantic_role,
              evidence_json=excluded.evidence_json, last_seen_at=excluded.last_seen_at",
@@ -209,6 +209,18 @@ fn prior_evidence_sql(rows: usize) -> String {
     )
 }
 
+fn blocked_sql(rows: usize) -> String {
+    // Drive the composite primary key from the bounded input, even without
+    // ANALYZE statistics. Never rescan an app's existing rows per batch.
+    format!(
+        "WITH input(ordinal, logical_root, relative_path) AS (VALUES {})
+         SELECT i.ordinal FROM input i CROSS JOIN file_state_index s
+         ON s.app_id=?1 AND s.logical_root=i.logical_root AND s.relative_path=i.relative_path
+         WHERE s.trust_state IN ('DIRTY','MISSING')",
+        placeholders(rows, 2, 2),
+    )
+}
+
 fn file_states(
     conn: &Connection,
     app_id: &AppId,
@@ -223,13 +235,7 @@ fn file_states(
     for state in states {
         values.extend([text(&state.logical_root), text(&state.relative_path)]);
     }
-    let sql = format!(
-        "WITH input(ordinal, logical_root, relative_path) AS (VALUES {})
-         SELECT i.ordinal FROM input i JOIN file_state_index s
-         ON s.app_id=?1 AND s.logical_root=i.logical_root AND s.relative_path=i.relative_path
-         WHERE s.trust_state IN ('DIRTY','MISSING')",
-        placeholders(states.len(), 2, 2),
-    );
+    let sql = blocked_sql(states.len());
     let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
     let mut rows = stmt
         .query(params_from_iter(values.iter().copied().map(SqlValue)))
@@ -326,14 +332,18 @@ fn file_states(
         .map_err(db_err)?
         .execute(params_from_iter(values.iter().copied().map(SqlValue)))
         .map_err(db_err)?;
+    // SQLite takes the bare columns from the row containing the sole MAX.
+    // Ordinals are unique, so the last verified input wins without a
+    // correlated scan for every candidate.
     let sql = format!(
-        "{input}
+        "{input}, latest AS (
+            SELECT *, MAX(ordinal) AS last_verified FROM input
+            WHERE verified=1 GROUP BY canonical_path
+        )
         UPDATE paths SET logical_root=i.logical_root, relative_path=i.relative_path,
             file_type=i.file_type, size=i.size, mtime_ns=i.mtime_ns, inode=i.inode,
             mount_id=i.mount_id, mode=i.mode, content_hash=i.content_hash, last_scanned_at=?2
-        FROM input i WHERE paths.canonical_path=i.canonical_path AND i.verified=1
-            AND i.ordinal=(SELECT MAX(last.ordinal) FROM input last
-                WHERE last.canonical_path=i.canonical_path AND last.verified=1)"
+        FROM latest i WHERE paths.canonical_path=i.canonical_path"
     );
     conn.prepare_cached(&sql)
         .map_err(db_err)?
