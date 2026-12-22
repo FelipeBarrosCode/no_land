@@ -2128,21 +2128,7 @@ QOS_BANDWIDTH_MBIT="{qos_bandwidth_mbit}"
 QOS_DIFFSERV_PROFILE="{qos_diffserv_profile}"
 DSCP_ENABLED="{dscp_enabled}"
 
-detect_bandwidth_mbit() {{
-  if [ "$QOS_BANDWIDTH_MBIT" -gt 0 ] 2>/dev/null; then
-    printf '%s' "$QOS_BANDWIDTH_MBIT"
-    return
-  fi
-
-  local speed
-  speed="$(cat "/sys/class/net/$EGRESS_IF/speed" 2>/dev/null || true)"
-  if [ -n "$speed" ] && [ "$speed" -gt 0 ] 2>/dev/null; then
-    awk -v raw="$speed" 'BEGIN {{ capped=int(raw * 0.90); if (capped < 100) capped=100; if (capped > 5000) capped=5000; printf "%d", capped }}'
-    return
-  fi
-
-  printf '900'
-}}
+{queue_policy}
 
 apply_dscp_rules() {{
   [ "$DSCP_ENABLED" = "1" ] || return 0
@@ -2167,19 +2153,13 @@ apply_dscp_rules() {{
   fi
 }}
 
-RATE_MBIT="$(detect_bandwidth_mbit)"
-
-if [ "$QOS_MODE" = "cake" ] && tc qdisc replace dev "$EGRESS_IF" root cake bandwidth "${{RATE_MBIT}}mbit" "$QOS_DIFFSERV_PROFILE" nat 2>/dev/null; then
-  echo "Applied CAKE on $EGRESS_IF at ${{RATE_MBIT}}mbit with $QOS_DIFFSERV_PROFILE"
-else
-  tc qdisc replace dev "$EGRESS_IF" root fq_codel || true
-  echo "Applied fq_codel fallback on $EGRESS_IF"
-fi
+apply_queue_policy || exit 1
 
 apply_dscp_rules || true
 tc -s qdisc show dev "$EGRESS_IF"
 iptables -t mangle -S OUTPUT 2>/dev/null | grep -E '47998:48010|47989|47990|47984' || true
 "#,
+            queue_policy = QUEUE_POLICY,
             qos_mode = self.defaults.qos_mode,
             qos_bandwidth_mbit = self.defaults.qos_bandwidth_mbit,
             qos_diffserv_profile = self.defaults.qos_diffserv_profile,
@@ -2249,13 +2229,9 @@ tc qdisc show dev "$EGRESS_IF"
     ) -> AppResult<()> {
         let iface = self.defaults.server_interface_name.clone();
         let nic = primary_interface.to_string();
-        let qos_mode = self.defaults.qos_mode.clone();
-        let qos_bandwidth_mbit = self.defaults.qos_bandwidth_mbit;
-        let qos_diffserv_profile = self.defaults.qos_diffserv_profile.clone();
-        let dscp_enabled = if self.defaults.dscp_enabled { 1 } else { 0 };
-
+        // Reapply the installed policy after routing changes, exactly as on boot.
         let command = format!(
-            "sudo bash -lc 'RATE_MBIT={qos_bandwidth_mbit}; if [ \"$RATE_MBIT\" -le 0 ] 2>/dev/null; then LINK_SPEED=$(cat /sys/class/net/{nic}/speed 2>/dev/null || true); if [ -n \"$LINK_SPEED\" ] && [ \"$LINK_SPEED\" -gt 0 ] 2>/dev/null; then RATE_MBIT=$(awk -v raw=\"$LINK_SPEED\" \"BEGIN {{ capped=int(raw * 0.90); if (capped < 100) capped=100; if (capped > 5000) capped=5000; printf \\\"%d\\\", capped }}\"); else RATE_MBIT=900; fi; fi; if [ \"{qos_mode}\" = \"cake\" ] && tc qdisc replace dev {nic} root cake bandwidth \"${{RATE_MBIT}}mbit\" {qos_diffserv_profile} nat 2>/dev/null; then echo qos=cake rate=${{RATE_MBIT}}mbit; else tc qdisc replace dev {nic} root fq_codel; echo qos=fq_codel; fi; if [ \"{dscp_enabled}\" = \"1\" ]; then if command -v iptables >/dev/null 2>&1; then iptables -t mangle -D OUTPUT -p udp --dport 47998:48010 -j DSCP --set-dscp-class CS4 2>/dev/null || true; iptables -t mangle -D OUTPUT -p tcp -m multiport --dports 47989,47990,47984 -j DSCP --set-dscp-class AF21 2>/dev/null || true; iptables -t mangle -D OUTPUT -p udp -m multiport --dports 47989,47990,47984 -j DSCP --set-dscp-class AF21 2>/dev/null || true; iptables -t mangle -A OUTPUT -p udp --dport 47998:48010 -j DSCP --set-dscp-class CS4; iptables -t mangle -A OUTPUT -p tcp -m multiport --dports 47989,47990,47984 -j DSCP --set-dscp-class AF21; iptables -t mangle -A OUTPUT -p udp -m multiport --dports 47989,47990,47984 -j DSCP --set-dscp-class AF21; fi; fi; (sudo ethtool -C {nic} rx-usecs 0 tx-usecs 0 || true); sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null; sudo sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null; sudo sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null; sudo sysctl -w net.ipv4.conf.{nic}.rp_filter=0 >/dev/null; sudo sysctl -w net.ipv4.conf.{iface}.rp_filter=0 >/dev/null'"
+            "sudo bash -lc '/usr/local/bin/noland-apply-qdisc.sh || exit 1; (ethtool -C {nic} rx-usecs 0 tx-usecs 0 || true); sysctl -w net.ipv4.ip_forward=1 >/dev/null; sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null; sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null; sysctl -w net.ipv4.conf.{nic}.rp_filter=0 >/dev/null; sysctl -w net.ipv4.conf.{iface}.rp_filter=0 >/dev/null'"
         );
 
         let output = {
@@ -3105,6 +3081,28 @@ fn strip_cidr(ip: &str) -> String {
     ip.split('/').next().unwrap_or(ip).to_string()
 }
 
+const QUEUE_POLICY: &str = r#"apply_queue_policy() {
+  local speed rate="$QOS_BANDWIDTH_MBIT"
+  local -a shaping=(unlimited)
+  if [ "$rate" -eq 0 ]; then
+    speed="$(cat "/sys/class/net/$EGRESS_IF/speed" 2>/dev/null || true)"
+    if [ "$speed" -gt 0 ] 2>/dev/null; then
+      rate=$((speed * 90 / 100))
+      if [ "$rate" -lt 100 ]; then rate=100; fi
+      if [ "$rate" -gt 5000 ]; then rate=5000; fi
+    fi
+  fi
+  # Virtual NICs often report -1. Keep CAKE's priority queues without
+  # imposing an arbitrary uplink rate on the entire instance.
+  if [ "$rate" -gt 0 ]; then shaping=(bandwidth "${rate}mbit"); fi
+  if [ "$QOS_MODE" = cake ] && tc qdisc replace dev "$EGRESS_IF" root cake "${shaping[@]}" "$QOS_DIFFSERV_PROFILE" nat 2>/dev/null; then
+    echo "Applied CAKE on $EGRESS_IF: ${shaping[*]} with $QOS_DIFFSERV_PROFILE"
+  else
+    tc qdisc replace dev "$EGRESS_IF" root fq_codel || return 1
+    echo "Applied fq_codel fallback on $EGRESS_IF"
+  fi
+}"#;
+
 fn shell_single_quote_escape(content: &str) -> String {
     content.replace('\'', "'\"'\"'")
 }
@@ -3125,6 +3123,44 @@ fn validate_firewall_interface(interface: &str) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn queue_policy_handles_virtual_links_and_configured_rates() {
+        for (speed, configured, expected) in [
+            ("-1", "0", "unlimited"),
+            ("", "0", "unlimited"),
+            ("0", "0", "unlimited"),
+            ("1000", "0", "bandwidth 900mbit"),
+            ("10000", "0", "bandwidth 5000mbit"),
+            ("-1", "750", "bandwidth 750mbit"),
+            ("1000", "1250", "bandwidth 1250mbit"),
+        ] {
+            let script = format!(
+                r#"set -eu
+{}
+cat() {{ echo "$SPEED"; }}
+tc() {{ echo "$*"; }}
+EGRESS_IF=ens3 QOS_MODE=cake QOS_DIFFSERV_PROFILE=diffserv4 apply_queue_policy"#,
+                super::QUEUE_POLICY
+            );
+            let output = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .env("SPEED", speed)
+                .env("QOS_BANDWIDTH_MBIT", configured)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap(),
+                format!("qdisc replace dev ens3 root cake {expected} diffserv4 nat")
+            );
+        }
+    }
+
     use std::path::Path;
 
     #[cfg(not(unix))]

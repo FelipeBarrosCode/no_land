@@ -38,7 +38,7 @@ fn list_request(
     now: DateTime<Utc>,
 ) -> Result<RequestBuilder, &'static str> {
     let provider = input.provider;
-    if provider == ProviderKind::CloudflareR2
+    if matches!(provider, ProviderKind::CloudflareR2 | ProviderKind::FastStore)
         && !input
             .fields
             .get("account_id")

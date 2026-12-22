@@ -43,6 +43,8 @@ pub enum ProviderKind {
     AmazonS3,
     BackblazeB2,
     CloudflareR2,
+    #[serde(rename = "faststore")]
+    FastStore,
     Wasabi,
     DigitalOceanSpaces,
     GenericS3,
@@ -64,6 +66,7 @@ impl ProviderKind {
             Self::AmazonS3 => "amazon_s3",
             Self::BackblazeB2 => "backblaze_b2",
             Self::CloudflareR2 => "cloudflare_r2",
+            Self::FastStore => "faststore",
             Self::Wasabi => "wasabi",
             Self::DigitalOceanSpaces => "digitalocean_spaces",
             Self::GenericS3 => "generic_s3",
@@ -83,6 +86,7 @@ impl ProviderKind {
         match self {
             Self::AmazonS3
             | Self::CloudflareR2
+            | Self::FastStore
             | Self::Wasabi
             | Self::DigitalOceanSpaces
             | Self::GenericS3 => "s3",
@@ -104,6 +108,7 @@ impl ProviderKind {
             Self::AmazonS3 => "Amazon S3",
             Self::BackblazeB2 => "Backblaze B2",
             Self::CloudflareR2 => "Cloudflare R2",
+            Self::FastStore => "FastStore",
             Self::Wasabi => "Wasabi",
             Self::DigitalOceanSpaces => "DigitalOcean Spaces",
             Self::GenericS3 => "Generic S3",
@@ -124,6 +129,7 @@ impl ProviderKind {
             "amazon_s3" | "AmazonS3" => Self::AmazonS3,
             "backblaze_b2" | "BackblazeB2" => Self::BackblazeB2,
             "cloudflare_r2" | "CloudflareR2" => Self::CloudflareR2,
+            "faststore" | "FastStore" => Self::FastStore,
             "wasabi" | "Wasabi" => Self::Wasabi,
             "digitalocean_spaces" | "DigitalOceanSpaces" => Self::DigitalOceanSpaces,
             "generic_s3" | "GenericS3" => Self::GenericS3,
@@ -153,6 +159,7 @@ impl ProviderKind {
             Self::BackblazeB2
                 | Self::AmazonS3
                 | Self::CloudflareR2
+                | Self::FastStore
                 | Self::Wasabi
                 | Self::DigitalOceanSpaces
                 | Self::GenericS3

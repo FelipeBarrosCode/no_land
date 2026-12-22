@@ -108,9 +108,8 @@ pub(super) fn to_input(
 
 pub(super) fn map_provider(provider: &StorageProvider) -> AppResult<ProviderKind> {
     Ok(match provider {
-        // FastStore owns authentication and repository provisioning. Its data
-        // plane is R2, including the existing multipart and transfer budgets.
-        StorageProvider::FastStore => ProviderKind::CloudflareR2,
+        // Keep the FastStore profile through scheduling; the adapter supplies R2 transport.
+        StorageProvider::FastStore => ProviderKind::FastStore,
         StorageProvider::AmazonS3 => ProviderKind::AmazonS3,
         StorageProvider::BackblazeB2 => ProviderKind::BackblazeB2,
         StorageProvider::CloudflareR2 => ProviderKind::CloudflareR2,
@@ -181,7 +180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn faststore_preserves_r2_transfer_profile_and_repository_layout() {
+    fn faststore_uses_its_own_profile_and_preserves_r2_repository_layout() {
         let credentials = StorageCredential::S3 {
             access_key_id: "temporary-access".into(),
             secret_access_key: "temporary-secret".into(),
@@ -201,7 +200,7 @@ mod tests {
             "operation",
         )
         .unwrap();
-        assert_eq!(session.provider, "cloudflare_r2");
+        assert_eq!(session.provider, "faststore");
         assert_eq!(session.root, "managed-games/repository");
         assert!(session
             .config_ini
@@ -215,11 +214,11 @@ mod tests {
         assert!(tuning
             .rclone_backend_args
             .windows(2)
-            .any(|args| args == ["--s3-chunk-size", "32M"]));
+            .any(|args| args == ["--s3-chunk-size", "16M"]));
         assert!(tuning
             .rclone_backend_args
             .windows(2)
-            .any(|args| args == ["--s3-upload-concurrency", "2"]));
+            .any(|args| args == ["--s3-upload-concurrency", "4"]));
     }
 
     #[test]

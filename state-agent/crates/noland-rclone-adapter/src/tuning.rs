@@ -587,6 +587,7 @@ mod tests {
             (ProviderKind::AmazonS3, 32),
             (ProviderKind::BackblazeB2, 32),
             (ProviderKind::CloudflareR2, 32),
+            (ProviderKind::FastStore, 32),
             (ProviderKind::Wasabi, 32),
             (ProviderKind::DigitalOceanSpaces, 32),
             (ProviderKind::GenericS3, 32),

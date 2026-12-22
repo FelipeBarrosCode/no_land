@@ -46,6 +46,7 @@ impl ProviderTransferConfig {
         let capabilities = ProviderCapabilities::for_provider(provider);
         let options = match provider {
             ProviderKind::AmazonS3
+            | ProviderKind::FastStore
             | ProviderKind::CloudflareR2
             | ProviderKind::Wasabi
             | ProviderKind::DigitalOceanSpaces
@@ -84,6 +85,8 @@ pub struct ProviderCapabilities {
     pub max_download_concurrency: usize,
     pub estimated_memory_per_transfer: u64,
     pub preferred_remote_object_size: Option<u64>,
+    /// Minimum object size for parallel parts on backends with weighted admission.
+    pub multipart_cutoff: Option<u64>,
 }
 
 impl ProviderCapabilities {
@@ -92,6 +95,7 @@ impl ProviderCapabilities {
             provider,
             ProviderKind::AmazonS3
                 | ProviderKind::BackblazeB2
+                | ProviderKind::FastStore
                 | ProviderKind::CloudflareR2
                 | ProviderKind::Wasabi
                 | ProviderKind::DigitalOceanSpaces
@@ -110,7 +114,7 @@ impl ProviderCapabilities {
             max_download_concurrency,
             estimated_memory_per_transfer,
         ) = match provider {
-            ProviderKind::BackblazeB2 => (16, 32, 16, 32, 128 * MIB),
+            ProviderKind::BackblazeB2 | ProviderKind::FastStore => (16, 32, 16, 32, 128 * MIB),
             ProviderKind::AmazonS3
             | ProviderKind::CloudflareR2
             | ProviderKind::Wasabi
@@ -142,7 +146,21 @@ impl ProviderCapabilities {
             preferred_download_concurrency,
             max_download_concurrency,
             estimated_memory_per_transfer,
-            preferred_remote_object_size: None,
+            preferred_remote_object_size: match provider {
+                ProviderKind::FastStore | ProviderKind::CloudflareR2 => Some(96 * MIB),
+                _ => None,
+            },
+            multipart_cutoff: match provider {
+                ProviderKind::FastStore | ProviderKind::CloudflareR2 => Some(128 * MIB),
+                ProviderKind::AmazonS3
+                | ProviderKind::Wasabi
+                | ProviderKind::DigitalOceanSpaces
+                | ProviderKind::GenericS3
+                | ProviderKind::BackblazeB2 => Some(64 * MIB),
+                // Azure switches to block uploads above its configured chunk size.
+                ProviderKind::AzureBlob => Some(8 * MIB),
+                _ => None,
+            },
         }
     }
 }
@@ -159,6 +177,13 @@ impl TransferProfile {
     pub fn for_provider(provider: ProviderKind, backend_type: &str) -> Result<Self> {
         validate_provider_backend(provider, backend_type)?;
         let config = ProviderTransferConfig::for_provider(provider);
+        let cutoff = || {
+            format_size_mib(
+                ProviderCapabilities::for_provider(provider)
+                    .multipart_cutoff
+                    .expect("multipart backend needs a cutoff"),
+            )
+        };
         let rclone_backend_args = match config.options {
             ProviderOptions::GoogleDrive(options) => vec![
                 "--drive-chunk-size".into(),
@@ -167,16 +192,14 @@ impl TransferProfile {
                 format_size_mib(options.upload_cutoff)?,
             ],
             ProviderOptions::S3 => {
-                let (cutoff, part_size, part_concurrency) =
-                    if provider == ProviderKind::CloudflareR2 {
-                        // 32 MiB × 2 keeps the same 64 MiB part buffer per object as 16 MiB × 4.
-                        ("128M", "32M", "2")
-                    } else {
-                        ("64M", "16M", "4")
-                    };
+                let (part_size, part_concurrency) = if provider == ProviderKind::CloudflareR2 {
+                    ("32M", "2")
+                } else {
+                    ("16M", "4")
+                };
                 vec![
                     "--s3-upload-cutoff".into(),
-                    cutoff.into(),
+                    cutoff()?,
                     "--s3-chunk-size".into(),
                     part_size.into(),
                     "--s3-upload-concurrency".into(),
@@ -185,7 +208,7 @@ impl TransferProfile {
             }
             ProviderOptions::BackblazeB2 => vec![
                 "--b2-upload-cutoff".into(),
-                "64M".into(),
+                cutoff()?,
                 "--b2-chunk-size".into(),
                 "16M".into(),
                 "--b2-upload-concurrency".into(),
@@ -193,7 +216,7 @@ impl TransferProfile {
             ],
             ProviderOptions::AzureBlob => vec![
                 "--azureblob-chunk-size".into(),
-                "8M".into(),
+                cutoff()?,
                 "--azureblob-upload-concurrency".into(),
                 "8".into(),
             ],
@@ -224,6 +247,7 @@ pub fn provider_arg_is_allowed(provider: ProviderKind, arg: &str) -> bool {
         matches!(
             provider,
             ProviderKind::AmazonS3
+                | ProviderKind::FastStore
                 | ProviderKind::CloudflareR2
                 | ProviderKind::Wasabi
                 | ProviderKind::DigitalOceanSpaces
@@ -300,6 +324,7 @@ mod tests {
         ProviderKind::AmazonS3,
         ProviderKind::BackblazeB2,
         ProviderKind::CloudflareR2,
+        ProviderKind::FastStore,
         ProviderKind::Wasabi,
         ProviderKind::DigitalOceanSpaces,
         ProviderKind::GenericS3,
@@ -344,6 +369,7 @@ mod tests {
         let expected = [
             (ProviderKind::AmazonS3, "--s3-chunk-size"),
             (ProviderKind::CloudflareR2, "--s3-chunk-size"),
+            (ProviderKind::FastStore, "--s3-chunk-size"),
             (ProviderKind::Wasabi, "--s3-chunk-size"),
             (ProviderKind::DigitalOceanSpaces, "--s3-chunk-size"),
             (ProviderKind::GenericS3, "--s3-chunk-size"),
@@ -375,6 +401,23 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn faststore_keeps_its_identity_and_r2_buffer_budget() {
+        let kind = ProviderKind::FastStore;
+        assert_eq!(ProviderKind::parse(kind.as_str()), Some(kind));
+        assert!(kind.uses_bucket_root());
+        assert_eq!(kind.backend_type(), "s3");
+        let profile = TransferProfile::for_provider(kind, kind.backend_type()).unwrap();
+        assert_eq!((profile.upload_concurrency, profile.download_concurrency), (16, 16));
+        assert_eq!(profile.rclone_backend_args, [
+            "--s3-upload-cutoff", "128M", "--s3-chunk-size", "16M",
+            "--s3-upload-concurrency", "4",
+        ]);
+        let caps = ProviderCapabilities::for_provider(kind);
+        assert_eq!((caps.max_upload_concurrency, caps.max_download_concurrency), (32, 32));
+        assert_eq!(caps.estimated_memory_per_transfer, 128 * MIB);
     }
 
     #[test]

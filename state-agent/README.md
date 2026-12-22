@@ -280,8 +280,11 @@ sealing. The governor samples provider capacity once a second and allows one
 extra queued request behind the payload grant. New installation packs target
 8–30 seconds of observed per-lane throughput within the admitted byte ceiling.
 Explicit overrides, compact saves and frozen plans retain their own limits.
-`first_progress_us` is the first positive rclone stats sample (500 ms cadence),
-not HTTP latency. Only confirmed, fully copied first attempts train upload
+Unix backup and seal operations share one authenticated rclone daemon per
+credential generation for pack jobs, inventory and ordinary metadata. The
+private socket and backend pool live until rotation or operation teardown.
+`first_progress_us` measures the first positive rclone stats sample. Job
+polling starts after 10 ms and backs off to 200 ms. Only confirmed, fully copied first attempts train upload
 history. Backend part retries run inside the supervised process; recovery
 after process exit still uses durable whole-object receipts.
 

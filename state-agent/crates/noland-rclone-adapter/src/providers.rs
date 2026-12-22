@@ -61,7 +61,7 @@ impl RcloneProviderAdapter for Dispatcher {
                 Ok(cfg)
             }
             (
-                ProviderKind::CloudflareR2,
+                ProviderKind::CloudflareR2 | ProviderKind::FastStore,
                 AdapterCredential::S3 {
                     access_key_id,
                     secret_access_key,
@@ -505,6 +505,20 @@ mod tests {
             bucket: Some("test-bucket".into()),
             prefix: None,
         }
+    }
+
+    #[test]
+    fn faststore_preserves_the_r2_transport_and_bucket_root() {
+        let mut input = s3_input(ProviderKind::FastStore, Some("test-token"));
+        input.fields.insert("account_id".into(), "acct".into());
+        input.prefix = Some("repository".into());
+        let managed = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap();
+        input.provider = ProviderKind::CloudflareR2;
+        let r2 = session_from_input(&input, "op", TokenMode::Ephemeral).unwrap();
+        assert_eq!(managed.provider, "faststore");
+        assert_eq!(managed.root, "test-bucket/repository");
+        assert_eq!(managed.config_ini, r2.config_ini);
+        assert_eq!(managed.root, r2.root);
     }
 
     #[test]

@@ -207,7 +207,7 @@ pub(crate) async fn run_seal_with_session_for_operation(
 ) -> Result<SealRecord> {
     let (config_path, _session_guard) =
         write_guarded_ephemeral_session(&agent.config.paths.run_root, session)?;
-    let storage = RcloneStorage::try_from_session(session, &config_path)?;
+    let storage = RcloneStorage::try_from_session(session, &config_path)?.with_upload_session();
     let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master);
     run_seal_for_operation(agent, &storage, master, mode, operation_id).await
 }

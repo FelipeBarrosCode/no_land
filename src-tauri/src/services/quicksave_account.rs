@@ -31,6 +31,8 @@ const ISSUER: &str = "https://quicksave-api-staging.no-land.net/auth";
 const RESOURCE: &str = "https://quicksave-api-staging.no-land.net/api/v1";
 const CLIENT_ID: &str = "quicksave-native-staging";
 const SCOPES: &str =
+    "account:read account:write storage:read storage:write storage:cleanup encryption:manage offline_access";
+const PRE_CLEANUP_SCOPES: &str =
     "account:read account:write storage:read storage:write encryption:manage offline_access";
 const READ_SCOPES: &str = "account:read account:write storage:read offline_access";
 const LEGACY_SCOPES: &str = "account:read account:write offline_access";
@@ -77,6 +79,7 @@ enum SessionState {
 }
 
 struct Session {
+    can_cleanup: bool,
     access_token: String,
     usable_until: Instant,
     user_id: String,
@@ -120,6 +123,7 @@ impl Tokens {
     fn validate(self, previous_refresh_token: Option<&str>) -> AppResult<Option<Self>> {
         if self.valid_token_fields(previous_refresh_token) {
             if self.has_exact_scopes(SCOPES)
+                || (previous_refresh_token.is_some() && self.has_exact_scopes(PRE_CLEANUP_SCOPES))
                 || (previous_refresh_token.is_some() && self.has_exact_scopes(READ_SCOPES))
             {
                 return Ok(Some(self));
@@ -307,6 +311,7 @@ pub async fn status() -> AppResult<Option<AccountView>> {
 pub(crate) enum RepositoryRequest {
     Configuration,
     ReadCredentials,
+    RestoreCredentials,
     Storage,
     Envelope,
     Enroll(String, Vec<u8>),
@@ -327,13 +332,15 @@ impl RepositoryRequest {
                 &serde_json::json!({"intent":"backup","requestedOperations":BACKUP_OPERATIONS}),
             ),
             Self::Configuration => client.get(format!("{RESOURCE}/storage/config")),
-            Self::ReadCredentials => {
-                client
-                    .post(format!("{RESOURCE}/storage/credentials"))
-                    .json(&serde_json::json!({
-                        "intent": "read",
-                        "requestedOperations": ["get", "head", "list"]
-                    }))
+            Self::ReadCredentials | Self::RestoreCredentials => {
+                let mut body = serde_json::json!({
+                    "intent": "read",
+                    "requestedOperations": ["get", "head", "list"]
+                });
+                if matches!(self, Self::RestoreCredentials) {
+                    body["repositoryAccess"] = serde_json::json!("restore");
+                }
+                client.post(format!("{RESOURCE}/storage/credentials")).json(&body)
             }
         }
         .bearer_auth(access_token)
@@ -350,6 +357,7 @@ pub(crate) const BACKUP_OPERATIONS: &[&str] = &[
     "completeMultipart",
     "listParts",
     "abortMultipart",
+    "delete",
 ];
 
 /// Native account authorization is never included in the rental's rclone session.
@@ -367,6 +375,9 @@ pub(crate) async fn repository_request(
                     return Err(binding_error());
                 }
                 if Instant::now() < session.usable_until {
+                    if matches!(request, RepositoryRequest::BackupCredentials) && !session.can_cleanup {
+                        return Err(AppError::State("Sign in to FastStore once more to approve backup retention and deletion.".into()));
+                    }
                     let client = native_client()?;
                     let response = send(
                         request.build(&client, &session.access_token),
@@ -378,6 +389,14 @@ pub(crate) async fn repository_request(
                         RepositoryRequest::Enroll(..) => &[StatusCode::CREATED],
                         _ => &[StatusCode::OK],
                     };
+                    if response.status() == StatusCode::FORBIDDEN
+                        && matches!(request, RepositoryRequest::BackupCredentials)
+                    {
+                        let problem = read_json::<RepositoryProblem>(response, "repository authorization")
+                            .await
+                            .ok();
+                        return Err(repository_denial(problem.as_ref()));
+                    }
                     require_status(&response, allowed, "repository authorization")?;
                     return Ok(response);
                 }
@@ -466,6 +485,7 @@ async fn take_refresh_token() -> AppResult<Option<String>> {
 }
 
 async fn save_session(tokens: Tokens, started: Instant, view: &AccountView) -> AppResult<Session> {
+    let can_cleanup = tokens.has_exact_scopes(SCOPES);
     let Tokens {
         refresh_token,
         access_token,
@@ -474,6 +494,7 @@ async fn save_session(tokens: Tokens, started: Instant, view: &AccountView) -> A
     } = tokens;
     vault(move || secure_store::put(VAULT_SERVICE, REFRESH_TOKEN, &refresh_token)).await?;
     Ok(Session {
+        can_cleanup,
         access_token,
         usable_until: started
             + Duration::from_secs(expires_in).saturating_sub(ACCESS_EXPIRY_MARGIN),
@@ -530,6 +551,20 @@ pub(super) async fn read_json<T: DeserializeOwned>(
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+#[derive(Deserialize)]
+struct RepositoryProblem {
+    code: String,
+}
+
+fn repository_denial(problem: Option<&RepositoryProblem>) -> AppError {
+    if problem.is_some_and(|p| p.code == "QUOTA_EXCEEDED") {
+        return AppError::Api(
+            "FastStore reports that your storage limit has been reached. Recent deletions may still be processing. Backup and deletion both require space to write recovery information.".into(),
+        );
+    }
+    AppError::Api("FastStore repository authorization returned HTTP 403".into())
 }
 
 #[derive(Deserialize)]
@@ -868,6 +903,15 @@ mod tests {
     }
 
     #[test]
+    fn repository_denials_only_display_known_quota_errors() {
+        let quota = RepositoryProblem { code: "QUOTA_EXCEEDED".into() };
+        assert!(repository_denial(Some(&quota)).to_string().contains("storage limit"));
+        let unknown = RepositoryProblem { code: "private provider detail".into() };
+        assert_eq!(repository_denial(Some(&unknown)).to_string(), repository_denial(None).to_string());
+        assert!(repository_denial(None).to_string().contains("403"));
+    }
+
+    #[test]
     fn repository_requests_use_authenticated_read_only_storage_endpoints() {
         let client = native_client().unwrap();
         let config = RepositoryRequest::Configuration
@@ -911,7 +955,7 @@ mod tests {
 
     #[test]
     fn tokens_require_exact_scopes_and_rotation() {
-        let reordered = "offline_access storage:read account:write account:read encryption:manage storage:write";
+        let reordered = "offline_access storage:read account:write account:read encryption:manage storage:write storage:cleanup";
         assert!(tokens(reordered).validate(None).unwrap().is_some());
         assert!(tokens(SCOPES).validate(Some(CODE)).unwrap().is_some());
         let reused = tokens(SCOPES).refresh_token;

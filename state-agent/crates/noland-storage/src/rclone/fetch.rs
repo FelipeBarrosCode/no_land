@@ -158,11 +158,27 @@ impl RcloneStorage {
             started: Instant::now(),
         };
         self.metrics
-            .rclone_invocations
-            .fetch_add(1, Ordering::Relaxed);
-        self.metrics
             .metadata_reads
             .attempts
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(unix)]
+        if let Some(pool) = self.persistent.as_ref() {
+            let result = pool.read(self, key, bound).await;
+            let data = result.map_err(|e| ReadFailure::Remote(e.class))?;
+            self.metrics
+                .bytes_downloaded
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .metadata_reads
+                .bytes_received
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            if data.len() > bound {
+                return Err(ReadFailure::Local(crate::fetch::limit_exceeded()));
+            }
+            return Ok(data);
+        }
+        self.metrics
+            .rclone_invocations
             .fetch_add(1, Ordering::Relaxed);
         let mut command = self.command(true);
         command

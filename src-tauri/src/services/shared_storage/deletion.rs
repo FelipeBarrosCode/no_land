@@ -55,7 +55,9 @@ impl SharedStorageManager {
         let mut params = json!({"target":target});
         if target == "cloud" {
             let (session, key) =
-                Self::prepare_agent_operation(context, remote, target_user).await?;
+                Self::prepare_agent_operation_with_destination(
+                    context, remote, target_user, true, None,
+                ).await?;
             params["session"] = json!(session);
             params["master_key_hex"] = json!(key);
         } else {

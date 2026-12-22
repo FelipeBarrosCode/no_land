@@ -511,7 +511,7 @@ pub(super) async fn deletion_credentials(context: &AppContext, agent: &Agent) ->
     }
     let epoch = context.storage_catalog_epoch.load(Ordering::SeqCst);
     verify_profile_destination(context, Some(&active.profile.id)).await?;
-    let params = profile_credentials(context, Some(&active.profile.id), Some(agent)).await?;
+    let params = profile_credentials(context, Some(&active.profile.id), Some(agent), true).await?;
     if context.storage_catalog_epoch.load(Ordering::SeqCst) != epoch {
         return Err(AppError::Cancelled);
     }
@@ -540,15 +540,20 @@ async fn verify_profile_destination(
 }
 
 async fn credentials(context: &AppContext) -> AppResult<Value> {
-    profile_credentials(context, None, None).await
+    profile_credentials(context, None, None, false).await
 }
 
 async fn profile_credentials(
     context: &AppContext,
     profile_id: Option<&str>,
     agent: Option<&Agent>,
+    write: bool,
 ) -> AppResult<Value> {
-    let active = SharedStorageManager::resolve_profile(context, profile_id).await?;
+    let active = if agent.is_some() {
+        SharedStorageManager::resolve_for_transfer(context, profile_id, write).await?
+    } else {
+        SharedStorageManager::resolve_profile(context, profile_id).await?
+    };
     let session = mint_ephemeral_session(
         &active.profile.provider,
         &active.credentials,
@@ -640,7 +645,7 @@ pub(crate) async fn restore_bundles(
     };
     let mut registration_errors = Vec::new();
     for (app, bundle) in selections {
-        let mut params = profile_credentials(context, profile_id, Some(&agent)).await?;
+        let mut params = profile_credentials(context, profile_id, Some(&agent), false).await?;
         params["app_id"] = json!(app);
         params["bundle_id"] = json!(bundle);
         params["mode"] = json!("complete_application");

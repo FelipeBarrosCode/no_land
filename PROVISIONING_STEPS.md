@@ -465,7 +465,11 @@ sudo iptables -t nat -C POSTROUTING -o <primary_nic> -j MASQUERADE || \
 
 **Steps:**
 1. Detect primary egress NIC via `ip route get 1.1.1.1`
-2. Install persistent qdisc service (`noland-qdisc.service`) that applies `fq_codel`
+2. Install `noland-qdisc.service` and reuse its policy after WireGuard routing changes.
+   - CAKE uses the explicit `NOLAND_WIREGUARD_QOS_BANDWIDTH_MBIT` rate when positive.
+   - Automatic mode uses 90% of a known link speed, bounded to 100–5000 Mbps.
+   - For unknown speeds (including virtual NICs reporting `-1`), CAKE keeps DiffServ and flow isolation without a rate cap. An upstream bottleneck can still queue traffic.
+   - Use `fq_codel` when CAKE is disabled or unavailable.
 3. Apply runtime tuning:
    - `net.ipv4.ip_forward=1`
    - `rp_filter=0` for `all/default/<egress>/<wg_iface>`

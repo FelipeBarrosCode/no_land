@@ -615,7 +615,7 @@ impl SharedStorageManager {
         context: &AppContext,
         profile_id: Option<&str>,
     ) -> AppResult<ActiveSharedStorageProfile> {
-        Self::resolve_for_transfer(context, profile_id, false).await
+        Self::resolve_session(context, profile_id, false, false).await
     }
 
     pub(crate) async fn resolve_for_transfer(
@@ -623,10 +623,22 @@ impl SharedStorageManager {
         profile_id: Option<&str>,
         backup: bool,
     ) -> AppResult<ActiveSharedStorageProfile> {
+        Self::resolve_session(context, profile_id, backup, !backup).await
+    }
+
+    async fn resolve_session(
+        context: &AppContext,
+        profile_id: Option<&str>,
+        backup: bool,
+        restore: bool,
+    ) -> AppResult<ActiveSharedStorageProfile> {
         let mut active = {
             let state = context.state.read().await;
             Self::profile_from_state(&state, profile_id)?
         };
+        if restore && active.profile.provider == StorageProvider::FastStore {
+            active.provider_fields.insert("faststore_intent".into(), "restore".into());
+        }
         super::faststore::authorize(&mut active, !backup).await?;
         active.credentials = Self::refresh_oauth_if_needed(
             context,

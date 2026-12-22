@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Directional bootstrap hints only. Real provider feedback and resource
 //! admission always take precedence over a public edge measurement.
-use crate::{AdaptiveConcurrency, ProviderKind};
+use crate::{AdaptiveConcurrency, ProviderCapabilities, ProviderKind};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,31 @@ pub struct Profile {
     pub slots: usize,
 }
 impl Profile {
+    // A directional measurement is a starting point. On a fast link allow
+    // providers with high request parallelism to start up to one tier wider.
+    fn initial_slots(self, caps: &ProviderCapabilities, upload: bool) -> usize {
+        let (preferred, maximum) = if upload {
+            (
+                caps.preferred_upload_concurrency,
+                caps.max_upload_concurrency,
+            )
+        } else {
+            (
+                caps.preferred_download_concurrency,
+                caps.max_download_concurrency,
+            )
+        };
+        let measured = self.slots;
+        let target = if self.bytes_per_sec >= 62_500_000 {
+            measured.max(preferred.min(measured * 2))
+        } else if self.bytes_per_sec >= 18_750_000 {
+            measured.max(preferred.min(measured + 2))
+        } else {
+            measured
+        };
+        target.min(maximum)
+    }
+
     fn measured(rate: u64, latency_us: u64) -> Self {
         let slots = match rate / 125_000 {
             0..=9 => 1,
@@ -75,8 +100,30 @@ impl Profile {
             slots: 1,
         }
     }
-    pub(crate) fn upload_parts(self, args: &[String], size: u64) -> usize {
-        if size < 128 << 20 {
+    pub fn provider_pack_target(self, ceiling: u64, caps: Option<&ProviderCapabilities>) -> u64 {
+        let target = self.pack_target(ceiling);
+        let Some(caps) = caps else { return target };
+        // Avoid many short-lived rclone children when parallelism increases.
+        // Never round a pack beyond the preparation reservation. A target
+        // exactly at the cutoff often seals just below it at a chunk boundary.
+        let target = if self.bytes_per_sec >= 62_500_000 {
+            target.max(caps.preferred_remote_object_size.unwrap_or(0).min(ceiling))
+        } else {
+            target
+        };
+        if caps.multipart_cutoff == Some(target) && self.slots >= 4 {
+            return ceiling.min(target.saturating_add(16 << 20));
+        }
+        target
+    }
+
+    pub(crate) fn upload_parts(
+        self,
+        caps: &ProviderCapabilities,
+        args: &[String],
+        size: u64,
+    ) -> usize {
+        if caps.multipart_cutoff.is_none_or(|cutoff| size < cutoff) {
             return 1;
         }
         let limit = args
@@ -91,18 +138,33 @@ impl Profile {
             })
             .and_then(|w| w[1].parse::<usize>().ok())
             .unwrap_or(1);
-        (self.slots / 2).clamp(1, limit.clamp(1, 4))
+        let chunks = args.windows(2).find_map(|w| {
+            if !matches!(
+                w[0].as_str(),
+                "--s3-chunk-size" | "--b2-chunk-size" | "--azureblob-chunk-size"
+            ) {
+                return None;
+            }
+            let mib = w[1].strip_suffix('M')?.parse::<u64>().ok()?;
+            Some(size.div_ceil(mib.checked_mul(1 << 20)?.max(1)) as usize)
+        });
+        (self.slots / 2).clamp(1, limit.min(chunks.unwrap_or(1)).clamp(1, 4))
     }
-    pub(crate) fn tune(self, args: &mut [String], parts: usize) {
+    pub(crate) fn tune_upload(profile: Option<Self>, args: &mut [String], parts: usize) {
         for i in 1..args.len() {
-            let mib = match args[i - 1].as_str() {
+            let flag = args[i - 1].as_str();
+            if matches!(
+                flag,
                 "--s3-upload-concurrency"
-                | "--b2-upload-concurrency"
-                | "--azureblob-upload-concurrency" => {
-                    args[i] = parts.to_string();
-                    continue;
-                }
-                "--drive-chunk-size" => match self.slots {
+                    | "--b2-upload-concurrency"
+                    | "--azureblob-upload-concurrency"
+            ) {
+                args[i] = parts.to_string();
+                continue;
+            }
+            let Some(profile) = profile else { continue };
+            let mib = match flag {
+                "--drive-chunk-size" => match profile.slots {
                     1 => 4,
                     2 => 8,
                     3 => 16,
@@ -110,14 +172,14 @@ impl Profile {
                     _ => 64,
                 },
                 "--s3-chunk-size" | "--b2-chunk-size" => {
-                    if self.slots <= 2 {
+                    if profile.slots <= 2 {
                         8
                     } else {
                         32.min(64 / parts)
                     }
                 }
                 "--onedrive-chunk-size" => {
-                    if self.slots <= 2 {
+                    if profile.slots <= 2 {
                         5
                     } else {
                         20
@@ -282,7 +344,7 @@ pub async fn prepare(
         }
         cache.as_ref()?.profile?
     };
-    limiter.seed(profile.slots);
+    limiter.seed(profile.initial_slots(&ProviderCapabilities::for_provider(kind), upload));
     profile.slots = limiter.current();
     Some(profile)
 }
@@ -364,6 +426,66 @@ fn parse(bytes: &[u8], upload: bool, n: usize) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_bootstrap_uses_directional_preferences_only_with_headroom() {
+        let mut caps = ProviderCapabilities::for_provider(ProviderKind::FastStore);
+        let fast = Profile::measured(100_000_000, 100);
+        caps.preferred_download_concurrency = 10;
+        assert_eq!(fast.initial_slots(&caps, true), 16);
+        assert_eq!(fast.initial_slots(&caps, false), 10);
+        assert_eq!(
+            Profile::measured(1_000_000, 100).initial_slots(&caps, true),
+            1
+        );
+        assert_eq!(
+            fast.initial_slots(
+                &ProviderCapabilities::for_provider(ProviderKind::GoogleDrive),
+                true
+            ),
+            8
+        );
+        assert_eq!(
+            fast.initial_slots(&ProviderCapabilities::for_provider(ProviderKind::Box), true),
+            8
+        );
+    }
+
+    #[test]
+    fn pack_policy_respects_credit_and_multipart_boundary() {
+        let caps = ProviderCapabilities::for_provider(ProviderKind::FastStore);
+        let mut p = Profile::measured(100_000_000, 100);
+        p.slots = 16;
+        assert_eq!(p.provider_pack_target(160 << 20, Some(&caps)), 96 << 20);
+        assert_eq!(p.provider_pack_target(75 << 20, Some(&caps)), 75 << 20);
+        p.bytes_per_sec = 256 << 20;
+        assert_eq!(p.provider_pack_target(160 << 20, Some(&caps)), 144 << 20);
+    }
+
+    #[test]
+    fn weighted_parts_follow_the_backend_cutoff() {
+        let p = Profile::measured(100_000_000, 100);
+        for kind in [
+            ProviderKind::AmazonS3,
+            ProviderKind::BackblazeB2,
+            ProviderKind::CloudflareR2,
+            ProviderKind::FastStore,
+            ProviderKind::AzureBlob,
+        ] {
+            let caps = ProviderCapabilities::for_provider(kind);
+            let cutoff = caps.multipart_cutoff.unwrap();
+            let args =
+                noland_rclone_adapter::TransferProfile::for_provider(kind, kind.backend_type())
+                    .unwrap()
+                    .rclone_backend_args;
+            assert_eq!(p.upload_parts(&caps, &args, cutoff - 1), 1);
+            assert!(p.upload_parts(&caps, &args, cutoff + 1) > 1);
+            assert_eq!(
+                Profile { slots: 1, ..p }.upload_parts(&caps, &args, cutoff + 1),
+                1
+            );
+        }
+    }
     #[tokio::test]
     async fn provider_history_is_directional_and_never_raises_admission() {
         let kind = ProviderKind::Wasabi;
@@ -377,6 +499,23 @@ mod tests {
         assert!(prepare(kind, true, 1024, &up).await.is_none());
     }
     #[test]
+    fn faststore_multipart_respects_measured_slots_and_pack_cutoff() {
+        let kind = ProviderKind::FastStore;
+        let mut args = noland_rclone_adapter::TransferProfile::for_provider(kind, "s3")
+            .unwrap()
+            .rclone_backend_args;
+        let profile = Profile::measured(100_000_000, 100);
+        let caps = ProviderCapabilities::for_provider(kind);
+        assert_eq!(profile.upload_parts(&caps, &args, 112 << 20), 1);
+        assert_eq!(profile.upload_parts(&caps, &args, 160 << 20), 4);
+        Profile::tune_upload(Some(profile), &mut args, 2);
+        assert!(args
+            .windows(2)
+            .any(|a| a == ["--s3-upload-concurrency", "2"]));
+        assert!(args.windows(2).any(|a| a == ["--s3-chunk-size", "16M"]));
+    }
+
+    #[test]
     fn directional_samples_and_provider_caps() {
         let output = b"200 1000 2000 0.1 0.2 0.3";
         assert_eq!(parse(output, false, 1000).unwrap().0, 10000);
@@ -384,8 +523,10 @@ mod tests {
         assert!(parse(output, false, 999).is_none());
         let p = Profile::measured(200_000_000, 100);
         let mut args = ["--s3-chunk-size", "32M", "--s3-upload-concurrency", "2"].map(String::from);
-        assert_eq!(p.upload_parts(&args, 256 << 20), 2);
-        p.tune(&mut args, 1);
+        let caps = ProviderCapabilities::for_provider(ProviderKind::CloudflareR2);
+        assert_eq!(p.upload_parts(&caps, &args, 256 << 20), 2);
+        Profile::tune_upload(None, &mut args, 1);
+        assert_eq!(args[1], "32M");
         assert_eq!(args[3], "1");
         let limiter = AdaptiveConcurrency::new(6, 1, 6);
         limiter.seed(2);

@@ -36,7 +36,7 @@ fn fixed_config(config: &str) -> Result<String> {
 
 fn validate_renewal(current: &EphemeralRcloneSession, next: &EphemeralRcloneSession) -> Result<()> {
     if current.operation_id != next.operation_id
-        || current.provider != "cloudflare_r2"
+        || !matches!(current.provider.as_str(), "cloudflare_r2" | "faststore")
         || next.provider != current.provider
         || current.backend_type != "s3"
         || next.backend_type != current.backend_type
@@ -151,6 +151,40 @@ mod tests {
             expires_at_unix: chrono::Utc::now().timestamp() + 90,
             upload_concurrency: None,
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn persistent_faststore_checks_expiry_and_accepts_renewed_config() {
+        let root = std::env::temp_dir().join(format!("session-{}", uuid::Uuid::new_v4()));
+        let mut current = session();
+        current.provider = "faststore".into();
+        current.expires_at_unix = chrono::Utc::now().timestamp() - 1;
+        let (config, guard) = write_guarded_ephemeral_session(&root, &current).unwrap();
+        let storage = RcloneStorage::try_from_session(&current, &config)
+            .unwrap()
+            .with_upload_session();
+        assert!(storage.check_daemon_grant().is_err());
+        let mut next = current.clone();
+        next.expires_at_unix += 180;
+        next.config_ini = next.config_ini.replace("= old", "= new");
+        assert_eq!(renew_ephemeral_session(&root, &next).unwrap(), 1);
+        storage.check_daemon_grant().unwrap();
+        drop(guard);
+        assert!(storage.check_daemon_grant().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn faststore_renewal_keeps_provider_identity() {
+        let mut current = session();
+        current.provider = "faststore".into();
+        let mut next = current.clone();
+        next.expires_at_unix += 120;
+        next.config_ini = next.config_ini.replace("= old", "= new");
+        validate_renewal(&current, &next).unwrap();
+        next.provider = "cloudflare_r2".into();
+        assert!(validate_renewal(&current, &next).is_err());
     }
 
     #[test]

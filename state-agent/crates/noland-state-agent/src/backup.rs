@@ -3209,7 +3209,7 @@ pub async fn run_backup_with_session_performance(
         write_guarded_ephemeral_session(&agent.config.paths.run_root, session)?;
     let tuning = transfer_tuning(agent, performance, session);
     let storage =
-        RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning);
+        RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning).with_upload_session();
     let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master);
     run_backup(
         agent,
@@ -3252,7 +3252,7 @@ pub async fn run_backup_all_with_session_performance(
         write_guarded_ephemeral_session(&agent.config.paths.run_root, session)?;
     let tuning = transfer_tuning(agent, performance, session);
     let storage =
-        RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning);
+        RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning).with_upload_session();
     let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master);
     run_backup_all(agent, mode, performance, &storage, master, operation_id).await
 }

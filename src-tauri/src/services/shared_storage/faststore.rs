@@ -84,9 +84,11 @@ struct Credentials {
     expires_at: String,
 }
 
-async fn grant_for(account: &str, device: &str, backup: bool) -> AppResult<Grant> {
+async fn grant_for(account: &str, device: &str, backup: bool, restore: bool) -> AppResult<Grant> {
     let request = if backup {
         RepositoryRequest::BackupCredentials
+    } else if restore {
+        RepositoryRequest::RestoreCredentials
     } else {
         RepositoryRequest::ReadCredentials
     };
@@ -159,7 +161,7 @@ pub async fn connect(context: &AppContext) -> AppResult<ProfileReference> {
     .await?;
     let repository: Repository = quicksave_account::read_json(response, "repository").await?;
     let account_id = repository.validate()?;
-    let grant = grant_for(&account.id, &account.device_id, false).await?;
+    let grant = grant_for(&account.id, &account.device_id, false, false).await?;
     grant.validate(&repository, chrono::Utc::now().timestamp(), false)?;
     drop(grant);
     let id = format!(
@@ -267,11 +269,12 @@ pub async fn authorize(active: &mut ActiveSharedStorageProfile, read_only: bool)
             .map_err(|_| reconnect())?,
     };
     expected.validate()?;
-    let grant = grant_for(&account, &device, !read_only).await?;
+    let restore = read_only && active.provider_fields.get("faststore_intent").is_some_and(|v| v == "restore");
+    let grant = grant_for(&account, &device, !read_only, restore).await?;
     let expires = grant.validate(&expected, chrono::Utc::now().timestamp(), !read_only)?;
     active.provider_fields.insert(
         "faststore_intent".into(),
-        if read_only { "read" } else { "backup" }.into(),
+        if restore { "restore" } else if read_only { "read" } else { "backup" }.into(),
     );
     active.credentials = StorageCredential::S3 {
         access_key_id: grant.credentials.access_key_id,
@@ -422,7 +425,7 @@ mod tests {
         grant.credentials.expires_at = "2026-01-01T00:05:00Z".into();
         assert_eq!(grant.validate(&config, now, true).unwrap(), now + 300);
         assert!(grant.validate(&config, now, false).is_err());
-        grant.allowed_operations.push("delete".into());
+        grant.allowed_operations.pop();
         assert!(grant.validate(&config, now, true).is_err());
         grant.allowed_operations = vec!["get".into(), "head".into(), "list".into()];
         grant.allowed_operations.push("put".into());

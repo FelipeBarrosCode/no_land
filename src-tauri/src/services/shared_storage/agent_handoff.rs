@@ -96,7 +96,7 @@ impl SharedStorageManager {
             .await
     }
 
-    async fn prepare_agent_operation_with_destination(
+    pub(super) async fn prepare_agent_operation_with_destination(
         context: &AppContext,
         remote: &RemoteExec,
         target_user: &str,
@@ -146,7 +146,7 @@ impl SharedStorageManager {
             None,
         )
         .await?;
-        if session.remote_name.starts_with("noland_faststore")
+        if session.provider == "faststore"
             && master_key_hex.is_some_and(|value| value != key)
         {
             return Err(AppError::State(
@@ -202,7 +202,7 @@ impl SharedStorageManager {
             None,
         )
         .await?;
-        if session.remote_name.starts_with("noland_faststore")
+        if session.provider == "faststore"
             && master_key_hex.is_some_and(|value| value != key)
         {
             return Err(AppError::State(

@@ -180,7 +180,9 @@ pub struct BandwidthWindow {
     bytes: u64,
     restarts: u64,
     previous: u64,
-    probe: Option<u64>,
+    // Keep the exact prior width: probes can now span several slots.
+    probe: Option<(usize, u64)>,
+    stalled_probes: u8,
 }
 
 impl BandwidthWindow {
@@ -197,6 +199,7 @@ impl BandwidthWindow {
             restarts: 0,
             previous: 0,
             probe: None,
+            stalled_probes: 0,
         }
     }
 
@@ -232,26 +235,48 @@ impl BandwidthWindow {
         self.bytes = bytes;
         self.since = Some(now);
         let previous = std::mem::replace(&mut self.previous, rate);
-        if self.cooldown.is_some_and(|until| now < until) || delta == 0 {
+        if delta == 0 {
             return self.limit;
         }
         let old = self.limit;
         if retries >= 2 || (pressure && rate < previous.saturating_mul(9) / 10) {
-            self.limit = old
-                .saturating_sub(old.div_ceil(4))
+            let stable = self.probe.take().map_or(old, |(width, _)| width.min(old));
+            self.limit = stable
+                .saturating_sub(stable.div_ceil(4))
                 .max(self.ceiling.div_ceil(2))
-                .min(old);
-            self.probe = None;
-        } else if let Some(before) = self.probe.take() {
-            if u128::from(rate) * 100 < u128::from(before) * 103 {
-                self.limit = old.saturating_sub(1).max(1);
+                .min(stable);
+            self.stalled_probes = 0;
+        } else if self.cooldown.is_some_and(|until| now < until) {
+            return old;
+        } else if let Some((width, before)) = self.probe.take() {
+            let wider = old > width;
+            let required = if wider { 103 } else { 97 };
+            if (wider && (pressure || retries > 0))
+                || u128::from(rate) * 100 < u128::from(before) * required
+            {
+                self.limit = width;
+                if wider {
+                    self.stalled_probes = self.stalled_probes.saturating_add(1);
+                }
+            } else if wider {
+                self.stalled_probes = 0;
             }
         } else if !pressure && retries == 0 && old < self.ceiling {
-            self.probe = Some(rate);
-            self.limit += 1;
+            let step = (old / 4).clamp(1, 4);
+            self.probe = Some((old, rate));
+            // At a plateau, test whether fewer requests can deliver the same
+            // throughput. Leave narrow links alone and keep probing for growth.
+            if self.stalled_probes >= 2 && old >= 8 {
+                self.limit -= step;
+                self.stalled_probes = 0;
+            } else {
+                self.limit = old.saturating_add(step).min(self.ceiling);
+            }
         }
         if self.limit < old {
-            self.cooldown = Some(now + Duration::from_secs(10));
+            if self.probe.is_none() {
+                self.cooldown = Some(now + Duration::from_secs(10));
+            }
             self.reductions += 1;
         } else if self.limit > old {
             self.increases += 1;
@@ -470,6 +495,48 @@ impl UploadClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wider_probes_restore_exact_width_and_trim_unproductive_parallelism() {
+        let now = Instant::now();
+        let mut window = BandwidthWindow::starting_at(30, 16);
+        let mut total = 1;
+        for (sec, delta, expected) in [
+            (0, 0, 16),
+            (5, 100, 20),
+            (10, 101, 16),
+            (15, 100, 16),
+            (20, 100, 20),
+            (25, 102, 16),
+            (35, 200, 12),
+            (40, 99, 12),
+            (45, 100, 15),
+            (50, 130, 15),
+            (55, 130, 18),
+        ] {
+            // Use realistic byte counts so integer rates preserve 1% changes.
+            total += delta * 1_000_000;
+            assert_eq!(
+                window.update(now + Duration::from_secs(sec), total, 0, false),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn retries_cancel_a_wide_probe_and_honor_the_ceiling() {
+        let now = Instant::now();
+        let mut window = BandwidthWindow::starting_at(18, 16);
+        assert_eq!(window.update(now, 1, 0, false), 16);
+        assert_eq!(
+            window.update(now + Duration::from_secs(5), 101, 0, false),
+            18
+        );
+        assert_eq!(
+            window.update(now + Duration::from_secs(10), 201, 2, false),
+            12
+        );
+    }
 
     #[test]
     fn skipped_ticks_do_not_replay_and_terminal_edges_do_not_wait() {

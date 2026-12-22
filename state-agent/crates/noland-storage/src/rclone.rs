@@ -26,8 +26,15 @@ type PackReadLease = Arc<pack_reader::PackServer>;
 #[cfg(not(target_os = "linux"))]
 type PackReadLease = ();
 mod fetch;
+#[cfg(unix)]
+mod persistent;
+#[cfg(unix)]
+struct DaemonProcess {
+    child: ReapedChild,
+}
 mod session_renewal;
 pub(crate) mod upload;
+mod upload_attempt;
 
 pub use session_renewal::renew_ephemeral_session;
 
@@ -368,6 +375,8 @@ impl RcloneCommandBuilder {
 /// rclone-backed provider. Backup transfers use `copy` / `copyto` only.
 /// Provider-specific remotes are created by `noland-rclone-adapter`.
 pub struct RcloneStorage {
+    #[cfg(unix)]
+    persistent: Option<persistent::Pool>,
     pub remote: String,
     pub root: String,
     pub extra_args: Vec<String>,
@@ -420,6 +429,8 @@ impl RcloneStorage {
             command_builder,
             retry_gate: Arc::new(SharedRetryGate::new(tuning.clone())),
             upload_limiter: AdaptiveConcurrency::for_uploads(&tuning),
+            #[cfg(unix)]
+            persistent: None,
             upload_peers: PeerRates::default(),
             #[cfg(test)]
             upload_executable: None,
@@ -481,6 +492,8 @@ impl RcloneStorage {
             extra_args,
             retry_gate: Arc::new(SharedRetryGate::new(tuning.clone())),
             upload_limiter: AdaptiveConcurrency::for_uploads(&tuning),
+            #[cfg(unix)]
+            persistent: None,
             upload_peers: PeerRates::default(),
             #[cfg(test)]
             upload_executable: None,
@@ -500,6 +513,64 @@ impl RcloneStorage {
             tuning,
             root_ready: OnceCell::new(),
             metrics: StorageCounters::default(),
+        })
+    }
+
+    pub fn with_upload_session(mut self) -> Self {
+        #[cfg(unix)]
+        {
+            self.persistent = Some(persistent::Pool::default());
+        }
+        self
+    }
+
+    #[cfg(unix)]
+    fn upload_pool(&self) -> Option<&persistent::Pool> {
+        self.persistent.as_ref()
+    }
+
+    #[cfg(unix)]
+    fn check_daemon_grant(&self) -> Result<()> {
+        if self.provider_kind == ProviderKind::FastStore {
+            // Renewal replaces the config and its session record under the
+            // same lock. Do not admit a new job with an expired leased bucket.
+            let _guard = session_renewal::SESSION_FILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let config = self
+                .extra_args
+                .get(1)
+                .ok_or_else(|| StateError::Invalid("missing FastStore config".into()))?;
+            let path = Path::new(config).with_file_name("session.json");
+            let file = noland_snapshot::SourcePath::new(&path)?.open_regular()?;
+            let record = crate::fetch::read_file_bounded(file, 64 * 1024)?;
+            let session: EphemeralRcloneSession = serde_json::from_slice(&record)?;
+            if session.expires_at_unix <= chrono::Utc::now().timestamp()
+                || session.storage_identity() != self.identity()
+            {
+                return Err(StateError::Conflict(
+                    "FastStore session expired or changed".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn daemon_command(&self) -> Result<Command> {
+        let mut command = Command::new("rclone");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("RCLONE_") {
+                command.env_remove(name);
+            }
+        }
+        Ok(command)
+    }
+
+    #[cfg(unix)]
+    async fn start_daemon(&self, command: &mut Command) -> Result<DaemonProcess> {
+        Ok(DaemonProcess {
+            child: ReapedChild(command.spawn()?),
         })
     }
 
@@ -538,7 +609,7 @@ impl RcloneStorage {
             let mut storage = self;
             if matches!(
                 storage.provider_kind,
-                ProviderKind::GoogleDrive | ProviderKind::CloudflareR2
+                ProviderKind::GoogleDrive | ProviderKind::CloudflareR2 | ProviderKind::FastStore
             ) {
                 storage.pack_reader = pack_reader::PackReader::in_private_session(config);
             }
@@ -751,6 +822,34 @@ impl RcloneStorage {
             let waiting = std::time::Instant::now();
             self.retry_gate.wait_for_turn().await;
             let started = std::time::Instant::now();
+            #[cfg(unix)]
+            if let Some(pool) = &self.persistent {
+                if deadline.is_none() && args.first().is_some_and(|s| s == "lsjson") {
+                    let prefix = self.remote_path(&RemoteKey::new(""));
+                    let raw = args
+                        .last()
+                        .and_then(|s| s.strip_prefix(&prefix))
+                        .ok_or_else(|| RcloneFailure {
+                            class: RemoteErrorClass::Permanent,
+                            message: "invalid inventory path".into(),
+                        })?;
+                    let key = RemoteKey::new(raw);
+                    match pool
+                        .inventory(self, &key, args.iter().any(|s| s == "-R"))
+                        .await
+                    {
+                        Ok(output) => return Ok((output, started.elapsed())),
+                        Err(failure) => {
+                            self.record_remote_error(failure.class);
+                            if !failure.class.is_retryable() || attempt == max_attempts {
+                                return Err(failure);
+                            }
+                            self.retry_gate.wait_for_retry(attempt, failure.class).await;
+                            continue;
+                        }
+                    }
+                }
+            }
             if deadline.is_some() {
                 self.metrics
                     .deletion_retry_wait_ms
@@ -1024,7 +1123,7 @@ impl RcloneStorage {
         let width = stage.files.min(self.tuning.rclone_transfers);
         let requested = if stage.files == 1 {
             profile.map_or(1, |p| {
-                p.upload_parts(&self.command_builder.profile().rclone_backend_args, size)
+                p.upload_parts(&self.capabilities, &self.command_builder.profile().rclone_backend_args, size)
             })
         } else {
             width
@@ -1042,9 +1141,8 @@ impl RcloneStorage {
             self.root_remote(),
             immutable,
         )?;
-        if let Some(profile) = profile {
-            profile.tune(&mut args, parts);
-        }
+        // A failed probe must not let backend defaults multiply the granted slots.
+        crate::link::Profile::tune_upload(profile, &mut args, parts);
         let mut remaining = stage.files;
         let result = self
             .run_upload(
@@ -1125,7 +1223,9 @@ impl RcloneStorage {
         while offset < comparison.missing.len() {
             let mut end = offset;
             let mut bytes = 0u64;
-            while end < comparison.missing.len() && end - offset < tuning.max_bulk_files {
+            // rclone retains the last 100 transfer/check records per job.
+            let max_files = tuning.max_bulk_files.min(48);
+            while end < comparison.missing.len() && end - offset < max_files {
                 let size = std::fs::metadata(&comparison.missing[end].local)?.len();
                 if size > tuning.max_bulk_bytes {
                     return Err(StateError::Invalid(
@@ -1177,7 +1277,7 @@ struct StagingTree {
     objects: Vec<ImmutableUpload>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct ListedObject {
     path: String,
@@ -1283,9 +1383,7 @@ impl Drop for StagingTree {
 #[async_trait]
 impl SharedStorageProvider for RcloneStorage {
     fn append_only_repository(&self) -> bool {
-        self.provider_kind == ProviderKind::CloudflareR2
-            && (self.remote.starts_with("noland_faststore") || self.remote == "faststore")
-            && (self.root.starts_with("qs-staging-") || self.root.starts_with("qs-production-"))
+        self.provider_kind == ProviderKind::FastStore
     }
     async fn check_full_deletion_support(&self) -> Result<()> {
         if self.permanent_delete_flags().is_empty() {
@@ -1879,6 +1977,17 @@ impl SharedStorageProvider for RcloneStorage {
             .fetch_add(1, Ordering::Relaxed);
         let mut stage = StagingTree::new("metadata-single")?;
         stage.write(key, &bytes)?;
+        #[cfg(unix)]
+        if self.persistent.is_some()
+            && key.as_str() != "catalog/LATEST"
+            && !key.as_str().ends_with("/COMMITTED")
+        {
+            self.copy_staged(&stage, false, None).await?;
+            return Ok(RemoteMeta {
+                key: key.clone(),
+                size: bytes.len() as u64,
+            });
+        }
         let tmp = stage.path_for(key)?;
         let result = async {
             let permit = self.upload_limiter.acquire().await?;

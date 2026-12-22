@@ -1393,7 +1393,7 @@ async fn run_with_counters(
             refresh = Instant::now();
         }
         if adaptive {
-            live_target = profile.map_or(pack_target, |p| p.pack_target(pack_target));
+            live_target = profile.map_or(pack_target, |p| p.provider_pack_target(pack_target, provider.capabilities()));
         }
         governor.provider_capacity(profile.map_or(slots, |p| p.slots));
         let transferring = uploads.len();
@@ -1807,6 +1807,9 @@ async fn run_with_counters(
                     "worker_budget":width, "capture_durability_us":counters.capture_durability_us.load(Ordering::Relaxed),
                     "pack_target_bytes":pack_target, "live_pack_target_bytes":live_target,
                     "upload_estimated_bytes_per_sec":profile.map(|p|p.bytes_per_sec),
+                    "provider_upload_slots":profile.map(|p|p.slots),
+                    "preferred_upload_slots":provider.capabilities().map(|c|c.preferred_upload_concurrency),
+                    "multipart_cutoff_bytes":provider.capabilities().and_then(|c|c.multipart_cutoff),
                     "compression_worker_us":counters.compression_us.load(Ordering::Relaxed),
                     "compression_bytes_saved":counters.saved_bytes.load(Ordering::Relaxed),
                     "verified_staging_read_bytes":counters.verified_bytes.load(Ordering::Relaxed),
@@ -1931,6 +1934,9 @@ async fn run_with_counters(
             "worker_budget":width, "capture_durability_us":counters.capture_durability_us.load(Ordering::Relaxed),
             "pack_target_bytes":pack_target, "live_pack_target_bytes":live_target,
             "upload_estimated_bytes_per_sec":profile.map(|p|p.bytes_per_sec),
+            "provider_upload_slots":profile.map(|p|p.slots),
+            "preferred_upload_slots":provider.capabilities().map(|c|c.preferred_upload_concurrency),
+            "multipart_cutoff_bytes":provider.capabilities().and_then(|c|c.multipart_cutoff),
             "compression_worker_us":counters.compression_us.load(Ordering::Relaxed),
             "compression_bytes_saved":counters.saved_bytes.load(Ordering::Relaxed),
             "verified_staging_read_bytes":counters.verified_bytes.load(Ordering::Relaxed),

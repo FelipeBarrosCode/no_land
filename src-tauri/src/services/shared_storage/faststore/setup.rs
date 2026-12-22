@@ -131,10 +131,8 @@ async fn ready(active: &ActiveSharedStorageProfile) -> AppResult<bool> {
         || status["status"] != "ready"
         || status["lifecycle"]["state"] != "active"
         || status["lifecycle"]["deletionInProgress"] != false
-        || status["config"]["localUploadsEnabled"] != false
-        || status["usage"]["accountingStatus"] != "observed"
-        || status["usage"]["completedBytesKnown"] != true
-        || status["usage"]["remainingBytes"].as_u64().unwrap_or(0) == 0
+        || status["config"]["localUploadsEnabled"] != true
+        || status["config"]["capabilities"]["cleanup"] != true
     {
         return Err(AppError::State("FastStore has not authorized uploads for this repository. Check quota and storage status.".into()));
     }
@@ -144,6 +142,9 @@ async fn ready(active: &ActiveSharedStorageProfile) -> AppResult<bool> {
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .is_some_and(|at| (0..300).contains(&(chrono::Utc::now().timestamp() - at.timestamp())));
     Ok(fresh
+        && status["usage"]["accountingStatus"] == "observed"
+        && status["usage"]["completedBytesKnown"] == true
+        && status["usage"]["remainingBytes"].as_u64().unwrap_or(0) > 0
         && status["access"]["canUpload"] == false
         && status["usage"]["pendingEstimateBytes"].is_null()
         && status["usage"]["completedBytes"] == 0
